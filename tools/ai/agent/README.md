@@ -370,6 +370,13 @@ Arrow keys and Home/End make the same moves on a terminal (in both the
 input (and in the TUI, which drives
 `ai` through a pipe), input ends with an empty line instead. `/new`
 starts a fresh conversation, while `/exit` and `/quit` leave the program.
+`/file <path>` attaches a text file to the next prompt, the interactive
+counterpart of `-f`, and `@ <path>` is the same shorthand `!` is for shell
+commands. The queued file joins the next request with the same wrapper and
+limits as a `-f` file, the queue empties after one prompt, and a missing
+file is reported at the command itself instead of breaking the request.
+A leading `~` expands to `$HOME`, since the typed line never passes
+through a shell the way a `-f` argument does.
 
 Shell mode runs a command on demand: submit a line starting with `!` —
 `! make test` — and the rest of the line executes immediately through

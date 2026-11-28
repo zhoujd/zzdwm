@@ -856,6 +856,121 @@ class AgentTests(unittest.TestCase):
         )
         self.assertTrue(content.endswith("diagnose"))
 
+    def test_file_command_attaches_to_the_next_prompt(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            source = os.path.join(workspace, "source.txt")
+            with open(source, "w", encoding="utf-8") as handle:
+                handle.write("attached <value>")
+            result, endpoint = self.run_agent(
+                [text_response("done")],
+                "/file source.txt\n\ndiagnose\n\n/exit\n\n",
+                cwd=workspace,
+            )
+        self.assertIn("[file] source.txt attached to the next prompt", result.stdout)
+        content = endpoint.requests[0]["messages"][-1]["content"]
+        self.assertIn(
+            '<file path="source.txt">\nattached &lt;value&gt;\n</file>', content
+        )
+        self.assertTrue(content.endswith("diagnose"))
+
+    def test_at_shorthand_attaches_like_file_command(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            source = os.path.join(workspace, "source.txt")
+            with open(source, "w", encoding="utf-8") as handle:
+                handle.write("attached <value>")
+            result, endpoint = self.run_agent(
+                [text_response("done")],
+                "@ source.txt\n\ndiagnose\n\n/exit\n\n",
+                cwd=workspace,
+            )
+        self.assertIn("[file] source.txt attached to the next prompt", result.stdout)
+        content = endpoint.requests[0]["messages"][-1]["content"]
+        self.assertIn(
+            '<file path="source.txt">\nattached &lt;value&gt;\n</file>', content
+        )
+        self.assertTrue(content.endswith("diagnose"))
+
+    def test_file_attachment_applies_to_one_prompt(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            source = os.path.join(workspace, "source.txt")
+            with open(source, "w", encoding="utf-8") as handle:
+                handle.write("attached <value>")
+            result, endpoint = self.run_agent(
+                [text_response("first"), text_response("done")],
+                "/file source.txt\n\nfirst\n\nsecond\n\n/exit\n\n",
+                cwd=workspace,
+            )
+        first = endpoint.requests[0]["messages"][-1]["content"]
+        second = endpoint.requests[1]["messages"][-1]["content"]
+        self.assertIn('<file path="source.txt">', first)
+        self.assertNotIn("<file path=", second)
+        self.assertTrue(second.endswith("second"))
+
+    def test_file_command_reports_missing_file(self):
+        result, endpoint = self.run_agent(
+            [text_response("done")],
+            "/file missing.txt\n\ndiagnose\n\n/exit\n\n",
+        )
+        self.assertIn("error: cannot open missing.txt", result.stdout)
+        content = endpoint.requests[0]["messages"][-1]["content"]
+        self.assertNotIn("<file path=", content)
+        self.assertTrue(content.endswith("diagnose"))
+
+    def test_file_command_usage_hint_without_path(self):
+        result, endpoint = self.run_agent(
+            [text_response("done")],
+            "/file\n\n@\n\ndiagnose\n\n/exit\n\n",
+        )
+        self.assertEqual(result.stdout.count("usage: /file <path> or @ <path>"), 2)
+        content = endpoint.requests[0]["messages"][-1]["content"]
+        self.assertNotIn("<file path=", content)
+        self.assertTrue(content.endswith("diagnose"))
+
+    def test_attachment_command_lines_are_not_carriers(self):
+        # /exit after /file (and after -f) must exit, not ship the command
+        # line itself to the model with the file glued on.
+        with tempfile.TemporaryDirectory() as workspace:
+            source = os.path.join(workspace, "source.txt")
+            with open(source, "w", encoding="utf-8") as handle:
+                handle.write("attached <value>")
+            result, endpoint = self.run_agent(
+                [],
+                "/file source.txt\n\n/exit\n\n",
+                cwd=workspace,
+            )
+            self.assertEqual(len(endpoint.requests), 0)
+            result, endpoint = self.run_agent(
+                [],
+                "/exit\n\n",
+                cwd=workspace,
+                files=("source.txt",),
+            )
+        self.assertEqual(len(endpoint.requests), 0)
+
+    def test_file_command_expands_tilde(self):
+        # The REPL line never passes through a shell, so a leading ~ must
+        # be expanded here instead of reaching fopen verbatim.
+        with tempfile.TemporaryDirectory() as workspace:
+            source = os.path.join(workspace, "source.txt")
+            with open(source, "w", encoding="utf-8") as handle:
+                handle.write("attached <value>")
+            result, endpoint = self.run_agent(
+                [text_response("done")],
+                "@ ~/source.txt\n\ndiagnose\n\n/exit\n\n",
+                cwd=workspace,
+                extra_env={"HOME": workspace},
+            )
+        self.assertIn(
+            f"[file] {workspace}/source.txt attached to the next prompt",
+            result.stdout,
+        )
+        content = endpoint.requests[0]["messages"][-1]["content"]
+        self.assertIn(
+            f'<file path="{workspace}/source.txt">\nattached &lt;value&gt;\n</file>',
+            content,
+        )
+        self.assertTrue(content.endswith("diagnose"))
+
     def test_one_shot_full_access_executes_without_prompt(self):
         result, endpoint = self.run_agent(
             [tool_response("printf 'automatic\\n'"), text_response("done")],

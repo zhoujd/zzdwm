@@ -206,6 +206,9 @@ static char session_name[MAX_NAME];
 static char session_path[MAX_PATH];
 static int one_shot;
 static const char *attachment_paths[MAX_ATTACHMENTS];
+/* -f paths point into argv and live for the whole run; /file and @
+   paths come from the reused prompt buffer, so they are copied here. */
+static char attachment_storage[MAX_ATTACHMENTS][MAX_PATH];
 static int attachment_count;
 static int max_tool_rounds = DEFAULT_TOOL_ROUNDS;
 static int streaming_enabled = 1;
@@ -1454,6 +1457,69 @@ handle_skill_command (char *name)
       return;
     }
   print_formatted ("[skill] %s added to the context\n", skill->name);
+}
+
+/* /file <path> and @ <path> attach a text file to the next prompt, the
+   interactive counterpart of -f: the same machinery reads the file into
+   the request when the next prompt is submitted, then the queue
+   empties. The file is opened here so a typo is an error message, not
+   a broken request later. */
+static void
+handle_file_command (char *path)
+{
+  FILE *file;
+  char expanded[MAX_PATH];
+  char *slot;
+
+  trim_spaces (path);
+  if (path[0] == 0)
+    {
+      print_formatted ("usage: /file <path> or @ <path> attaches the file to the next prompt\n");
+      return;
+    }
+  /* No shell sits between the REPL and this path, so expand a leading
+     tilde here the way the shell would for a -f argument. */
+  if (path[0] == '~' && (path[1] == 0 || path[1] == '/'))
+    {
+      const char *home = getenv ("HOME");
+
+      if (home == NULL || home[0] == 0)
+        {
+          print_formatted ("error: cannot expand ~: HOME is not set\n");
+          return;
+        }
+      if (snprintf (expanded, sizeof (expanded), "%s%s", home, path + 1)
+          >= (int) sizeof (expanded))
+        {
+          print_formatted ("error: file path must be shorter than %zu bytes\n",
+                           sizeof (expanded));
+          return;
+        }
+      path = expanded;
+    }
+  if (attachment_count == MAX_ATTACHMENTS)
+    {
+      print_formatted ("error: at most %d files may be attached\n", MAX_ATTACHMENTS);
+      return;
+    }
+  if (strlen (path) >= sizeof (attachment_storage[attachment_count]))
+    {
+      print_formatted ("error: file path must be shorter than %zu bytes\n",
+                       sizeof (attachment_storage[attachment_count]));
+      return;
+    }
+  file = fopen (path, "rb");
+  if (file == NULL)
+    {
+      print_formatted ("error: cannot open %s: %s\n", path, strerror (errno));
+      return;
+    }
+  fclose (file);
+  slot = attachment_storage[attachment_count];
+  memcpy (slot, path, strlen (path) + 1);
+  attachment_paths[attachment_count] = slot;
+  attachment_count++;
+  print_formatted ("[file] %s attached to the next prompt\n", path);
 }
 
 static int
@@ -5781,10 +5847,13 @@ ai_main (int argc, char **argv)
                           ? "Multiline: C-J newline, Enter submit. /help shows commands.\n"
                           : "Multiline input ends with an empty line. /help shows commands.\n");
       print_formatted ("Live steering: type lines while AI requests or commands run.\n");
+      /* One line, and no taller: the TUI thoughts pane shows only the tail
+         of this banner, so an extra line here scrolls the model/timeout
+         line out of view. */
       if (no_shell)
-        print_formatted ("Shell tools disabled by --no-shell: file tools and plan only.\n");
+        print_formatted ("Shell tools disabled by --no-shell: file tools and plan only; @ <path> still attaches.\n");
       else
-        print_formatted ("Shell mode: ! <command> runs it here; its output joins the conversation.\n");
+        print_formatted ("Shell mode: ! <command> runs it here; @ <path> attaches a file to the next prompt.\n");
       if (full_access)
         print_formatted ("Full access: commands run immediately; steering is offered after each one.\n");
       else
@@ -5826,21 +5895,17 @@ ai_main (int argc, char **argv)
         break;
       if (prompt[0] == 0)
         continue;
-      if (!one_shot && attachment_count != 0)
-        {
-          char combined[MAX_INITIAL_PROMPT];
-          Buffer initial_prompt = { combined, sizeof (combined), 0 };
-
-          if (build_prompt_with_attachments (prompt, &initial_prompt) < 0)
-            break;
-          memcpy (prompt, combined, sizeof (prompt));
-        }
       if (!one_shot && prompt[0] == '!')
         {
           if (no_shell)
             print_formatted ("error: shell commands are disabled by --no-shell\n");
           else
             run_shell_prompt (prompt + 1);
+          continue;
+        }
+      if (!one_shot && prompt[0] == '@')
+        {
+          handle_file_command (prompt + 1);
           continue;
         }
       if (!one_shot && (strcmp (prompt, "/exit") == 0 || strcmp (prompt, "/quit") == 0))
@@ -5892,6 +5957,14 @@ ai_main (int argc, char **argv)
             handle_skill_command (prompt + 7);
           else
             print_formatted ("usage: /skill <name>; /skills lists them\n");
+          continue;
+        }
+      if (!one_shot && strncmp (prompt, "/file", 5) == 0)
+        {
+          if (prompt[5] == ' ')
+            handle_file_command (prompt + 6);
+          else
+            print_formatted ("usage: /file <path> or @ <path> attaches the file to the next prompt\n");
           continue;
         }
       if (!one_shot && strcmp (prompt, "/compact") == 0)
@@ -5954,9 +6027,22 @@ ai_main (int argc, char **argv)
                            "/model <name>   switch model\n"
                            "/skills         list skills\n"
                            "/skill <name>   load a skill\n"
+                           "/file <path>    attach a text file to the next prompt\n"
+                           "@ <path>        same as /file\n"
                            "! <command>     run shell command\n"
                            "/exit, /quit    exit\n");
           continue;
+        }
+      /* Attachments queue until the next real prompt; command lines are
+         never their carrier, so this runs after the dispatches above. */
+      if (!one_shot && attachment_count != 0)
+        {
+          char combined[MAX_INITIAL_PROMPT];
+          Buffer initial_prompt = { combined, sizeof (combined), 0 };
+
+          if (build_prompt_with_attachments (prompt, &initial_prompt) < 0)
+            break;
+          memcpy (prompt, combined, sizeof (prompt));
         }
       if (add_text_message ("user", prompt, 0) < 0)
         {
