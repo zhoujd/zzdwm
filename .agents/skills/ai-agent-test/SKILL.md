@@ -71,7 +71,7 @@ Build an unstripped binary when a failure needs stepping through under gdb:
 ./tools/ai/agent/build.sh -b
 ```
 
-`build.sh -b` (the default `build.sh` action) passes `DEBUG=yes` to make;
+`build.sh -b` (or `build`) passes `DEBUG=yes` to make;
 `make -C tools/ai/agent DEBUG=yes ai` is the direct equivalent. `DEBUG=yes`
 swaps `-Os` for `-g -O0` and drops the link-time strip while keeping the
 static link and the hardening flags, so gdb sees symbols on the same shape of

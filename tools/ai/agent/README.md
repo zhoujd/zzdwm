@@ -7,11 +7,10 @@ command boundary.
 
 ## Build
 
-`build.sh` with no argument (or `-b`) builds an unstripped debug binary for
-gdb:
+`build.sh build` (or `-b`) builds an unstripped debug binary for gdb:
 
 ```sh
-tools/ai/agent/build.sh
+tools/ai/agent/build.sh -b
 ```
 
 Build the release agent and optional ncurses TUI with:
@@ -60,6 +59,9 @@ Run the integration and binary checks with:
 make -C tools/ai/agent test
 ```
 
+`build.sh test` (or `make test-ai`) runs the session-replay suite, kept out
+of `make test` because it compiles patched files with `cc`.
+
 The release build uses the local toolchain: it links `ai` statically when
 `cc` can link `ncursesw` that way, and otherwise falls back to a dynamically
 linked binary with a note. Each model request runs in a joined worker thread
@@ -73,8 +75,9 @@ the `zhoujd/alpine` Docker image with:
 tools/ai/agent/build.sh publish
 ```
 
-Override the image with `MUSL_IMG`. `build.sh` also accepts `build`, `release`,
-and `clean`.
+Override the image with `MUSL_IMG`. `build.sh` also accepts `build` (the
+debug build), `release`, `install`, `test`, and `clean`; a bare
+`build.sh` prints that list.
 
 Install `ai` into `/usr/local/bin` by default, or another directory with
 `DEST`:
