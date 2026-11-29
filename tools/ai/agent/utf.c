@@ -13,7 +13,7 @@
  */
 #include <stdarg.h>
 #include <string.h>
-#include "plan9.h"
+#include "def.h"
 #include "utf.h"
 
 enum

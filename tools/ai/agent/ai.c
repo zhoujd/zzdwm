@@ -29,7 +29,7 @@
 
 #include "version.h"
 
-#include "agent.h"
+#include "def.h"
 #include "tool.h"
 #include "landlock.h"
 #include "config.h"

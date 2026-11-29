@@ -1,5 +1,8 @@
+#ifndef AI_DEF_H
+#define AI_DEF_H
+
 /*
- * compiler directive on Plan 9
+ * compiler directive
  */
 #ifndef USED
 #define USED(x)                                                                                                        \
@@ -29,3 +32,13 @@ typedef unsigned long ulong;
 
 #undef nelem
 #define nelem(x) (sizeof (x) / sizeof (x)[0])
+
+/*
+ * agent limits and exit codes
+ */
+#define MAX_MODEL 128
+#define MAX_ATTACHMENTS 8
+#define EXIT_TIMEOUT 124
+#define EXIT_CANCELLED 130
+
+#endif
