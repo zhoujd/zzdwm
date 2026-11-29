@@ -33,6 +33,7 @@
 #include "tool.h"
 #include "landlock.h"
 #include "config.h"
+#include "util.h"
 
 #include "cJSON.h"
 
@@ -68,7 +69,6 @@
 #define MAX_HOST 128
 #define MAX_PATH 384
 #define MAX_KEY 512
-#define MAX_LINE 8192
 #define MAX_COMMAND 8192
 #define MAX_PLAN 4096
 #define MAX_ID 256
@@ -113,13 +113,6 @@ typedef struct
   size_t length;
   MessageRole role;
 } Message;
-
-typedef struct
-{
-  char *data;
-  size_t capacity;
-  size_t length;
-} Buffer;
 
 typedef enum
 {
@@ -368,26 +361,6 @@ append_live_steering (char *steer, size_t capacity)
   return appended;
 }
 
-static int
-write_all (int fd, const char *data, size_t length)
-{
-  while (length > 0)
-    {
-      ssize_t written = write (fd, data, length);
-      if (written < 0)
-        {
-          if (errno == EINTR)
-            continue;
-          return -1;
-        }
-      if (written == 0)
-        return -1;
-      data += written;
-      length -= (size_t)written;
-    }
-  return 0;
-}
-
 static const char *
 terminal_style (const char *text)
 {
@@ -446,45 +419,6 @@ print_formatted (const char *format, ...)
     output_partial_line = text[length - 1] != '\n';
   if (style != NULL)
     write_all (STDOUT_FILENO, "\033[0m", 4);
-}
-
-/* Data-derived text — model answers, tool output, endpoint messages — is
-   content, not a terminal program: one stray "ESC ( 0" inside a streamed
-   answer leaves the terminal in the DEC graphics charset, and every later
-   line renders as line drawing until something resets it. Such bytes
-   therefore reach the screen with their control bytes rendered visible:
-   \n, \r, and \t are text structure and pass through, every other control
-   byte and DEL prints as \xNN in the notation escape_line already quotes
-   for the model, and bytes 0x80 and above are untouched UTF-8. Nothing is
-   concealed, and nothing written this way can reprogram the terminal.
-   Returns the number of input bytes consumed; the output is always
-   NUL-terminated. */
-static size_t
-sanitize_data_text (char *output, size_t capacity, const char *data, size_t length)
-{
-  static const char digits[] = "0123456789abcdef";
-  size_t position = 0;
-  size_t index;
-
-  if (capacity == 0)
-    return 0;
-  /* Keep room behind the worst four-byte escape an iteration can emit. */
-  for (index = 0; index < length && position + 4 < capacity; index++)
-    {
-      unsigned char byte = (unsigned char)data[index];
-
-      if (byte == '\n' || byte == '\r' || byte == '\t' || (byte >= 0x20 && byte != 0x7f))
-        output[position++] = (char)byte;
-      else
-        {
-          output[position++] = '\\';
-          output[position++] = 'x';
-          output[position++] = digits[byte >> 4];
-          output[position++] = digits[byte & 15];
-        }
-    }
-  output[position] = 0;
-  return index;
 }
 
 /* Echo data text of any size with sanitize_data_text's escapes, in
@@ -743,147 +677,6 @@ clear_steering (void)
   pthread_mutex_unlock (&steering_mutex);
 }
 
-static int
-buffer_append (Buffer *buffer, const char *data, size_t length)
-{
-  if (length > buffer->capacity - buffer->length)
-    return -1;
-  memcpy (buffer->data + buffer->length, data, length);
-  buffer->length += length;
-  return 0;
-}
-
-static int
-buffer_append_string (Buffer *buffer, const char *data)
-{
-  return buffer_append (buffer, data, strlen (data));
-}
-
-__attribute__ ((format (printf, 2, 3))) static int
-buffer_append_formatted (Buffer *buffer, const char *format, ...)
-{
-  char text[MAX_LINE];
-  va_list arguments;
-  int length;
-
-  va_start (arguments, format);
-  length = vsnprintf (text, sizeof (text), format, arguments);
-  va_end (arguments);
-  if (length < 0)
-    return -1;
-  return buffer_append (buffer, text, (size_t)length);
-}
-
-/* Byte length of the UTF-8 sequence starting at data[0], bounded by the
-   remaining length: 1 for ASCII, 2 to 4 for a well-formed sequence, and 0
-   when those bytes cannot decode — a lone continuation, an overlong form,
-   a surrogate half, a value past U+10FFFF, or a sequence cut short at the
-   end of the buffer. The endpoint decodes the whole request body as UTF-8
-   and answers HTTP 400 when it cannot, so this gate is what every byte
-   embedded in a request has to pass. */
-static size_t
-utf8_sequence_length (const char *data, size_t length)
-{
-  unsigned char lead = (unsigned char)data[0];
-  unsigned char minimum = 0x80;
-  unsigned char maximum = 0xBF;
-  size_t expected;
-  size_t index;
-
-  if (lead < 0x80)
-    return 1;
-  /* 0xC0 and 0xC1 start nothing but overlong ASCII; 0xF5 and beyond pass
-     U+10FFFF. */
-  if (lead < 0xC2 || lead > 0xF4)
-    return 0;
-  expected = lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
-  if (length < expected)
-    return 0;
-  for (index = 1; index < expected; index++)
-    if (((unsigned char)data[index] & 0xC0) != 0x80)
-      return 0;
-  /* The lead range already rejects the overlong two-byte forms and values
-     past U+10FFFF; these second-byte windows also reject the overlong
-     three- and four-byte forms and both surrogate halves. */
-  if (lead == 0xE0)
-    minimum = 0xA0;
-  else if (lead == 0xED)
-    maximum = 0x9F;
-  else if (lead == 0xF0)
-    minimum = 0x90;
-  else if (lead == 0xF4)
-    maximum = 0x8F;
-  if ((unsigned char)data[1] < minimum || (unsigned char)data[1] > maximum)
-    return 0;
-  return expected;
-}
-
-/* Append the body of one JSON string: structural bytes as JSON escapes,
-   and multi-byte UTF-8 passed through only when it decodes. Tool output,
-   file bodies, and piped context arrive as raw bytes, and a file or
-   command that is not UTF-8 must not reach the endpoint verbatim — the
-   body stops being decodable and every request fails with HTTP 400.
-   Each undecodable byte is instead quoted as \xNN, the notation the
-   patch errors and the terminal echo already use, so the byte stays
-   visible to the model and nothing is silently replaced. */
-static int
-append_json_string_body (Buffer *buffer, const char *data, size_t length)
-{
-  static const char digits[] = "0123456789abcdef";
-  size_t index;
-
-  for (index = 0; index < length; index++)
-    {
-      unsigned char byte = (unsigned char)data[index];
-      char escaped[7];
-      size_t sequence;
-
-      if (byte == '"' || byte == '\\')
-        {
-          escaped[0] = '\\';
-          escaped[1] = (char)byte;
-          if (buffer_append (buffer, escaped, 2) < 0)
-            return -1;
-        }
-      else if (byte == '\b' || byte == '\f' || byte == '\n' || byte == '\r' || byte == '\t')
-        {
-          escaped[0] = '\\';
-          escaped[1] = (char)(byte == '\b' ? 'b' : byte == '\f' ? 'f' : byte == '\n' ? 'n' : byte == '\r' ? 'r' : 't');
-          if (buffer_append (buffer, escaped, 2) < 0)
-            return -1;
-        }
-      else if (byte < 0x20)
-        {
-          snprintf (escaped, sizeof (escaped), "\\u%04x", (unsigned int)byte);
-          if (buffer_append (buffer, escaped, 6) < 0)
-            return -1;
-        }
-      else
-        {
-          sequence = byte < 0x80 ? 1 : utf8_sequence_length (data + index, length - index);
-          if (sequence != 0)
-            {
-              if (buffer_append (buffer, data + index, sequence) < 0)
-                return -1;
-              index += sequence - 1;
-            }
-          else
-            {
-              /* Five body bytes — the escaped backslash, then xNN — so the
-                 decoded string holds the four-character notation. */
-              escaped[0] = '\\';
-              escaped[1] = '\\';
-              escaped[2] = 'x';
-              escaped[3] = digits[byte >> 4];
-              escaped[4] = digits[byte & 15];
-              if (buffer_append (buffer, escaped, 5) < 0)
-                return -1;
-            }
-        }
-    }
-  return 0;
-}
-
 /* Quote the undecodable bytes of one stored session line so a transcript
    saved before the UTF-8 gate re-enters the conversation as decodable
    JSON. The line already parsed as cJSON, so every byte above 0x7F sits
@@ -927,64 +720,6 @@ quote_undecodable_bytes (const char *line, size_t length, char *output, size_t c
   output[position] = 0;
   *quoted_length = position;
   return 0;
-}
-
-static int
-append_json_string (Buffer *buffer, const char *data, size_t length)
-{
-  if (buffer_append_string (buffer, "\"") < 0 || append_json_string_body (buffer, data, length) < 0
-      || buffer_append_string (buffer, "\"") < 0)
-    return -1;
-  return 0;
-}
-
-static int
-append_json_text (Buffer *buffer, const char *data)
-{
-  return append_json_string (buffer, data, strlen (data));
-}
-
-static int
-append_xml_escaped (Buffer *buffer, const char *data, size_t length)
-{
-  size_t index;
-
-  for (index = 0; index < length; index++)
-    {
-      const char *replacement = NULL;
-
-      switch (data[index])
-        {
-        case '&':
-          replacement = "&amp;";
-          break;
-        case '<':
-          replacement = "&lt;";
-          break;
-        case '>':
-          replacement = "&gt;";
-          break;
-        case '\"':
-          replacement = "&quot;";
-          break;
-        case '\'':
-          replacement = "&apos;";
-          break;
-        default:
-          if (buffer_append (buffer, data + index, 1) < 0)
-            return -1;
-          continue;
-        }
-      if (buffer_append_string (buffer, replacement) < 0)
-        return -1;
-    }
-  return 0;
-}
-
-static int
-append_xml_text (Buffer *buffer, const char *data)
-{
-  return append_xml_escaped (buffer, data, strlen (data));
 }
 
 /* Index range of the oldest prunable message unit: system messages stay,
@@ -1207,41 +942,16 @@ add_text_message (const char *role, const char *content, int system)
 }
 
 static void
-trim_spaces (char *text)
-{
-  size_t length = strlen (text);
-  size_t start = 0;
-
-  while (start < length && (text[start] == ' ' || text[start] == '\t'))
-    start++;
-  while (
-      length > start
-      && (text[length - 1] == ' ' || text[length - 1] == '\t' || text[length - 1] == '\r' || text[length - 1] == '\n'))
-    length--;
-  memmove (text, text + start, length - start);
-  text[length - start] = 0;
-}
-
-static void
-strip_quotes (char *text)
-{
-  size_t length = strlen (text);
-
-  if (length < 2)
-    return;
-  if ((text[0] == '"' && text[length - 1] == '"') || (text[0] == '\'' && text[length - 1] == '\''))
-    {
-      memmove (text, text + 1, length - 2);
-      text[length - 2] = 0;
-    }
-}
-
-static void
 copy_skill_field (char *destination, size_t capacity, char *value)
 {
   trim_spaces (value);
   strip_quotes (value);
-  snprintf (destination, capacity, "%s", value);
+  /* %.*s rather than %s: the precision states the same bound as the size,
+     so the compiler can see the copy cannot run past the field, which
+     -Wformat-truncation under -Werror demands once inlining gives it
+     concrete source and destination sizes. The output is identical either
+     way; snprintf truncates and terminates in both forms. */
+  snprintf (destination, capacity, "%.*s", (int)(capacity - 1), value);
 }
 
 static int

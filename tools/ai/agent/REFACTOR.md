@@ -73,13 +73,18 @@ moved, so extraction only ever creates one new outward dependency.
   untouched tree; save the output as the comparison point.
 - Land this document; track progress by ticking phases here (TODO is empty).
 
-### Phase 1 - util.c (string, buffer, UTF-8 helpers)
+### Phase 1 - util.c (string, buffer, UTF-8 helpers) [DONE]
 
 Move: bounded copy/trim/prefix helpers, print/format helpers, the Buffer type
 and buffer_append* family, utf8_sequence_length and the other UTF-8 gates.
 These are pure functions over caller-owned storage - zero globals move.
 util.h exposes only functions; the Buffer typedef lives there.
 Gate: build + `make test`.
+Done: 13 helpers plus the Buffer typedef and MAX_LINE moved verbatim;
+clean build under -Werror, `make test` 208/208, `make test-ai` green,
+`git diff --check` clean. One -Werror-only change stayed in ai.c:
+copy_skill_field's snprintf uses `%.*s` so -Wformat-truncation can
+see the copy cannot run past the field; output is byte-identical.
 
 ### Phase 2 - json.c (cJSON wrappers)
 
