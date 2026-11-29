@@ -1,0 +1,212 @@
+# Refactoring ai.c into modules
+
+ai.c is 6,136 lines holding the whole CLI agent backend: transport, protocol,
+session persistence, prompt assembly, jobs, shell execution, tool calls, and
+argument parsing. The tree already has the module convention this plan follows:
+tool.c, config.c, landlock.c, cJSON.c, editor.c, and tui.c are separate units
+with doc-commented headers (see config.h and tool.h). This plan carves ai.c
+along the same seams, one green commit at a time.
+
+## Goals
+
+- **No behavior change.** Identical CLI flags, identical request bodies,
+  byte-compatible .ai/<name>.jsonl transcripts, identical intervention modes
+  (allow / edit / steer / refuse / quit), identical --full-access steering.
+- **Every phase leaves the tree green:** `make` builds with -Wall -Wextra
+  -Werror, `make test` passes, `git diff --check` is clean.
+- **ai.c shrinks to an orchestration core** (main loop, response processing,
+  tool dispatch, shared runtime state) under ~1,500 lines; each new module is
+  200-900 lines with a single responsibility.
+
+## Non-goals
+
+- No new dependencies (C11 + libc + existing cJSON only).
+- No API or protocol changes, no flag renames, no prompt-text rewrites.
+- No cosmetic rewrites of code that already works; move code, do not re-draft
+  it. Fix style only where -Werror forces it.
+
+## Constraints that shape the mechanics
+
+- **Makefile:** each module needs `OBJ += <name>.o` and its header in
+  `HEADERS` (headers are force-fed to the compiler; any header change rebuilds
+  all objects - that is fine and intended).
+- **PATH_MAX:** musl hides it under a bare -std=c11 unit, so every new header
+  that touches PATH_MAX copies the fallback guard from tool.h.
+- **version.h stamping:** version.sh stamps date+short-HEAD at build time, so
+  the publish rebuild must happen after the last source commit, never before.
+- **Tool-call arguments stay a JSON string**, never an object - the encoding
+  path (append_tool_call_arguments) is the most guardrail-sensitive code in the
+  file and moves late, under tests.
+- **Streaming state is volatile and thread-touched** (stream_available,
+  stream_flushed, stream_active, plus call_endpoint_threaded); it stays inside
+  one module and never leaks into headers as externs.
+
+## Current structure (what moves where)
+
+| ai.c region | Contents | Destination |
+|---|---|---|
+| L1-289 | includes, macros, Message/Buffer/ToolCall/Skill/Job types, ~200 statics | split across modules (see Shared state) |
+| L290-~750 | signal/terminal, print/format helpers, string helpers | util.c |
+| L747-~1200 | Buffer append family, UTF-8 helpers (utf8_sequence_length ...) | util.c |
+| ~1200-1576 | JSON helpers, message store, skill loading | json.c, message.c, skills.c |
+| L1576-3145 | endpoint config (parse_timeout_seconds, valid_host, configure_endpoint, configure_environment), connect/build_request/post/retries/sleep_slices | transport.c |
+| L1892-, L203- | session resume/find_newest_session, transcript writes | session.c |
+| SSE cluster | stream_append_data ... receive_stream, receive_response | transport.c (stream half) |
+| L3177-3241 | call_endpoint_threaded | transport.c |
+| L3241-3548 | context/prompt building (read_context_chunk, append_context_*, build_one_shot_prompt, build_prompt_with_attachments) | prompt.c |
+| read_line/read_multiline | live input, LiveInput, steering ring | steering.c |
+| append_tool_result/output/arguments | tool-history encoding | toolcall.c |
+| L3554-3993 | run_command, task_run, build_shell_message, run_shell_prompt, capture_chunk | run.c |
+| L3985-4189 | jobs subsystem (job_*, MAX_JOBS, Job table) | jobs.c |
+| L4194-4632 | job I/O, command_decision/patch_decision/stop_decision, post_execution_steer, normalize_scoped_path, validate_workspace_command | run.c (with steering.c for I/O) |
+| L4635-5521 | process_tool_calls, parse_tool_call, compact_messages, record_usage, process_response | stays in ai.c; parsing moves to toolcall.c |
+| L5524-6136 | usage, valid_session_name, parse_arguments, ai_main | cli.c (ai_main stays) |
+
+## Phases
+
+Order is leaf-first: each phase moves code that depends on nothing not yet
+moved, so extraction only ever creates one new outward dependency.
+
+### Phase 0 - baseline (no code changes)
+
+- Record `make test` (and `make test-ai` where cc is available) green on the
+  untouched tree; save the output as the comparison point.
+- Land this document; track progress by ticking phases here (TODO is empty).
+
+### Phase 1 - util.c (string, buffer, UTF-8 helpers)
+
+Move: bounded copy/trim/prefix helpers, print/format helpers, the Buffer type
+and buffer_append* family, utf8_sequence_length and the other UTF-8 gates.
+These are pure functions over caller-owned storage - zero globals move.
+util.h exposes only functions; the Buffer typedef lives there.
+Gate: build + `make test`.
+
+### Phase 2 - json.c (cJSON wrappers)
+
+Move the escape/build helpers that wrap cJSON. Still pure. Gate: build +
+`make test`.
+
+### Phase 3 - jobs.c
+
+Move the Job table, job_by_id, print_jobs_status, reap_jobs, job_terminate,
+jobs_shutdown, job_spawn. The table statics become module-private; the
+dispatcher already calls through a narrow surface. Gate: build + `make test`;
+also run `make test-ai` if available (jobs appear in replayed sessions).
+
+### Phase 4 - session.c
+
+Move session_name/session_path/session_file statics, resume_session,
+find_newest_session, and the transcript write path. The module owns the
+`.ai/<name>.jsonl` format; nothing else may write transcripts. Gate: build +
+`make test-ai` (session replay) + `make test`.
+
+### Phase 5 - transport.c (HTTP + SSE)
+
+Move endpoint validation/config (parse_timeout_seconds, valid_host,
+configure_endpoint, configure_environment), connect_endpoint, build_request,
+transient_network_error, post_endpoint_once, call_endpoint,
+call_endpoint_threaded, sleep_slices, and the stream_* / receive_* family with
+their volatile statics. All endpoint and stream state becomes module-private.
+Gate: build + `make test` (the pty harness exercises the full HTTP loop
+against its fake endpoint).
+
+### Phase 6 - prompt.c
+
+Move SYSTEM_PROMPT, ONE_SHOT_PROMPT, read_context_chunk,
+append_context_header/file, append_piped_context, append_attachment_context,
+build_one_shot_prompt, build_prompt_with_attachments. Gate: build +
+`make test`.
+
+### Phase 7 - steering.c, then run.c
+
+steering.c: LiveInput, the steering ring, read_line, read_multiline,
+read_interactive_line/multiline, and post_execution_steer's input half.
+run.c: run_command, task_run, build_shell_message, run_shell_prompt,
+capture_chunk, normalize_scoped_path, contains_outside_path,
+validate_workspace_command, and the decision functions
+(command_decision, patch_decision, stop_decision, post_execution_steer).
+The intervention modes are load-bearing guardrails - move, do not reshape.
+Gate: build + `make test` (the harness drives every intervention mode).
+
+### Phase 8 - toolcall.c
+
+Move ToolCall/ToolKind, parse_tool_call, append_tool_result,
+append_tool_output, append_tool_call_arguments (the JSON-string guardrail),
+and the skills loader if it has not landed earlier. Gate: build +
+`make test`; manually verify a malformed tool call still surfaces verbatim.
+
+### Phase 9 - cli.c and the monsters
+
+Move usage, valid_session_name, parse_arguments to cli.c. Then decompose in
+place, one commit each:
+
+- **process_tool_calls (453 lines)** -> a table of per-tool handlers
+  (terminal, plan, read_file, list_dir, apply_patch, start_job, job_status,
+  stop_job, task) plus shared pre/post logic.
+- **ai_main (383)** -> flag-group helpers matching cli.c's parsing groups.
+- **parse_arguments (173), parse_tool_call (148), task_run (147),
+  run_command (147)** -> extract the cohesive inner blocks.
+
+Gate per commit: build + `make test`.
+
+### Phase 10 - final gates and publish
+
+- `make clean && make test` and `make test-ai` (full suite).
+- `./build.sh -p` (musl, static); verify with `file` (statically linked) and
+  `readelf -lW` (RW GNU_STACK, GNU_RELRO).
+- `git diff --check`.
+- Commit the source changes, **rerun build.sh -p**, copy ai to
+  libexec/ai/ai, commit as "Update libexec/ai/ai". Never commit
+  tools/ai/agent/ai itself. Update README.md if module layout is described
+  there; retire this document or keep it as the ticked record.
+
+## Shared state strategy
+
+ai.c carries ~200 statics. Policy per phase:
+
+1. **Module-owned, module-private** wherever possible (jobs table, session
+   paths, stream state, endpoint config) - the config.c pattern: statics plus
+   a narrow function API, no externs.
+2. **Genuinely cross-cutting runtime flags only** (interrupted,
+   agent_exit_status) go into one small state module with a
+   `<state>.h` declaring them; `interrupted` is a volatile sig_atomic_t
+   written from a signal handler, so its declaration and every read site keep
+   the volatile qualifier exactly.
+3. Never pass a "context god struct" - it would freeze today's accidental
+   coupling into an API. Modules take explicit parameters, as tool.c already
+   does with (root, path, result).
+
+## Mechanics for every extraction
+
+1. Create `<module>.c` with the moved functions, unchanged.
+2. Create `<module>.h` with the AI_<MODULE>_H guard, a block comment per
+   prototype stating semantics, failure mode, and return codes (config.h /
+   tool.h style), and the PATH_MAX guard if needed.
+3. Delete the code from ai.c, include the header, add the .o and header to the
+   Makefile.
+4. Turn statics that cross the boundary into module-private state behind new
+   functions - not externs.
+5. `make` clean under -Werror (watch for unused-parameter and
+   missing-prototypes fallout), then `make test`.
+6. One commit: "Refactor ai.c: extract <module>".
+
+## Highest-risk areas (why the order is what it is)
+
+- **append_tool_call_arguments / tool-call encoding** - the JSON-string rule
+  and the keep-malformed-args-visible rule; moved late (phase 8) so the test
+  harness is the only change-witness.
+- **Session replay format** - session.c moves only after test_ai.py is
+  confirmed runnable, because it replays transcripts byte-for-byte.
+- **Threaded streaming + signal handler flags** - volatile state and EINTR
+  loops in transport.c and the interrupted flag; the pty harness's
+  interrupt test covers the signal path.
+- **Intervention decisions** - moved as a block so allow/edit/steer/refuse/
+  quit and post-command --full-access steering stay together.
+
+## Definition of done
+
+- ai.c under ~1,500 lines, no function over ~150.
+- Every module has a doc-commented header, module-private state, and no
+  externs except the single state module.
+- Full suite green, musl static publish binary rebuilt after the final
+  commit, libexec/ai/ai updated, this document ticked.
