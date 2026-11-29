@@ -34,6 +34,7 @@
 #include "landlock.h"
 #include "config.h"
 #include "util.h"
+#include "json.h"
 
 #include "cJSON.h"
 
@@ -1495,20 +1496,6 @@ configure_environment (void)
   if (value != NULL)
     landlock_enabled = strcmp (value, "0") != 0;
   subagent_depth = getenv ("AI_SUBAGENT") != NULL;
-  return 0;
-}
-
-static int
-copy_json_string (const cJSON *item, char *output, size_t capacity)
-{
-  const char *value;
-
-  if (!cJSON_IsString (item) || capacity == 0)
-    return -1;
-  value = cJSON_GetStringValue (item);
-  if (strlen (value) >= capacity)
-    return -1;
-  strcpy (output, value);
   return 0;
 }
 

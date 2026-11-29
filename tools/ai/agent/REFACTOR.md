@@ -86,10 +86,18 @@ clean build under -Werror, `make test` 208/208, `make test-ai` green,
 copy_skill_field's snprintf uses `%.*s` so -Wformat-truncation can
 see the copy cannot run past the field; output is byte-identical.
 
-### Phase 2 - json.c (cJSON wrappers)
+### Phase 2 - json.c (cJSON wrappers) [DONE]
 
 Move the escape/build helpers that wrap cJSON. Still pure. Gate: build +
 `make test`.
+Done: copy_json_string moved verbatim (the append_json_* build
+primitives already live in util.c from Phase 1, so json.c is the pure
+cJSON-wrapper seam); clean build under -Werror, `make test` 208/208,
+`make test-ai` green, `git diff --check` clean. Operational note:
+launch full-suite runs detached (`setsid ... </dev/null`) - a run left
+on the controlling tty gets job-control-stopped by SIGTTIN when the
+pty-harness child reads /dev/tty from a background group, which looks
+like a hang (one run froze at 50%).
 
 ### Phase 3 - jobs.c
 
