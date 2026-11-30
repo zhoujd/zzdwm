@@ -43,6 +43,11 @@ typedef unsigned long ulong;
 #define MAX_PATH 384
 #define MAX_PLAN 4096
 #define MAX_SUMMARY (8 * 1024)
+#define MAX_ID 256
+#define MAX_TOOL_CALLS 8
+#define MAX_RESPONSE (256 * 1024)
+#define MAX_TIMEOUT 1800
+#define DEFAULT_ENDPOINT "http://127.0.0.1:8090/v1/chat/completions"
 #define EXIT_TIMEOUT 124
 #define EXIT_CANCELLED 130
 

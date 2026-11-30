@@ -169,7 +169,7 @@ GNU_RELRO), suite 208/208 OK against the publish binary, test-ai green,
 immediate re-run of the identical binary was 208/208 OK — tmux/timing flake,
 not a regression (test-ai passed both times).
 
-### Phase 5 - transport.c (HTTP + SSE)
+### Phase 5 - transport.c (HTTP + SSE) [DONE]
 
 Move endpoint validation/config (parse_timeout_seconds, valid_host,
 configure_endpoint, configure_environment), connect_endpoint, build_request,
@@ -178,6 +178,52 @@ call_endpoint_threaded, sleep_slices, and the stream_* / receive_* family with
 their volatile statics. All endpoint and stream state becomes module-private.
 Gate: build + `make test` (the pty harness exercises the full HTTP loop
 against its fake endpoint).
+Done: valid_host, valid_header_value, header_equal, the stream_* family
+(append_data, dispatch, feed_line, feed_bytes, flush_output, finish),
+receive_stream, receive_response, connect_endpoint,
+transient_network_error, call_endpoint_once, sleep_slices, call_endpoint,
+run_endpoint_request, the SSE preamble (StreamState and its event/data
+buffers), and the EndpointRequest/EndpointWait typedefs moved verbatim —
+mechanically diffed against the previous commit: only the four export renames
+(parse_timeout_seconds, configure_endpoint, post_endpoint_once,
+call_endpoint_threaded → transport_*, `static` dropped) and the documented
+seam lines differ. The endpoint/stream statics (endpoint, api_host, api_path,
+api_port, api_key, api_timeout, resolve_transient, stream_printed_content,
+stream_terminated) are module-private. New narrow functions:
+transport_set_api_key and transport_set_timeout (the two assignments lifted
+out of configure_environment), four read-only getters for the startup banner,
+and transport_stream_printed_content (process_response reads it to skip
+re-printing a body the stream receiver already echoed). Seams, all
+behavior-preserving: (1) build_request stays in ai.c (deviation from the plan
+text) and is registered once in ai_main via transport_set_request_builder;
+call_endpoint_once builds every attempt — including each retry — through the
+hook, so a retry resends exactly the first attempt's bytes. It assembles the
+live conversation from the message store; moving it would need externs or a
+parameter list longer than the function, the shape the shared-state strategy
+forbids. (2) The live-input hooks (begin_live_input, live_steering_prompt,
+poll_live_input, end_live_input) are registered once in ai_main via
+transport_set_live_input — the editor.h printer/checker precedent. The
+ui_mode || !one_shot gate is evaluated once at registration (neither changes
+after parse_arguments); the transport's wait loop checks only the cached
+flag. (3) configure_environment stays in ai.c (deviation) as the
+configuration distributor: it reads AI_* settings and flag overrides, then
+calls transport_configure_endpoint, transport_set_api_key, and
+transport_set_timeout. (4) begin_live_input became void — its return was
+always 0 and the one caller ignored it; the hook typedef is void (*)(void).
+MAX_ID, MAX_TOOL_CALLS, MAX_RESPONSE, MAX_TIMEOUT, and DEFAULT_ENDPOINT
+moved to def.h (shared with ai.c's store and buffers); MAX_ENDPOINT,
+MAX_HOST, MAX_KEY, MAX_HTTP_ATTEMPTS, MAX_RETRY_AFTER, and MAX_REQUEST
+became transport-private with unchanged values (mechanically checked).
+state.c/state.h created this phase as the plan's single shared-state module:
+interrupted and agent_exit_status are set by ai.c's signal handlers and read
+in the transport's request loop, so they cross the module boundary as the
+sanctioned externs; the volatile sig_atomic_t qualifiers are kept at every
+read and write. Six dead includes left ai.c with the moved code
+(sys/select.h, sys/socket.h, netinet/in.h, arpa/inet.h, netdb.h, time.h;
+pthread.h stays for steering_mutex, poll.h for the live-input and subagent
+read loops). Gates: host -Werror build green, musl static publish green
+(statically linked, RW GNU_STACK, GNU_RELRO), suite 208/208 OK against the
+publish binary, test-ai green, `git diff --check` clean.
 
 ### Phase 6 - prompt.c
 
