@@ -14,14 +14,10 @@
 
 #include <ncurses.h>
 
-#include "utf.h"
-
 #include "def.h"
-
+#include "utf.h"
 #include "config.h"
-
 #include "editor.h"
-
 #include "version.h"
 
 #define MAX_INPUT 8192

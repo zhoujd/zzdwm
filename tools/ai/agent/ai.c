@@ -11,8 +11,6 @@
 #include <termios.h>
 #include <unistd.h>
 
-#include "version.h"
-
 #include "def.h"
 #include "tool.h"
 #include "skill.h"
@@ -29,10 +27,8 @@
 #include "state.h"
 #include "transport.h"
 #include "cli.h"
-
-#include "cJSON.h"
-
 #include "editor.h"
+#include "version.h"
 
 #define DEFAULT_MODEL "glm-5.3"
 #define MAX_MESSAGES 24
@@ -140,7 +136,6 @@ interrupt_is_pending (void)
 {
   return interrupted;
 }
-
 
 /* Quote the undecodable bytes of one stored session line so a transcript
    saved before the UTF-8 gate re-enters the conversation as decodable
@@ -507,10 +502,6 @@ parse_positive_integer (const char *text, int maximum)
   return (int)value;
 }
 
-
-
-
-
 static int
 configure_environment (void)
 {
@@ -590,7 +581,6 @@ configure_environment (void)
   return 0;
 }
 
-
 /* Replay a saved session into the live conversation. Stored lines are the
    exact message objects previously sent, so they are re-added with only
    their undecodable bytes quoted — a transcript saved before the UTF-8 gate
@@ -669,16 +659,6 @@ resume_session (const char *path)
   print_formatted ("[session] resumed %zu messages from %s\n", restored, path);
   return 0;
 }
-
-
-
-
-
-
-
-
-
-
 
 static int
 build_request (char *request, size_t capacity, size_t *length)
@@ -833,15 +813,6 @@ build_request (char *request, size_t capacity, size_t *length)
   *length = buffer.length;
   return 0;
 }
-
-
-
-
-
-
-
-
-
 
 static int
 add_assistant_response (const char *content, const ToolCall *calls, size_t call_count)
