@@ -1,0 +1,168 @@
+#define _GNU_SOURCE
+
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "prompt.h"
+#include "util.h"
+
+/* Cap on the attachment and piped-stdin context added ahead of a prompt. */
+#define MAX_PROMPT_CONTEXT (64 * 1024)
+
+#define SYSTEM_PROMPT                                                                                                  \
+  "You are a senior Linux systems and software engineer working directly on the user's host. "                         \
+  "Diagnose methodically, state assumptions and impact, prefer read-only commands first, "                             \
+  "and finish with a concise conclusion. Request exactly one non-interactive terminal command "                        \
+  "per tool call. Never launch interactive TUIs or editors. Disable pagers when supported "                            \
+  "(for example --no-pager or PAGER=cat) and explicitly limit large output. Do not assume "                            \
+  "working directory or shell environment persists across calls. Never conceal or misrepresent command "               \
+  "output. Prefer the purpose-built file tools over shell equivalents: read_file for viewing file "                    \
+  "contents, list_dir for inspecting directories, and apply_patch with unique exact SEARCH/REPLACE "                   \
+  "blocks for creating, editing, or deleting files; use terminal commands for builds, searches, and "                  \
+  "everything else. For any multi-step task, first record a checklist with the plan tool and keep it current "         \
+  "as steps complete; the latest plan stays pinned in every later request. "                                           \
+  "Stop and ask the human before using sudo, modifying system paths (/etc, /usr, /var), "                              \
+  "restarting services, or performing any destructive, ambiguous, or out-of-scope action."
+
+/* One-shot runs have no second turn: asking the human anything strands the
+   task, so the model must settle for itself. */
+#define ONE_SHOT_PROMPT                                                                                                \
+  "One-shot mode: this prompt is the only user input and no follow-up answer will "                                    \
+  "arrive. Do not end with questions or requests for confirmation; weigh the options, "                                \
+  "pick the most reasonable and safest course yourself, state the assumptions you make, "                              \
+  "and carry the task to completion."
+
+const char *
+prompt_system (void)
+{
+  return SYSTEM_PROMPT;
+}
+
+const char *
+prompt_one_shot (void)
+{
+  return ONE_SHOT_PROMPT;
+}
+
+static int
+read_context_chunk (FILE *source, Buffer *buffer, const char *description, size_t *context_length)
+{
+  char chunk[4096];
+  size_t read_length;
+  size_t total = 0;
+
+  while ((read_length = fread (chunk, 1, sizeof (chunk), source)) != 0)
+    {
+      if (memchr (chunk, 0, read_length) != NULL)
+        {
+          print_formatted ("error: %s contains a NUL byte\n", description);
+          return -1;
+        }
+      total += read_length;
+      if (*context_length + total > MAX_PROMPT_CONTEXT)
+        {
+          print_formatted ("error: one-shot context exceeds %d bytes\n", MAX_PROMPT_CONTEXT);
+          return -1;
+        }
+      if (append_xml_escaped (buffer, chunk, read_length) < 0)
+        return -1;
+    }
+  if (ferror (source))
+    {
+      print_formatted ("error: cannot read %s\n", description);
+      return -1;
+    }
+  return 0;
+}
+
+static int
+append_context_header (Buffer *buffer, const char *tag, const char *path)
+{
+  if (buffer_append_string (buffer, "<") < 0 || buffer_append_string (buffer, tag) < 0)
+    return -1;
+  if (path != NULL)
+    {
+      if (buffer_append_string (buffer, " path=\"") < 0 || append_xml_text (buffer, path) < 0
+          || buffer_append_string (buffer, "\"") < 0)
+        return -1;
+    }
+  return buffer_append_string (buffer, ">\n");
+}
+
+static int
+append_context_file (Buffer *buffer, const char *path, size_t *context_length)
+{
+  FILE *source;
+
+  if (strcmp (path, "-") == 0)
+    {
+      print_formatted ("error: '-' is not supported for -f; pipe stdin instead\n");
+      return -1;
+    }
+  source = fopen (path, "rb");
+  if (source == NULL)
+    {
+      print_formatted ("error: cannot open %s: %s\n", path, strerror (errno));
+      return -1;
+    }
+  if (append_context_header (buffer, "file", path) < 0 || read_context_chunk (source, buffer, path, context_length) < 0
+      || buffer_append_string (buffer, "\n</file>\n\n") < 0)
+    {
+      fclose (source);
+      return -1;
+    }
+  fclose (source);
+  return 0;
+}
+
+static int
+append_piped_context (Buffer *buffer, size_t *context_length, int one_shot_mode)
+{
+  int first;
+
+  if (!one_shot_mode || isatty (STDIN_FILENO))
+    return 0;
+  first = fgetc (stdin);
+  if (first == EOF)
+    return 0;
+  ungetc (first, stdin);
+  if (append_context_header (buffer, "stdin", NULL) < 0
+      || read_context_chunk (stdin, buffer, "piped stdin", context_length) < 0
+      || buffer_append_string (buffer, "\n</stdin>\n\n") < 0)
+    return -1;
+  return 0;
+}
+
+static int
+append_attachment_context (Buffer *buffer, const char *const *paths, int count)
+{
+  size_t context_length = 0;
+  int index;
+
+  for (index = 0; index < count; index++)
+    if (append_context_file (buffer, paths[index], &context_length) < 0)
+      return -1;
+  return 0;
+}
+
+int
+prompt_build_one_shot (const char *prompt, Buffer *buffer, const char *const *paths, int count, int one_shot_mode)
+{
+  size_t context_length = 0;
+
+  if (append_attachment_context (buffer, paths, count) < 0)
+    return -1;
+  if (append_piped_context (buffer, &context_length, one_shot_mode) < 0)
+    return -1;
+  return buffer_append_string (buffer, prompt);
+}
+
+int
+prompt_build_with_attachments (const char *prompt, Buffer *buffer, const char *const *paths, int count)
+{
+  if (append_attachment_context (buffer, paths, count) < 0)
+    return -1;
+  return buffer_append_string (buffer, prompt);
+}

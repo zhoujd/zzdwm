@@ -225,12 +225,31 @@ read loops). Gates: host -Werror build green, musl static publish green
 (statically linked, RW GNU_STACK, GNU_RELRO), suite 208/208 OK against the
 publish binary, test-ai green, `git diff --check` clean.
 
-### Phase 6 - prompt.c
+### Phase 6 - prompt.c [DONE]
 
 Move SYSTEM_PROMPT, ONE_SHOT_PROMPT, read_context_chunk,
 append_context_header/file, append_piped_context, append_attachment_context,
 build_one_shot_prompt, build_prompt_with_attachments. Gate: build +
 `make test`.
+Done: read_context_chunk, append_context_header, and append_context_file
+moved verbatim (mechanically diffed against the previous commit: no
+differences). SYSTEM_PROMPT and ONE_SHOT_PROMPT moved byte-identical and are
+served through prompt_system ()/prompt_one_shot (); conversation_reset's two
+seeding calls pass the getters straight into add_text_message. The two
+public builders were renamed prompt_build_one_shot /
+prompt_build_with_attachments; the four seam lines are the ai.c statics that
+became parameters — attachment_paths/attachment_count enter both builders
+as paths/count and one_shot enters the one-shot builder as one_shot_mode
+(append_piped_context and append_attachment_context thread them down
+unchanged). Passing the parse-time attachment list as parameters keeps its
+single source of truth in ai.c's argument store and avoids both externs
+and a registration copy. MAX_PROMPT_CONTEXT became prompt-private (only
+read_context_chunk used it; MAX_INITIAL_PROMPT stays in ai.c for the
+prompt buffers). No includes left ai.c: the moving code's stdio, string,
+errno, and unistd uses (isatty, STDIN_FILENO) all remain in the live-input
+and terminal code. Gates: host -Werror build green, musl static publish
+green (statically linked, RW GNU_STACK, GNU_RELRO), suite 208/208 OK
+against the publish binary, test-ai green, `git diff --check` clean.
 
 ### Phase 7 - steering.c, then run.c
 
