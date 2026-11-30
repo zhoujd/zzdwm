@@ -1,6 +1,14 @@
-# Add a Waiting Heartbeat During AI Requests
+# Add a Waiting Heartbeat During AI Requests [DONE]
 
-Status: the endpoint wait shows nothing until the first content byte
+Status: complete and validated. The plain-terminal wait loop prints
+`[waiting for the model... Ns]` every 3 seconds, refreshed in place with
+`\r` wraps; the first content byte ends it, and it is erased before the
+error notices when the request ends without content. The TUI border
+reads ` AI is working (Ns) `, counted from `[AI request active]` and
+redrawn about once a second. Under `ui_mode` the backend prints nothing
+(the TUI owns the display). Tests: heartbeat shows on a slow first
+response, is erased after content, and is silent under `--ui` (3 new in
+test_agent.py); the TUI border counter has its own tmux test.
 arrives. Reasoning models spend that window emitting `reasoning_content`
 deltas the scanner discards, so the terminal sits silent for tens of
 seconds and it reads as a hang. Two visible gaps, two surfaces:
@@ -41,6 +49,10 @@ Implementation sketch:
   (the pane code already matches `[AI request active]` verbatim), or
   keep the border string built from an elapsed counter passed at
   redraw; the border refresh must not steal focus from the input pane.
+- The plain-terminal heartbeat must stay silent when the backend runs
+  under the TUI (`ui_mode`): the TUI draws its own border counter, and
+  heartbeat lines written into the pipe would land in the pane as
+  junk. Gate both the print and the erase on `!ui_mode`.
 - Suite: assert the heartbeat appears on a delayed empty response
   (`run_agent_later` with `delay`), disappears once content streams,
   and leaves no partial line before `[AI request inactive]`.
