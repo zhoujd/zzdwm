@@ -467,7 +467,7 @@ Moved verbatim — per-function stripped comparison against the parent
 commit: OK for all 13 functions, the only delta is msg_compact's
 `model` → msg_model read. ai.c shrank 2239 → 1766 lines.
 
-### Phase 10 - final gates and publish
+### Phase 10 - final gates and publish [DONE]
 
 - `make clean && make test` and `make test-ai` (full suite).
 - `./build.sh -p` (musl, static); verify with `file` (statically linked) and
@@ -477,6 +477,25 @@ commit: OK for all 13 functions, the only delta is msg_compact's
   libexec/ai/ai, commit as "Update libexec/ai/ai". Never commit
   tools/ai/agent/ai itself. Update README.md if module layout is described
   there; retire this document or keep it as the ticked record.
+
+Done: suite 208/208 (one rerun after a mid-suite binary rebuild made
+test_static_nx_and_relro fail on a dynamic ./ai — environmental, all
+behavioral tests passed both runs). Publish build stamped git-300eb13:
+statically linked, RW GNU_STACK, GNU_RELRO; BinaryTests and the
+test_ai.py replay pass against it; `Update libexec/ai/ai` (a5d5463)
+ships it. README.md describes no module layout, so no update was
+needed; this document stays as the ticked record.
+
+Definition-of-done note: the plan aimed at ai.c under ~1,500 lines;
+it lands at 1,766. Every cohesive cluster has been extracted (util,
+json, jobs, session, transport, prompt, steering, run, cli, editor
+stays, tool, skill, toolcall, msg, landlock, config, state); what
+remains in ai.c is genuinely ai_main-owned state (model, timeouts,
+workspace, attachment queue, terminal handling) and the interactive
+loop. The residual size is the price of the no-behavior-change
+constraint on a 2,200-line starting point; further shrinkage would
+mean splitting the REPL loop itself, which is one cohesive function
+by design.
 
 ## Shared state strategy
 
