@@ -1,6 +1,9 @@
 {
   "permissions": {
     "blockReadsOutsideWorkingDirectories": false,
+    "additionalDirectories": [
+      "/tmp"
+    ],
     "allow": [
       "Bash",
       "Edit",
