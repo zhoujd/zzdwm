@@ -3637,7 +3637,7 @@ class AgentTests(unittest.TestCase):
             text=True,
             timeout=5,
         ).stdout
-        thoughts = output.split("2. AI Command Status")[0]
+        thoughts = output.split("AI Command Status")[0]
         self.assertEqual(thoughts.count("[Plan updated]:"), 1)
         self.assertIn("1. [x] echo alpha", thoughts)   # the latest checklist is shown
         self.assertIn("done", thoughts)
@@ -3682,7 +3682,7 @@ class AgentTests(unittest.TestCase):
             text=True,
             timeout=5,
         ).stdout
-        thoughts = output.split("2. AI Command Status")[0]
+        thoughts = output.split("AI Command Status")[0]
         self.assertIn("[Plan cleared]", thoughts)
         self.assertNotIn("[Plan updated]:", thoughts)
         self.assertNotIn("goal: one step", thoughts)
@@ -3938,7 +3938,7 @@ class AgentTests(unittest.TestCase):
             text=True,
             timeout=5,
         ).stdout
-        self.assertIn("3. Decision (RET submit)", output)
+        self.assertIn("Decision (RET submit)", output)
         subprocess.run(["tmux", "send-keys", "-t", server, "a"], check=True)
         subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
         time.sleep(0.2)
@@ -3949,7 +3949,7 @@ class AgentTests(unittest.TestCase):
             text=True,
             timeout=5,
         ).stdout
-        self.assertIn("3. Prompt (C-J newline, RET submit)", output)
+        self.assertIn("Prompt (C-J newline, RET submit)", output)
 
     def test_tui_patch_approval_routes_and_applies(self):
         if shutil.which("tmux") is None:
@@ -4012,7 +4012,7 @@ class AgentTests(unittest.TestCase):
                     text=True,
                     timeout=5,
                 ).stdout
-                if "3. Decision (RET submit)" in output:
+                if "Decision (RET submit)" in output:
                     decision = output
                     break
                 time.sleep(0.2)
@@ -5280,8 +5280,8 @@ class AgentTests(unittest.TestCase):
         output = wait_for(lambda text: "pushed-after-scroll" not in text)
         self.assertNotIn("pushed-after-scroll", output)
         press("Tab")
-        output = wait_for(lambda text: "2. AI Command Status [*]" in text)
-        self.assertIn("2. AI Command Status [*]", output)
+        output = wait_for(lambda text: "AI Command Status [*]" in text)
+        self.assertIn("AI Command Status [*]", output)
         press("Tab")
         output = wait_for(lambda text: "pushed-after-scroll" in text)
         self.assertIn("pushed-after-scroll", output)

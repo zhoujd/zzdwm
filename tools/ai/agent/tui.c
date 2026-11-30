@@ -433,7 +433,7 @@ draw_pane_status (PaneId pane_id, WINDOW *border, int height, int width)
 static const char *
 input_title (void)
 {
-  return input_mode == INPUT_MULTILINE ? " 3. Prompt (C-J newline, RET submit) " : " 3. Decision (RET submit) ";
+  return input_mode == INPUT_MULTILINE ? " Prompt (C-J newline, RET submit) " : " Decision (RET submit) ";
 }
 
 static void
@@ -505,7 +505,7 @@ redraw_pane_border (PaneId pane_id)
 {
   int start_y;
   int height;
-  const char *title = pane_id == PANE_THOUGHTS ? "1. AI & User Thoughts" : "2. AI Command Status";
+  const char *title = pane_id == PANE_THOUGHTS ? "User & AI Thoughts" : "AI Command Status";
 
   content_pane_geometry (pane_id, &start_y, &height);
   if (panes[pane_id].border == NULL)
@@ -584,8 +584,8 @@ redraw_layout (void)
   destroy_layout ();
   content_pane_geometry (PANE_THOUGHTS, &thoughts_y, &thoughts_height);
   content_pane_geometry (PANE_COMMANDS, &commands_y, &commands_height);
-  create_pane (PANE_THOUGHTS, thoughts_height, thoughts_y, "1. AI & User Thoughts");
-  create_pane (PANE_COMMANDS, commands_height, commands_y, "2. AI Command Status");
+  create_pane (PANE_THOUGHTS, thoughts_height, thoughts_y, "User & AI Thoughts");
+  create_pane (PANE_COMMANDS, commands_height, commands_y, "AI Command Status");
   input_window = newwin (BOTTOM_HEIGHT, terminal_width, terminal_height - BOTTOM_HEIGHT, 0);
   leaveok (input_window, FALSE);
   scrollok (input_window, TRUE);
