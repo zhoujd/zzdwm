@@ -20,9 +20,10 @@ OBJ := \
 	config.o \
 	util.o \
 	json.o \
-	jobs.o
+	jobs.o \
+	session.o
 
-HEADERS = def.h editor.h tool.h landlock.h config.h util.h json.h jobs.h
+HEADERS = def.h editor.h tool.h landlock.h config.h util.h json.h jobs.h session.h
 
 # Compiler, linker, and their flags. DEBUG keeps the static link and
 # the hardening flags but swaps -Os for -g -O0 and drops the link-time

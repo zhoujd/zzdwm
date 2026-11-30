@@ -130,12 +130,44 @@ this Bash environment has no controlling tty, so the phase-2 SIGTTIN
 hazard does not apply — use a tracked background command and wait for its
 completion.
 
-### Phase 4 - session.c
+### Phase 4 - session.c [DONE]
 
 Move session_name/session_path/session_file statics, resume_session,
 find_newest_session, and the transcript write path. The module owns the
 `.ai/<name>.jsonl` format; nothing else may write transcripts. Gate: build +
 `make test-ai` (session replay) + `make test`.
+Done: the five statics moved behind a function API (session_set_name/
+session_named, session_target_set/clear/target, find_newest_session, and the
+write family); session_open, session_restart, session_write_line,
+session_log_plan, and find_newest_session moved verbatim (mechanically
+diffed against the previous commit: only `static` dropped). MAX_NAME,
+MAX_PATH, MAX_PLAN, and MAX_SUMMARY moved to def.h. Seam changes, all
+behavior-preserving: (1) -S's ".ai/%s.jsonl" target construction folded from
+ai_main into session_set_name — the same two snprintfs, and nothing read the
+target between parse time and that point. (2) session_rewrite_compacted's
+prologue and summary block became session_rewrite_begin/session_log_summary;
+the summary builder returns -1 exactly where the inline block did a plain
+return, so a build failure still abandons the rewrite before the plan and
+message records. (3) session_open's live subagent_depth read became a one-time
+session_subagent mirror set right after configure_environment loads
+AI_SUBAGENT — no transcript write can precede that point and the flag never
+changes afterwards. (4) add_message's two replay gates and resume_session's
+bracketing now go through session_replaying ()/session_replay_begin/end.
+One -Werror-only change: the --resume length error prints (size_t)MAX_PATH
+for %zu — same value, same text. Deviation from the plan text: resume_session
+stays in ai.c — it restores records into the message store (messages[],
+current_plan, context_summary, add_message), which is core orchestration
+state; moving it would need externs or the state module the shared-state
+strategy defers. The ownership rule still holds: every transcript byte
+funnels through session.c's session_write_line and nothing outside session.c
+opens the file for writing; ai.c's only remaining session-file access is
+resume_session's read. ai.c's <sys/stat.h> include went with find_newest_
+session (dirent.h stays: load_skills_from uses it). Gates: host -Werror
+build green, musl static publish green (statically linked, RW GNU_STACK,
+GNU_RELRO), suite 208/208 OK against the publish binary, test-ai green,
+`git diff --check` clean. One suite run reported a single error; an
+immediate re-run of the identical binary was 208/208 OK — tmux/timing flake,
+not a regression (test-ai passed both times).
 
 ### Phase 5 - transport.c (HTTP + SSE)
 

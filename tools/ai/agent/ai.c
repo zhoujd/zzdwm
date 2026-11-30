@@ -19,7 +19,6 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
-#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -35,6 +34,7 @@
 #include "util.h"
 #include "json.h"
 #include "jobs.h"
+#include "session.h"
 
 #include "cJSON.h"
 
@@ -68,14 +68,10 @@
 
 #define MAX_ENDPOINT 512
 #define MAX_HOST 128
-#define MAX_PATH 384
 #define MAX_KEY 512
-#define MAX_PLAN 4096
 #define MAX_ID 256
-#define MAX_NAME 128
 #define MAX_TOOL_CALLS 8
 #define MAX_MESSAGES 24
-#define MAX_SUMMARY (8 * 1024)
 #define MAX_SUMMARY_REQUEST (192 * 1024)
 #define COMPACTION_MIN_ROUNDS 4
 #define DEFAULT_TOOL_ROUNDS 128
@@ -187,15 +183,8 @@ static long total_prompt_tokens;
 static long total_completion_tokens;
 static long last_prompt_tokens;
 static long response_rounds;
-static FILE *session_file;
-static int session_save_failed;
-static int session_replaying;
 static int session_continue;
 static const char *session_resume_path;
-/* -S <name>: the transcript persists to .ai/<name>.jsonl. Empty means the
-   run is ephemeral — no transcript and no .ai/ directory created. */
-static char session_name[MAX_NAME];
-static char session_path[MAX_PATH];
 static int one_shot;
 static const char *attachment_paths[MAX_ATTACHMENTS];
 /* -f paths point into argv and live for the whole run; /file and @
@@ -609,120 +598,18 @@ drop_oldest_message (void)
   print_formatted ("[context] Dropped the oldest non-system message.\n");
 }
 
-/* Session persistence: every non-system message is appended, one JSON
-   object per line, so a restart can replay the conversation. The file is
-   opened lazily on the first logged message and flushed per line, which
-   keeps a kill from losing more than the in-flight line. Without -S,
-   --continue, or --resume there is no session: nothing is written and
-   .ai/ is never created. */
-static void
-session_open (const char *mode)
-{
-  int needs_separator = 0;
-
-  /* A subagent's transcript is the task tool result in the parent's
-     session; a second writer appending to the same file is corruption
-     risk for no benefit. */
-  if (session_file != NULL || session_save_failed || subagent_depth)
-    return;
-  if (session_path[0] == 0)
-    return;
-  /* Only the built-in .ai/<name>.jsonl location needs the directory;
-     an explicit --resume path is responsible for its own parent. */
-  if (strncmp (session_path, ".ai/", 4) == 0)
-    mkdir (".ai", 0777);
-  if (mode[0] == 'a')
-    {
-      /* A kill can leave a half-written final line; appending straight
-         after it would glue two records together. */
-      FILE *probe = fopen (session_path, "rb");
-
-      if (probe != NULL)
-        {
-          if (fseek (probe, -1, SEEK_END) == 0 && fgetc (probe) != '\n')
-            needs_separator = 1;
-          fclose (probe);
-        }
-    }
-  session_file = fopen (session_path, mode);
-  if (session_file == NULL)
-    {
-      session_save_failed = 1;
-      print_formatted ("[session] cannot open %s for saving: %s\n", session_path, strerror (errno));
-      return;
-    }
-  if (needs_separator)
-    fputc ('\n', session_file);
-}
-
-/* /new starts a fresh conversation, so the transcript restarts too;
-   --continue then replays what was on screen, not replaced context. */
-static void
-session_restart (void)
-{
-  if (session_file != NULL)
-    fclose (session_file);
-  session_file = NULL;
-  session_save_failed = 0;
-  session_open ("w");
-}
-
-static void
-session_write_line (const char *line, size_t length)
-{
-  session_open ("a");
-  if (session_file == NULL)
-    return;
-  if (fwrite (line, 1, length, session_file) != length || fputc ('\n', session_file) == EOF
-      || fflush (session_file) != 0 || fdatasync (fileno (session_file)) < 0)
-    {
-      print_formatted ("[session] write failed; saving disabled: %s\n", strerror (errno));
-      fclose (session_file);
-      session_file = NULL;
-      session_save_failed = 1;
-    }
-}
-
-static void
-session_log_plan (const char *checklist)
-{
-  char line[2 * MAX_PLAN + 32];
-  Buffer buffer = { line, sizeof (line), 0 };
-
-  if (session_replaying || session_save_failed)
-    return;
-  if (buffer_append_string (&buffer, "{\"role\":\"_plan\",\"content\":") < 0
-      || append_json_text (&buffer, checklist) < 0 || buffer_append_string (&buffer, "}") < 0)
-    return;
-  session_write_line (line, buffer.length);
-}
-
 /* Compaction rewrote history, so the transcript is rebuilt from the live
    conversation: --continue then resumes the compacted session instead of
    resurrecting the pruned bloat. */
 static void
 session_rewrite_compacted (void)
 {
-  char summary_line[2 * MAX_SUMMARY + 32];
-  Buffer summary_buffer = { summary_line, sizeof (summary_line), 0 };
   size_t index;
 
-  if (session_save_failed || subagent_depth)
+  if (!session_rewrite_begin ())
     return;
-  if (session_file != NULL)
-    fclose (session_file);
-  session_file = NULL;
-  session_open ("w");
-  if (session_file == NULL)
+  if (summary_active && session_log_summary (context_summary) < 0)
     return;
-  if (summary_active)
-    {
-      if (buffer_append_string (&summary_buffer, "{\"role\":\"_summary\",\"content\":") < 0
-          || append_json_text (&summary_buffer, context_summary) < 0
-          || buffer_append_string (&summary_buffer, "}") < 0)
-        return;
-      session_write_line (summary_line, summary_buffer.length);
-    }
   if (plan_active)
     session_log_plan (current_plan);
   for (index = 0; index < message_count; index++)
@@ -740,7 +627,7 @@ add_message (const char *json, size_t length, MessageRole role)
      falls through to the plain drop below — compaction must never cost the
      session. Rate-limited: one summarize attempt per few rounds, success or
      not, so a failing endpoint is not re-queried on every later message. */
-  if (message_count == MAX_MESSAGES && !session_replaying
+  if (message_count == MAX_MESSAGES && !session_replaying ()
       && response_rounds - compaction_round >= COMPACTION_MIN_ROUNDS)
     {
       size_t start;
@@ -763,7 +650,7 @@ add_message (const char *json, size_t length, MessageRole role)
   messages[message_count].length = length;
   messages[message_count].role = role;
   message_count++;
-  if (role != ROLE_SYSTEM && !session_replaying)
+  if (role != ROLE_SYSTEM && !session_replaying ())
     session_write_line (json, length);
   return 0;
 }
@@ -1367,7 +1254,7 @@ resume_session (const char *path)
   file = fopen (path, "r");
   if (file == NULL)
     return -1;
-  session_replaying = 1;
+  session_replay_begin ();
   while (fgets (line, sizeof (line), file) != NULL)
     {
       size_t length = strlen (line);
@@ -1419,45 +1306,10 @@ resume_session (const char *path)
         }
       cJSON_Delete (item);
     }
-  session_replaying = 0;
+  session_replay_end ();
   fclose (file);
   print_formatted ("[session] resumed %zu messages from %s\n", restored, path);
   return 0;
-}
-
-/* --continue without -S: the flag still means "the latest saved session",
-   so pick the newest .jsonl under .ai/ — named sessions and the legacy
-   session.jsonl compete on mtime, one second of resolution and first
-   match winning ties. Leaves session_path empty when nothing is saved,
-   which keeps the run ephemeral. */
-static void
-find_newest_session (void)
-{
-  DIR *directory = opendir (".ai");
-  struct dirent *entry;
-  time_t newest = -1;
-
-  if (directory == NULL)
-    return;
-  while ((entry = readdir (directory)) != NULL)
-    {
-      const char *suffix = strrchr (entry->d_name, '.');
-      char path[MAX_PATH];
-      struct stat info;
-
-      if (suffix == NULL || strcmp (suffix, ".jsonl") != 0)
-        continue;
-      if (snprintf (path, sizeof (path), ".ai/%s", entry->d_name) >= (int)sizeof (path))
-        continue;
-      if (stat (path, &info) < 0 || !S_ISREG (info.st_mode))
-        continue;
-      if (info.st_mtime > newest)
-        {
-          newest = info.st_mtime;
-          snprintf (session_path, sizeof (session_path), "%s", path);
-        }
-    }
-  closedir (directory);
 }
 
 /* Streaming (SSE) response handling. When the endpoint answers with
@@ -4892,7 +4744,7 @@ parse_arguments (int argc, char **argv)
               fprintf (stderr, "error: -S requires a session name\n");
               return -1;
             }
-          if (session_name[0] != 0)
+          if (session_named ())
             {
               fprintf (stderr, "error: -S may only be supplied once\n");
               return -1;
@@ -4907,7 +4759,7 @@ parse_arguments (int argc, char **argv)
               fprintf (stderr, "error: -S session name must be a plain filename part of 1 to %d bytes\n", MAX_NAME);
               return -1;
             }
-          snprintf (session_name, sizeof (session_name), "%s", argv[index]);
+          session_set_name (argv[index]);
         }
       else if (strcmp (argv[index], "--continue") == 0)
         {
@@ -4930,14 +4782,14 @@ parse_arguments (int argc, char **argv)
               fprintf (stderr, "error: --resume may only be supplied once and excludes --continue\n");
               return -1;
             }
-          if (session_name[0] != 0)
+          if (session_named ())
             {
               fprintf (stderr, "error: --resume excludes -S; the path already names a session\n");
               return -1;
             }
-          if (strlen (argv[index]) >= sizeof (session_path))
+          if (strlen (argv[index]) >= MAX_PATH)
             {
-              fprintf (stderr, "error: --resume path must be shorter than %zu bytes\n", sizeof (session_path));
+              fprintf (stderr, "error: --resume path must be shorter than %zu bytes\n", (size_t)MAX_PATH);
               return -1;
             }
           session_resume_path = argv[index];
@@ -5076,6 +4928,7 @@ ai_main (int argc, char **argv)
   editor_set_interrupt_checker (interrupt_is_pending);
   if (configure_environment () < 0)
     return 2;
+  session_subagent_set (subagent_depth);
   if (workspace_directory != NULL && realpath (workspace_directory, workspace_root) == NULL)
     {
       fprintf (stderr, "error: cannot resolve workspace directory: %s\n", strerror (errno));
@@ -5112,10 +4965,8 @@ ai_main (int argc, char **argv)
   /* Transcript persistence is opt-in: -S <name> targets .ai/<name>.jsonl,
      --resume keeps appending to its file, and --continue picks the newest
      saved .jsonl under .ai (the -S one when a name is given). With none of
-     them the run is ephemeral and .ai/ is never created. */
-  session_path[0] = 0;
-  if (session_name[0] != 0)
-    snprintf (session_path, sizeof (session_path), ".ai/%s.jsonl", session_name);
+     them the run is ephemeral and .ai/ is never created. The target was
+     chosen by -S at parse time; --resume and --continue set it below. */
   if (!one_shot)
     {
       print_formatted ("ai %s %s %s interactive AI agent\n", VERSION, BUILD_DATE, BUILD_REVISION);
@@ -5138,7 +4989,7 @@ ai_main (int argc, char **argv)
           else
             print_formatted ("Sandbox: lexical path filter (landlock unavailable on this kernel)\n");
         }
-      print_formatted ("Session: %s\n", session_path[0] != 0 ? session_path : "ephemeral (-S <name> saves it)");
+      print_formatted ("Session: %s\n", session_target ()[0] != 0 ? session_target () : "ephemeral (-S <name> saves it)");
     }
   if (!one_shot)
     {
@@ -5160,8 +5011,8 @@ ai_main (int argc, char **argv)
     }
   if (session_resume_path != NULL)
     {
-      snprintf (session_path, sizeof (session_path), "%s", session_resume_path);
-      if (resume_session (session_path) < 0)
+      session_target_set (session_resume_path);
+      if (resume_session (session_target ()) < 0)
         {
           fprintf (stderr, "error: cannot read session %s: %s\n", session_resume_path, strerror (errno));
           return 2;
@@ -5169,17 +5020,17 @@ ai_main (int argc, char **argv)
     }
   else if (session_continue)
     {
-      if (session_name[0] == 0)
+      if (!session_named ())
         find_newest_session ();
-      if (session_path[0] == 0 || resume_session (session_path) < 0)
+      if (session_target ()[0] == 0 || resume_session (session_target ()) < 0)
         {
           /* A named session is an explicit opt-in, so a missing one still
              starts recording at .ai/<name>.jsonl; unnamed --continue with
              nothing to find stays ephemeral. */
-          if (session_name[0] == 0)
-            session_path[0] = 0;
+          if (!session_named ())
+            session_target_clear ();
           print_formatted ("[session] no previous session in %s; starting fresh\n",
-                           session_name[0] != 0 ? session_path : ".ai");
+                           session_named () ? session_target () : ".ai");
         }
     }
   for (;;)
