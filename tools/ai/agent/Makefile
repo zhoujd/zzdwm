@@ -129,7 +129,7 @@ $(OBJ): $(BUILD_FLAGS_FILE) $(VERSION_HEADER) $(HEADERS)
 $(VERSION_HEADER): FORCE
 	@./version.sh $@
 
-install: $(TARGET)
+install:
 	mkdir -p $(DEST)
 	install -m 0755 $(TARGET) $(DEST)/$(PROGRAM)
 
