@@ -8,7 +8,9 @@
    UTF-8 gating for endpoint-bound bytes, and in-place text trimming.
    Everything here is a pure function over storage the caller owns —
    nothing holds state, opens files, talks to the network, or writes to
-   the terminal. */
+   the terminal. The print seam at the end of this file is the one
+   exception: it holds the terminal styling and partial-line state
+   and writes to the standard output. */
 
 #define MAX_LINE 8192
 
@@ -91,5 +93,55 @@ void trim_spaces (char *text);
 /* Remove one matched pair of surrounding double or single quotes in
    place. */
 void strip_quotes (char *text);
+
+/* Terminal output seam: the printers every module funnels bytes
+   through, plus the pair of functions that configure their state. */
+
+/* Enable or disable prefix styling for the printers below; call once
+   before the first byte of output. */
+void terminal_styling_set (int enabled);
+
+/* Clear the partial-line flag so the next status marker starts on
+   its own line. */
+void print_partial_line_reset (void);
+
+/* Print one formatted line to the terminal: capped at MAX_LINE,
+   styled by terminal_style (), and tracked in the partial-line
+   flag. */
+__attribute__ ((format (printf, 1, 2)))
+void
+print_formatted (const char *format, ...);
+
+/* Echo data text of any size with sanitize_data_text's escapes, in
+   bounded pieces so a stream stays O(n). */
+int
+write_sanitized (const char *data, size_t length);
+
+/* One line of data text with the same escapes, printed through
+   print_formatted so its length cap and prefix styling match the raw
+   text it replaces. */
+void
+print_data_line (const char *text, size_t length);
+
+/* A constant label with one data string appended on the same line: the
+   combined text keeps the label's styling, and the data keeps its
+   escapes. */
+void
+print_labeled_data (const char *label, const char *text);
+
+/* Status markers must start on their own line; streamed deltas or command
+   output can leave the cursor mid-line, so step below that first. */
+void
+print_line_break (void);
+
+/* Print the two-line banner shown while a request runs with
+   live steering active. */
+void
+live_steering_prompt (void);
+
+/* The terminal editor prints its prompts through this so labels keep
+   their colors on redraws. */
+void
+print_editor_prompt (const char *text);
 
 #endif

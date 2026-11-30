@@ -270,3 +270,141 @@ strip_quotes (char *text)
       text[length - 2] = 0;
     }
 }
+
+/* Terminal output seam. Every byte the agent prints funnels through
+   these functions so styling, line capping, and the partial-line
+   flag stay in one place. terminal_styling_set () configures the
+   styling once before the first byte of output. */
+static int terminal_styling;
+/* True when the last byte written to stdout left the cursor mid-line. */
+static int output_partial_line;
+
+void
+terminal_styling_set (int enabled)
+{
+  terminal_styling = enabled;
+}
+
+void
+print_partial_line_reset (void)
+{
+  output_partial_line = 0;
+}
+
+static const char *
+terminal_style (const char *text)
+{
+  if (!terminal_styling)
+    return NULL;
+  while (*text == '\n' || *text == '\r')
+    text++;
+  if (strncmp (text, "error:", 6) == 0 || strncmp (text, "Error:", 6) == 0)
+    return "\033[1;31m";
+  if (strncmp (text, "[AI request", 12) == 0 || strncmp (text, "[live steering", 14) == 0
+      || strncmp (text, "[command", 8) == 0 || strncmp (text, "[context", 8) == 0 || strncmp (text, "[skill]", 7) == 0
+      || strncmp (text, "[shell", 6) == 0
+      || strncmp (text, "[job", 4) == 0
+      || strncmp (text, "[Plan", 5) == 0 || strncmp (text, "[force mode", 11) == 0
+      || strncmp (text, "[retrying", 9) == 0 || strncmp (text, "[usage]", 7) == 0
+      || strncmp (text, "[session]", 9) == 0 || strncmp (text, "[file read", 10) == 0
+      || strncmp (text, "[dir listing", 12) == 0 || strncmp (text, "[patch applied", 14) == 0)
+    return "\033[1;35m";
+  if (strncmp (text, "[AI requests command]", 21) == 0 || strncmp (text, "[AI Response]", 13) == 0
+      || strncmp (text, "[AI reads file]", 15) == 0 || strncmp (text, "[AI lists dir]", 14) == 0
+      || strncmp (text, "[AI starts job]", 15) == 0 || strncmp (text, "[AI stops job]", 14) == 0
+      || strncmp (text, "[AI requests patch]", 19) == 0)
+    return "\033[1;36m";
+  if (strncmp (text, "[You]", 5) == 0)
+    return "\033[1;32m";
+  return NULL;
+}
+
+__attribute__ ((format (printf, 1, 2)))
+void
+print_formatted (const char *format, ...)
+{
+  char text[MAX_LINE];
+  va_list arguments;
+  const char *style;
+  int length;
+
+  va_start (arguments, format);
+  length = vsnprintf (text, sizeof (text), format, arguments);
+  va_end (arguments);
+  if (length < 0)
+    return;
+  /* vsnprintf reports the untruncated length; clamp to what text holds. */
+  if (length >= (int)sizeof (text))
+    length = (int)sizeof (text) - 1;
+  style = terminal_style (text);
+  if (style != NULL)
+    write_all (STDOUT_FILENO, style, strlen (style));
+  if (write_all (STDOUT_FILENO, text, (size_t)length) < 0)
+    {
+      /* Output failures are not recoverable in this compact tool. */
+    }
+  else if (length > 0)
+    output_partial_line = text[length - 1] != '\n';
+  if (style != NULL)
+    write_all (STDOUT_FILENO, "\033[0m", 4);
+}
+
+int
+write_sanitized (const char *data, size_t length)
+{
+  char piece[MAX_LINE];
+  size_t offset = 0;
+
+  while (offset < length)
+    {
+      size_t consumed = sanitize_data_text (piece, sizeof (piece), data + offset, length - offset);
+
+      if (consumed == 0)
+        break;
+      if (write_all (STDOUT_FILENO, piece, strlen (piece)) < 0)
+        return -1;
+      offset += consumed;
+    }
+  /* A newline survives escaping, so the last raw byte decides whether the
+     cursor sits mid-line; an empty write leaves the state alone. */
+  if (length > 0)
+    output_partial_line = data[length - 1] != '\n';
+  return 0;
+}
+
+void
+print_data_line (const char *text, size_t length)
+{
+  char escaped[MAX_LINE];
+
+  sanitize_data_text (escaped, sizeof (escaped), text, length);
+  print_formatted ("%s\n", escaped);
+}
+
+void
+print_labeled_data (const char *label, const char *text)
+{
+  char escaped[MAX_LINE];
+
+  sanitize_data_text (escaped, sizeof (escaped), text, strlen (text));
+  print_formatted ("%s%s\n", label, escaped);
+}
+
+void
+print_line_break (void)
+{
+  if (output_partial_line)
+    print_formatted ("\n");
+}
+
+void
+live_steering_prompt (void)
+{
+  print_formatted ("[AI request active]\n[live steering active]\n");
+}
+
+void
+print_editor_prompt (const char *text)
+{
+  print_formatted ("%s", text);
+}

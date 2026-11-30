@@ -9,7 +9,6 @@
 #include <poll.h>
 #include <sys/select.h>
 #include <signal.h>
-#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -225,7 +224,6 @@ static int shell_direct;
 static volatile sig_atomic_t interrupted;
 static volatile sig_atomic_t agent_exit_status;
 static int ui_mode;
-static int terminal_styling;
 static Skill skills[MAX_SKILLS];
 static int skill_count;
 
@@ -360,138 +358,6 @@ append_live_steering (char *steer, size_t capacity)
       appended = 1;
     }
   return appended;
-}
-
-static const char *
-terminal_style (const char *text)
-{
-  if (!terminal_styling)
-    return NULL;
-  while (*text == '\n' || *text == '\r')
-    text++;
-  if (strncmp (text, "error:", 6) == 0 || strncmp (text, "Error:", 6) == 0)
-    return "\033[1;31m";
-  if (strncmp (text, "[AI request", 12) == 0 || strncmp (text, "[live steering", 14) == 0
-      || strncmp (text, "[command", 8) == 0 || strncmp (text, "[context", 8) == 0 || strncmp (text, "[skill]", 7) == 0
-      || strncmp (text, "[shell", 6) == 0
-      || strncmp (text, "[job", 4) == 0
-      || strncmp (text, "[Plan", 5) == 0 || strncmp (text, "[force mode", 11) == 0
-      || strncmp (text, "[retrying", 9) == 0 || strncmp (text, "[usage]", 7) == 0
-      || strncmp (text, "[session]", 9) == 0 || strncmp (text, "[file read", 10) == 0
-      || strncmp (text, "[dir listing", 12) == 0 || strncmp (text, "[patch applied", 14) == 0)
-    return "\033[1;35m";
-  if (strncmp (text, "[AI requests command]", 21) == 0 || strncmp (text, "[AI Response]", 13) == 0
-      || strncmp (text, "[AI reads file]", 15) == 0 || strncmp (text, "[AI lists dir]", 14) == 0
-      || strncmp (text, "[AI starts job]", 15) == 0 || strncmp (text, "[AI stops job]", 14) == 0
-      || strncmp (text, "[AI requests patch]", 19) == 0)
-    return "\033[1;36m";
-  if (strncmp (text, "[You]", 5) == 0)
-    return "\033[1;32m";
-  return NULL;
-}
-
-/* True when the last byte written to stdout left the cursor mid-line. */
-static int output_partial_line;
-
-static void
-print_formatted (const char *format, ...)
-{
-  char text[MAX_LINE];
-  va_list arguments;
-  const char *style;
-  int length;
-
-  va_start (arguments, format);
-  length = vsnprintf (text, sizeof (text), format, arguments);
-  va_end (arguments);
-  if (length < 0)
-    return;
-  /* vsnprintf reports the untruncated length; clamp to what text holds. */
-  if (length >= (int)sizeof (text))
-    length = (int)sizeof (text) - 1;
-  style = terminal_style (text);
-  if (style != NULL)
-    write_all (STDOUT_FILENO, style, strlen (style));
-  if (write_all (STDOUT_FILENO, text, (size_t)length) < 0)
-    {
-      /* Output failures are not recoverable in this compact tool. */
-    }
-  else if (length > 0)
-    output_partial_line = text[length - 1] != '\n';
-  if (style != NULL)
-    write_all (STDOUT_FILENO, "\033[0m", 4);
-}
-
-/* Echo data text of any size with sanitize_data_text's escapes, in
-   bounded pieces so a stream stays O(n). */
-static int
-write_sanitized (const char *data, size_t length)
-{
-  char piece[MAX_LINE];
-  size_t offset = 0;
-
-  while (offset < length)
-    {
-      size_t consumed = sanitize_data_text (piece, sizeof (piece), data + offset, length - offset);
-
-      if (consumed == 0)
-        break;
-      if (write_all (STDOUT_FILENO, piece, strlen (piece)) < 0)
-        return -1;
-      offset += consumed;
-    }
-  /* A newline survives escaping, so the last raw byte decides whether the
-     cursor sits mid-line; an empty write leaves the state alone. */
-  if (length > 0)
-    output_partial_line = data[length - 1] != '\n';
-  return 0;
-}
-
-/* One line of data text with the same escapes, printed through
-   print_formatted so its length cap and prefix styling match the raw
-   text it replaces. */
-static void
-print_data_line (const char *text, size_t length)
-{
-  char escaped[MAX_LINE];
-
-  sanitize_data_text (escaped, sizeof (escaped), text, length);
-  print_formatted ("%s\n", escaped);
-}
-
-/* A constant label with one data string appended on the same line: the
-   combined text keeps the label's styling, and the data keeps its
-   escapes. */
-static void
-print_labeled_data (const char *label, const char *text)
-{
-  char escaped[MAX_LINE];
-
-  sanitize_data_text (escaped, sizeof (escaped), text, strlen (text));
-  print_formatted ("%s%s\n", label, escaped);
-}
-
-/* Status markers must start on their own line; streamed deltas or command
-   output can leave the cursor mid-line, so step below that first. */
-static void
-print_line_break (void)
-{
-  if (output_partial_line)
-    print_formatted ("\n");
-}
-
-static void
-live_steering_prompt (void)
-{
-  print_formatted ("[AI request active]\n[live steering active]\n");
-}
-
-/* The terminal editor prints its prompts through this so labels keep
-   their colors on redraws. */
-static void
-print_editor_prompt (const char *text)
-{
-  print_formatted ("%s", text);
 }
 
 /* Handed to the editor so its blocking read aborts on a SIGINT that
@@ -1982,7 +1848,7 @@ stream_flush_output (int final)
   if (final && stream_printed_content && !stream_terminated)
     {
       write_all (STDOUT_FILENO, "\n", 1);
-      output_partial_line = 0;
+      print_partial_line_reset ();
       stream_terminated = 1;
     }
 }
@@ -5460,8 +5326,8 @@ ai_main (int argc, char **argv)
   {
     const char *term = getenv ("TERM");
 
-    terminal_styling = !ui_mode && isatty (STDOUT_FILENO) && getenv ("NO_COLOR") == NULL && term != NULL && term[0] != 0
-                       && strcmp (term, "dumb") != 0;
+    terminal_styling_set (!ui_mode && isatty (STDOUT_FILENO) && getenv ("NO_COLOR") == NULL && term != NULL && term[0] != 0
+                          && strcmp (term, "dumb") != 0);
     /* A previously run program can leave the terminal with the DEC graphics
        charset selected, and this run's own output would render as line
        drawing. Restore the default state before the first byte: G0 back to
