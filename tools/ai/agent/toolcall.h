@@ -15,13 +15,8 @@
    re-encodes a call's arguments as the JSON string the wire format
    nests inside the message JSON (the argument values are escaped for
    the argument object, then the whole argument text is escaped again
-   for the enclosing message string). The skills table, the tool-call
-   argument scratch buffer, and the parse rules are module-private.
-
-   The skills loader reads .agents/skills in the working directory and
-   ~/.ai/skills, project skills first (a duplicate name loses to the
-   project's), and exposes the catalog through lookups rather than the
-   table itself. */
+   for the enclosing message string). The tool-call argument scratch
+   buffer and the parse rules are module-private. */
 
 /* Where a finished tool-role message lands: the sink receives the
    complete message JSON and its length. Registered once from ai_main;
@@ -52,19 +47,5 @@ int toolcall_append_output (const ToolCall *call, const char *prefix, const char
    `buffer`, the wire-format nesting described above. Returns 0, or -1
    when the arguments cannot fit. */
 int toolcall_append_call_arguments (Buffer *buffer, const ToolCall *call);
-
-/* Load the skills catalog (project skills from .agents/skills, user
-   skills from ~/.ai/skills, project wins on duplicates, sorted by
-   name). A full budget prints a warning on stderr; nothing else
-   reports. */
-void toolcall_load_skills (void);
-
-/* The skill whose name or directory matches `name`, or NULL. */
-const Skill *toolcall_find_skill (const char *name);
-
-/* Catalog size and entry access (entries stay owned by the module;
-   index order is the sorted load order). */
-int toolcall_skill_count (void);
-const Skill *toolcall_skill_at (int index);
 
 #endif

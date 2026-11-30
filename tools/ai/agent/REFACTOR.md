@@ -426,7 +426,20 @@ blocks. Gates, every commit: host -Werror build green, musl static
 publish green (statically linked, RW GNU_STACK, GNU_RELRO), CLI smokes
 (--version, --bogus, -S a/b, -C /nonexistent, -t bad, -m value
 chaining, -e duplicate, --resume/-S exclusion), suite 208/208 OK
-against the publish binary, `git diff --check` clean.
+against the publish binary, `git diff --check` clean. Follow-up in the
+same phase: the skills catalog moved out of toolcall.c into skill.c
+(the catalog is a feature — loader, budget, system-prompt
+advertisement, /skills, /skill — and toolcall.c was only its landlord):
+Skill and its four dimension macros (MAX_SKILL_NAME, MAX_SKILL_DESC,
+MAX_SKILL_BODY, SKILLS_DIR) moved from tool.h to skill.h;
+toolcall_load_skills → skill_load_skills, toolcall_find_skill →
+skill_find, toolcall_skill_count → skill_count,
+toolcall_skill_at → skill_at (the table counter renamed skill_total so
+the accessor could take the module-prefixed name); MAX_SKILLS (64)
+stays skill-private; dirent.h left toolcall.c with the loader. Moved
+verbatim — stripped-line sequence check against the parent commit: OK,
+the only deltas are the four renames and the new doc comments. ai.c
+renamed its 12 call sites; everything else is untouched.
 
 ### Phase 10 - final gates and publish
 

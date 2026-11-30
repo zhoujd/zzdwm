@@ -15,6 +15,7 @@
 
 #include "def.h"
 #include "tool.h"
+#include "skill.h"
 #include "toolcall.h"
 #include "landlock.h"
 #include "config.h"
@@ -311,11 +312,11 @@ add_skills_message (void)
   const char *global_base = NULL;
   int index;
 
-  if (toolcall_skill_count () == 0)
+  if (skill_count () == 0)
     return 0;
-  for (index = 0; index < toolcall_skill_count () && global_base == NULL; index++)
-    if (strcmp (toolcall_skill_at (index)->base, SKILLS_DIR) != 0)
-      global_base = toolcall_skill_at (index)->base;
+  for (index = 0; index < skill_count () && global_base == NULL; index++)
+    if (strcmp (skill_at (index)->base, SKILLS_DIR) != 0)
+      global_base = skill_at (index)->base;
   if (global_base == NULL)
     {
       if (buffer_append_string (&buffer, "Skills available under " SKILLS_DIR "/<skill>/SKILL.md:\n") < 0)
@@ -326,9 +327,9 @@ add_skills_message (void)
                                     global_base)
            < 0)
     return -1;
-  for (index = 0; index < toolcall_skill_count (); index++)
+  for (index = 0; index < skill_count (); index++)
     {
-      const Skill *skill = toolcall_skill_at (index);
+      const Skill *skill = skill_at (index);
 
       if (strcmp (skill->name, skill->directory) == 0)
         {
@@ -368,7 +369,7 @@ handle_skill_command (char *name)
   size_t length;
 
   trim_spaces (name);
-  skill = toolcall_find_skill (name);
+  skill = skill_find (name);
   if (skill == NULL)
     {
       print_formatted ("error: unknown skill; /skills lists them\n");
@@ -1904,7 +1905,7 @@ setup_runtime (void)
   transport_set_live_input (steering_begin_live_input, live_steering_prompt, steering_poll_live_input,
                             steering_end_live_input,
                             ui_mode || !one_shot);
-  toolcall_load_skills ();
+  skill_load_skills ();
   conversation_reset ();
 }
 
@@ -2076,10 +2077,10 @@ ai_main (int argc, char **argv)
         {
           int index;
 
-          if (toolcall_skill_count () == 0)
+          if (skill_count () == 0)
             print_formatted ("No skills found under " SKILLS_DIR " or ~/.ai/skills.\n");
-          for (index = 0; index < toolcall_skill_count (); index++)
-            print_formatted ("%s: %s\n", toolcall_skill_at (index)->name, toolcall_skill_at (index)->description);
+          for (index = 0; index < skill_count (); index++)
+            print_formatted ("%s: %s\n", skill_at (index)->name, skill_at (index)->description);
           continue;
         }
       if (!one_shot && strncmp (prompt, "/skill", 6) == 0)
