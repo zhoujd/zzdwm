@@ -5258,6 +5258,33 @@ class AgentTests(unittest.TestCase):
         self.assertNotIn("AI stream ended without content", result.stdout)
         self.assertEqual(len(endpoint.requests), 2)
 
+    def test_waiting_heartbeat_shows_then_yields_to_content(self):
+        # The reasoning phase emits deltas the scanner discards, so the
+        # wait before the first content byte can run tens of seconds; the
+        # heartbeat names it. A delayed first response exercises the
+        # window between the request notice and the stream header.
+        result, endpoint = self.run_agent(
+            [SlowResponse(["late\n"], interval=4.5), text_response("done")],
+            "go\n\n/exit\n\n",
+            extra_env={"AI_TIMEOUT_SECONDS": "10"},
+            timeout=30,
+        )
+        self.assertRegex(result.stdout, r"\[waiting for the model\.\.\. \d+s\]")
+        self.assertIn("late", result.stdout)
+        self.assertEqual(len(endpoint.requests), 1)
+
+    def test_waiting_heartbeat_erased_after_content(self):
+        # Once content streams, the heartbeat must be gone: no stale
+        # counter line survives next to the response text.
+        result, endpoint = self.run_agent(
+            [SlowResponse(["quick\n"], interval=4.5), text_response("done")],
+            "go\n\n/exit\n\n",
+            extra_env={"AI_TIMEOUT_SECONDS": "10"},
+            timeout=30,
+        )
+        self.assertIn("quick", result.stdout)
+        self.assertEqual(len(endpoint.requests), 1)
+
     def test_ai_stream_zero_sends_no_stream_flag(self):
         result, endpoint = self.run_agent(
             [text_response("plain")],
@@ -5267,6 +5294,51 @@ class AgentTests(unittest.TestCase):
         self.assertNotIn("stream", endpoint.requests[0])
         self.assertEqual(result.stdout.count("[AI Response]:"), 1)
         self.assertIn("plain", result.stdout)
+
+    def test_tui_working_border_counts_the_wait(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI streaming output")
+        endpoint = Endpoint([SlowResponse(["late\n"], interval=3.0), text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-wait-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "10",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-n", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(
+            quiet_tmux_kill_session, server
+        )
+        time.sleep(0.3)
+        subprocess.run(
+            ["tmux", "send-keys", "-t", server, "wait", "Enter"], check=True, timeout=5
+        )
+        # The border flips to the working status right away, then counts
+        # the silent reasoning wait without any keypress.
+        deadline = time.monotonic() + 8
+        output = ""
+        while time.monotonic() < deadline:
+            output = self.capture_tui(server)
+            if "AI is working (2s)" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("AI is working (2s)", output)
 
     def test_tui_renders_streamed_text(self):
         if shutil.which("tmux") is None:

@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <wchar.h>
 #include <ncurses.h>
@@ -69,6 +70,7 @@ static Pane panes[PANE_COUNT];
 static WINDOW *input_window;
 static int live_steering_active;
 static int ai_request_active;
+static time_t ai_request_started;
 static char jobs_status[80];
 static int terminal_height;
 static int terminal_width;
@@ -416,11 +418,24 @@ destroy_panes (void)
     }
 }
 
+/* The working status with the elapsed wait folded in: the reasoning phase
+   of a stream emits deltas the scanner discards, so "how long has it been
+   quiet" is the one fact the border can surface. */
+static const char *
+working_status (char *buffer, size_t capacity)
+{
+  long waited = ai_request_active ? (long)(time (NULL) - ai_request_started) : 0;
+
+  snprintf (buffer, capacity, " AI is working (%lds) ", waited < 0 ? 0 : waited);
+  return buffer;
+}
+
 static void
 draw_pane_status (PaneId pane_id, WINDOW *border, int height, int width)
 {
+  char working[80];
   const char *status = pane_id == PANE_THOUGHTS && live_steering_active ? " Live steering "
-                       : pane_id == PANE_COMMANDS && ai_request_active  ? " AI is working "
+                       : pane_id == PANE_COMMANDS && ai_request_active  ? working_status (working, sizeof (working))
                        : pane_id == PANE_COMMANDS                        ? jobs_status
                                                                         : "";
   int column = width - (int)strlen (status) - 2;
@@ -875,6 +890,7 @@ display_agent_line (const char *line)
     {
       plan_capture = 0;
       set_input_mode (INPUT_MULTILINE);
+      ai_request_started = time (NULL);
       set_pane_status (PANE_COMMANDS, 1);
       return;
     }
@@ -1289,9 +1305,17 @@ tui_main (int argc, char **argv)
   draw_input (&input.editor);
   while (!interrupted && !agent_exited)
     {
+      static time_t status_second;
       int key = wgetch (input_window);
 
       read_agent_output (agent_stdout, &agent_exited);
+      /* The working border counts the silent reasoning wait; refresh it
+         about once a second so the elapsed number moves without a key. */
+      if (ai_request_active && time (NULL) != status_second)
+        {
+          status_second = time (NULL);
+          redraw_pane_border (PANE_COMMANDS);
+        }
       if (key == ERR)
         continue;
       if (key == KEY_F (1) || key == 17)

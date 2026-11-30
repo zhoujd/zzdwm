@@ -35,6 +35,8 @@
 #define MAX_HTTP_ATTEMPTS 5
 #define MAX_RETRY_AFTER 60
 #define MAX_REQUEST (512 * 1024)
+/* Seconds between refreshes of the plain-terminal waiting heartbeat. */
+#define HEARTBEAT_SECONDS 3
 
 /* Endpoint state, filled once by the configure_* functions; the fallback
    URL (DEFAULT_ENDPOINT) comes from def.h. */
@@ -1372,20 +1374,47 @@ transport_call_endpoint_threaded (const char **response_body, char *response_sto
   live_input_begin ();
   if (live_input_show_prompt)
     live_input_steer_prompt ();
-  for (;;)
-    {
-      int worker_done;
+  /* The reasoning phase of a stream emits deltas the scanner discards, so
+     the terminal can sit silent for tens of seconds and read as a hang. A
+     heartbeat refreshed in place every HEARTBEAT_SECONDS names the wait;
+     the first streamed content, the loop exit, or the final notices
+     overwrite or erase it. */
+  {
+    time_t heartbeat_start = time (NULL);
+    time_t heartbeat_shown = 0;
 
-      pthread_mutex_lock (&wait.mutex);
-      worker_done = wait.done;
-      pthread_mutex_unlock (&wait.mutex);
-      if (worker_done || interrupted)
-        break;
-      live_input_poll ();
-      if (stream_active)
-        stream_flush_output (0);
-      usleep (100 * 1000);
-    }
+    for (;;)
+      {
+        int worker_done;
+
+        pthread_mutex_lock (&wait.mutex);
+        worker_done = wait.done;
+        pthread_mutex_unlock (&wait.mutex);
+        if (worker_done || interrupted)
+          break;
+        live_input_poll ();
+        if (stream_active)
+          stream_flush_output (0);
+        if (!stream_printed_content)
+          {
+            long waited = (long)(time (NULL) - heartbeat_start);
+
+            if (waited != heartbeat_shown && waited % HEARTBEAT_SECONDS == 0)
+              {
+                /* \r-prefix and \r-suffix: the suffix parks the cursor at
+                   column 0 so the next output, whoever prints it, starts
+                   on a fresh visual line and never glues onto the
+                   counter. */
+                print_formatted ("\r[waiting for the model... %lds] \r", waited);
+                fflush (stdout);
+                heartbeat_shown = waited;
+              }
+          }
+        usleep (100 * 1000);
+      }
+    if (heartbeat_shown != 0 && !stream_printed_content)
+      print_formatted ("\r%*s\r", (int)strlen ("[waiting for the model... 999999s] "), "");
+  }
   live_input_poll ();
   live_input_end ();
   if (!wait.done)
