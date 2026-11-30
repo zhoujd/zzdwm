@@ -985,10 +985,480 @@ print_patch_text (const char *patch)
     }
 }
 
+/* One handler per tool kind: each answers a single call and returns 0
+   (the loop moves on to the next call) or -1 (the round aborts). `steer`
+   points into the loop's MAX_COMMAND-byte steering buffer, so the
+   decision prompts, the gated tools, and the post-execution steering
+   all share one capacity by construction; the read-only tools mark it
+   unused. The capture buffer below hoists the loop's old
+   function-static under its own name: command, job, and task tails
+   write here because 64 KiB does not fit on the stack, and nothing
+   persists between calls beyond each user's own bounded copy. */
+typedef int (*ToolHandler) (ToolCall *call, const char *scope_root, char *steer);
+
+static char output[CAPTURE_SIZE + 1];
+
+static int
+handle_plan (ToolCall *call, const char *scope_root, char *steer)
+{
+  (void) scope_root;
+  (void) steer;
+
+  record_plan (call->checklist);
+  if (toolcall_append_result (call,
+                          plan_active ? "Plan recorded; it stays pinned in every later request."
+                                      : "Plan cleared.")
+      < 0)
+    return -1;
+  return 0;
+}
+
+static int
+handle_read_file (ToolCall *call, const char *scope_root, char *steer)
+{
+  ToolResult tool;
+  (void) steer;
+
+  print_labeled_data ("\n[AI reads file]: ", call->path);
+  if (tool_read_file (scope_root, call->path, call->offset, call->limit, &tool) < 0
+      || tool.failed)
+    {
+      print_data_line (tool.status, strlen (tool.status));
+      if (toolcall_append_result (call, tool.status) < 0)
+        return -1;
+      return 0;
+    }
+  /* The human watches the same numbered lines the model receives,
+     written like live command output — control bytes visible as
+     \xNN, so nothing is concealed and file bytes cannot reprogram
+     the terminal. */
+  write_sanitized (tool.body, tool.body_length);
+  if (append_bounded_output (call, tool.status, tool.body, tool.body_length, 0) < 0)
+    return -1;
+  return 0;
+}
+
+static int
+handle_list_dir (ToolCall *call, const char *scope_root, char *steer)
+{
+  ToolResult tool;
+  (void) steer;
+
+  print_labeled_data ("\n[AI lists dir]: ", call->path);
+  if (tool_list_dir (scope_root, call->path, &tool) < 0 || tool.failed)
+    {
+      print_data_line (tool.status, strlen (tool.status));
+      if (toolcall_append_result (call, tool.status) < 0)
+        return -1;
+      return 0;
+    }
+  write_sanitized (tool.body, tool.body_length);
+  if (append_bounded_output (call, tool.status, tool.body, tool.body_length, 0) < 0)
+    return -1;
+  return 0;
+}
+
+static int
+handle_apply_patch (ToolCall *call, const char *scope_root, char *steer)
+{
+  int execute = 0;
+  char result[MAX_LINE];
+  ToolResult tool;
+
+  char offender[PATH_MAX];
+
+  print_formatted ("\n[AI requests patch]\n");
+  print_patch_text (call->patch);
+  if (tool_patch_confined (scope_root, call->patch, offender, sizeof (offender)) < 0)
+    {
+      char safe[PATH_MAX];
+
+      sanitize_data_text (safe, sizeof (safe), offender, strlen (offender));
+      print_formatted ("Patch blocked: %s resolves outside the workspace scope %s.\n", safe, scope_root);
+      if (toolcall_append_result (call,
+                              "Error: the patch references a path outside the workspace scope.")
+          < 0)
+        return -1;
+      return 0;
+    }
+  if (steer[0] != 0)
+    execute = 0;
+  else if (full_access)
+    execute = 1;
+  else if (run_patch_decision (&execute, steer, MAX_COMMAND) < 0)
+    return -1;
+  if (execute)
+    {
+      if (tool_apply_patch (scope_root, call->patch, &tool) < 0 || tool.failed)
+        {
+          print_data_line (tool.status, strlen (tool.status));
+          if (toolcall_append_result (call, tool.status) < 0)
+            return -1;
+          if (run_post_execution_steer (steer, MAX_COMMAND) < 0)
+            return -1;
+          return 0;
+        }
+      print_data_line (tool.status, strlen (tool.status));
+      if (toolcall_append_result (call, tool.status) < 0)
+        return -1;
+      if (run_post_execution_steer (steer, MAX_COMMAND) < 0)
+        return -1;
+    }
+  else
+    {
+      snprintf (result, sizeof (result), "%s",
+                steer[0] != 0 ? "Patch skipped because the human supplied a new direction."
+                              : "Patch refused by the human.");
+      if (toolcall_append_result (call, result) < 0)
+        return -1;
+    }
+  return 0;
+}
+
+static int
+handle_start_job (ToolCall *call, const char *scope_root, char *steer)
+{
+  int execute = 0;
+  char result[MAX_LINE];
+
+  int job_id = 0;
+
+  print_labeled_data ("\n[AI starts job]: ", call->command);
+  if (cli_no_shell ())
+    {
+      if (toolcall_append_result (call, "Error: background jobs are disabled by --no-shell.") < 0)
+        return -1;
+      return 0;
+    }
+  if (run_validate_workspace_command (call->command) < 0)
+    {
+      if (toolcall_append_result (call, "Error: command references a path outside the workspace scope.")
+          < 0)
+        return -1;
+      return 0;
+    }
+  if (steer[0] != 0)
+    execute = 0;
+  else if (full_access)
+    execute = 1;
+  else if (run_command_decision (call, &execute, steer, MAX_COMMAND) < 0)
+    return -1;
+  if (execute)
+    {
+      int spawned = job_spawn (call->command, &job_id, scope_root,
+                               cli_workspace_directory () != NULL && !full_access && !run_shell_direct ()
+                                   && landlock_enabled);
+
+      if (spawned < 0)
+        {
+          snprintf (result, sizeof (result), "%s", spawned == -2
+                      ? "Error: too many jobs are running; stop one with stop_job before starting another."
+                      : "Execution error: cannot start the job.");
+          if (toolcall_append_result (call, result) < 0)
+            return -1;
+          return 0;
+        }
+      print_formatted ("[job %d started] log: %s\n", job_id, job_by_id (job_id)->log_path);
+      print_jobs_status ();
+      snprintf (result, sizeof (result),
+                "[job %d started] Output appends to the job log; it is exempt from the command timeout. "
+                "Poll with job_status %d and stop it with stop_job %d when done.",
+                job_id, job_id, job_id);
+      if (toolcall_append_result (call, result) < 0)
+        return -1;
+      if (run_post_execution_steer (steer, MAX_COMMAND) < 0)
+        return -1;
+    }
+  else
+    {
+      snprintf (result, sizeof (result), "%s",
+                steer[0] != 0 ? "Job skipped because the human supplied a new direction."
+                              : "Job refused by the human.");
+      if (toolcall_append_result (call, result) < 0)
+        return -1;
+    }
+  return 0;
+}
+
+static int
+handle_job_status (ToolCall *call, const char *scope_root, char *steer)
+{
+  char result[MAX_LINE];
+  size_t output_length = 0;
+  size_t dropped_length = 0;
+  (void) scope_root;
+  (void) steer;
+
+  reap_jobs ();
+  if (call->job_id == 0)
+    {
+      char listing[MAX_JOBS * 192 + 64];
+
+      if (jobs_list (listing, sizeof (listing)) == 0)
+        {
+          print_formatted ("[job status] no jobs\n");
+          if (toolcall_append_result (call, "No jobs have been started.") < 0)
+            return -1;
+          return 0;
+        }
+      if (toolcall_append_result (call, listing) < 0)
+        return -1;
+      return 0;
+    }
+  {
+    Job *job = job_by_id (call->job_id);
+
+    if (job == NULL)
+      {
+        snprintf (result, sizeof (result), "Error: no job with id %d; job_status without id lists them.",
+                  call->job_id);
+        print_formatted ("%s\n", result);
+        if (toolcall_append_result (call, result) < 0)
+          return -1;
+        return 0;
+      }
+    {
+      long elapsed = (long)(time (NULL) - job->started);
+      const char *state = job_state_name (job);
+      char label[48];
+
+      snprintf (label, sizeof (label), "[job %d] %s: ", job->id, state);
+      print_labeled_data (label, job->command);
+      if (job->state == JOB_RUNNING)
+        snprintf (result, sizeof (result), "job %d: running, %lds elapsed. Log tail:", job->id, elapsed);
+      else
+        snprintf (result, sizeof (result), "job %d: %s after %lds, exit status %d. Log tail:", job->id, state,
+                  (long)(job->finished - job->started), job->exit_status);
+      output_length = read_log_tail (job->log_path, output, CAPTURE_SIZE, &dropped_length);
+      /* The human watches the same log tail the model receives,
+         written like live command output, control bytes visible,
+         so nothing is concealed. write_sanitized tracks the
+         partial line or later notices would glue to it. */
+      write_sanitized (output, output_length);
+      print_line_break ();
+      if (append_bounded_output (call, result, output, output_length, dropped_length) < 0)
+        return -1;
+    }
+  }
+  return 0;
+}
+
+static int
+handle_stop_job (ToolCall *call, const char *scope_root, char *steer)
+{
+  int execute = 0;
+  char result[MAX_LINE];
+  size_t output_length = 0;
+  size_t dropped_length = 0;
+  (void) scope_root;
+
+  Job *job;
+
+  print_formatted ("\n[AI stops job]: %d\n", call->job_id);
+  if (cli_no_shell ())
+    {
+      if (toolcall_append_result (call, "Error: background jobs are disabled by --no-shell.") < 0)
+        return -1;
+      return 0;
+    }
+  if (steer[0] != 0)
+    execute = 0;
+  else if (full_access)
+    execute = 1;
+  else if (run_stop_decision (&execute, steer, MAX_COMMAND) < 0)
+    return -1;
+  if (!execute)
+    {
+      snprintf (result, sizeof (result), "%s",
+                steer[0] != 0 ? "Stop skipped because the human supplied a new direction."
+                              : "Stop refused by the human.");
+      if (toolcall_append_result (call, result) < 0)
+        return -1;
+      return 0;
+    }
+  reap_jobs ();
+  job = job_by_id (call->job_id);
+  if (job == NULL)
+    {
+      snprintf (result, sizeof (result), "Error: no job with id %d; job_status without id lists them.",
+                call->job_id);
+      print_formatted ("%s\n", result);
+      if (toolcall_append_result (call, result) < 0)
+        return -1;
+      return 0;
+    }
+  if (job->state == JOB_RUNNING)
+    {
+      job_terminate (job);
+      print_formatted ("[job %d stopped] status %d\n", job->id, job->exit_status);
+      print_jobs_status ();
+      snprintf (result, sizeof (result), "[job %d stopped] exit status %d. Log tail:", job->id,
+                job->exit_status);
+    }
+  else
+    snprintf (result, sizeof (result), "[job %d already %s] exit status %d. Log tail:", job->id,
+              job_state_name (job), job->exit_status);
+  output_length = read_log_tail (job->log_path, output, CAPTURE_SIZE, &dropped_length);
+  write_sanitized (output, output_length);
+  print_line_break ();
+  if (append_bounded_output (call, result, output, output_length, dropped_length) < 0)
+    return -1;
+  if (run_post_execution_steer (steer, MAX_COMMAND) < 0)
+    return -1;
+  return 0;
+}
+
+static int
+handle_task (ToolCall *call, const char *scope_root, char *steer)
+{
+  int execute = 0;
+  int status;
+  int timed_out = 0;
+  size_t output_length = 0;
+  size_t dropped_length = 0;
+  char result[MAX_LINE];
+  (void) scope_root;
+
+  print_formatted ("\n[AI delegates task]:\n");
+  print_data_line (call->command, strlen (call->command));
+  if (subagent_depth)
+    {
+      if (toolcall_append_result (call,
+                              "Error: delegation is disabled inside subagents; handle the subtask yourself.")
+          < 0)
+        return -1;
+      return 0;
+    }
+  /* Terminal mode needs no gate here: the child's own command
+     approvals reach the human through /dev/tty. Under the TUI they
+     cannot, so an `a` runs the child --no-shell and only `f` (or
+     prior full access) grants it commands without approval. */
+  if (steer[0] != 0)
+    execute = 0;
+  else if (full_access)
+    execute = 1;
+  else if (run_command_decision (call, &execute, steer, MAX_COMMAND) < 0)
+    return -1;
+  if (execute)
+    {
+      if (run_task (call->command, output, CAPTURE_SIZE, &output_length, &dropped_length, &status,
+                    &timed_out)
+          < 0)
+        {
+          if (toolcall_append_result (call,
+                                  "Error: cannot start the subagent; fork or /proc/self/exe failed.")
+              < 0)
+            return -1;
+          return 0;
+        }
+      if (timed_out)
+        snprintf (result, sizeof (result), "Subagent timed out after %d seconds. Output tail:",
+                  command_timeout);
+      else
+        snprintf (result, sizeof (result), "Subagent finished, exit status %d. Output tail:", status);
+      if (append_bounded_output (call, result, output, output_length, dropped_length) < 0)
+        return -1;
+      if (run_post_execution_steer (steer, MAX_COMMAND) < 0)
+        return -1;
+    }
+  else
+    {
+      snprintf (result, sizeof (result), "%s",
+                steer[0] != 0 ? "Task skipped because the human supplied a new direction."
+                              : "Task refused by the human.");
+      if (toolcall_append_result (call, result) < 0)
+        return -1;
+    }
+  return 0;
+}
+
+static int
+handle_terminal (ToolCall *call, const char *scope_root, char *steer)
+{
+  int execute = 0;
+  int status;
+  int timed_out = 0;
+  size_t output_length = 0;
+  size_t dropped_length = 0;
+  char result[MAX_LINE];
+
+  (void) scope_root;
+
+  print_labeled_data ("\n[AI requests command]: ", call->command);
+  if (cli_no_shell ())
+    {
+      if (toolcall_append_result (call,
+                              "Error: the terminal tool is disabled by --no-shell; use read_file, list_dir, "
+                              "or apply_patch.")
+          < 0)
+        return -1;
+      return 0;
+    }
+  if (run_validate_workspace_command (call->command) < 0)
+    {
+      if (toolcall_append_result (call, "Error: command references a path outside the workspace scope.")
+          < 0)
+        return -1;
+      return 0;
+    }
+  if (steer[0] != 0)
+    execute = 0;
+  else if (full_access)
+    execute = 1;
+  else if (run_command_decision (call, &execute, steer, MAX_COMMAND) < 0)
+    return -1;
+  if (execute)
+    {
+      if (run_command (call->command, output, CAPTURE_SIZE, &output_length, &dropped_length, &status,
+                       &timed_out)
+          < 0)
+        {
+          snprintf (result, sizeof (result), "Execution error: %s", strerror (errno));
+          if (toolcall_append_result (call, result) < 0)
+            return -1;
+          return 0;
+        }
+      if (timed_out)
+        snprintf (result, sizeof (result), "[command timed out after %d seconds] exit status %d. Output:",
+                  command_timeout, status);
+      else
+        snprintf (result, sizeof (result), "[command completed] exit status %d. Output:", status);
+      if (append_bounded_output (call, result, output, output_length, dropped_length) < 0)
+        return -1;
+      if (run_post_execution_steer (steer, MAX_COMMAND) < 0)
+        return -1;
+    }
+  else
+    {
+      snprintf (result, sizeof (result), "%s",
+                steer[0] != 0 ? "Execution skipped because the human supplied a new direction."
+                              : "Execution refused by the human.");
+      if (toolcall_append_result (call, result) < 0)
+        return -1;
+    }
+  return 0;
+}
+
+static const struct
+{
+  ToolKind kind;
+  ToolHandler handler;
+} tool_handlers[] =
+{
+  {TOOL_TERMINAL, handle_terminal},
+  {TOOL_PLAN, handle_plan},
+  {TOOL_READ_FILE, handle_read_file},
+  {TOOL_LIST_DIR, handle_list_dir},
+  {TOOL_APPLY_PATCH, handle_apply_patch},
+  {TOOL_START_JOB, handle_start_job},
+  {TOOL_JOB_STATUS, handle_job_status},
+  {TOOL_STOP_JOB, handle_stop_job},
+  {TOOL_TASK, handle_task},
+};
+
 static int
 process_tool_calls (ToolCall *calls, size_t call_count)
 {
-  static char output[CAPTURE_SIZE + 1];
   char steer[MAX_COMMAND];
   const char *scope_root = cli_workspace_directory () != NULL ? workspace_root : current_directory;
   size_t index;
@@ -997,403 +1467,35 @@ process_tool_calls (ToolCall *calls, size_t call_count)
   reap_jobs ();
   for (index = 0; index < call_count; index++)
     {
-      int execute = 0;
-      int status;
-      int timed_out = 0;
-      size_t output_length = 0;
-      size_t dropped_length = 0;
-      char result[MAX_LINE];
-      ToolResult tool;
+      ToolCall *call = &calls[index];
+      ToolHandler handler = NULL;
+      size_t entry;
 
-      if (calls[index].valid && calls[index].kind == TOOL_PLAN)
+      if (call->valid && call->supported)
+        for (entry = 0; entry < nelem (tool_handlers); entry++)
+          if (tool_handlers[entry].kind == call->kind)
+            {
+              handler = tool_handlers[entry].handler;
+              break;
+            }
+      if (handler != NULL)
         {
-          record_plan (calls[index].checklist);
-          if (toolcall_append_result (&calls[index],
-                                  plan_active ? "Plan recorded; it stays pinned in every later request."
-                                              : "Plan cleared.")
-              < 0)
+          if (handler (call, scope_root, steer) < 0)
             return -1;
           continue;
         }
-      if (calls[index].valid && calls[index].kind == TOOL_READ_FILE)
-        {
-          print_labeled_data ("\n[AI reads file]: ", calls[index].path);
-          if (tool_read_file (scope_root, calls[index].path, calls[index].offset, calls[index].limit, &tool) < 0
-              || tool.failed)
-            {
-              print_data_line (tool.status, strlen (tool.status));
-              if (toolcall_append_result (&calls[index], tool.status) < 0)
-                return -1;
-              continue;
-            }
-          /* The human watches the same numbered lines the model receives,
-             written like live command output — control bytes visible as
-             \xNN, so nothing is concealed and file bytes cannot reprogram
-             the terminal. */
-          write_sanitized (tool.body, tool.body_length);
-          if (append_bounded_output (&calls[index], tool.status, tool.body, tool.body_length, 0) < 0)
-            return -1;
-          continue;
-        }
-      if (calls[index].valid && calls[index].kind == TOOL_LIST_DIR)
-        {
-          print_labeled_data ("\n[AI lists dir]: ", calls[index].path);
-          if (tool_list_dir (scope_root, calls[index].path, &tool) < 0 || tool.failed)
-            {
-              print_data_line (tool.status, strlen (tool.status));
-              if (toolcall_append_result (&calls[index], tool.status) < 0)
-                return -1;
-              continue;
-            }
-          write_sanitized (tool.body, tool.body_length);
-          if (append_bounded_output (&calls[index], tool.status, tool.body, tool.body_length, 0) < 0)
-            return -1;
-          continue;
-        }
-      if (calls[index].valid && calls[index].kind == TOOL_APPLY_PATCH)
-        {
-          char offender[PATH_MAX];
-
-          print_formatted ("\n[AI requests patch]\n");
-          print_patch_text (calls[index].patch);
-          if (tool_patch_confined (scope_root, calls[index].patch, offender, sizeof (offender)) < 0)
-            {
-              char safe[PATH_MAX];
-
-              sanitize_data_text (safe, sizeof (safe), offender, strlen (offender));
-              print_formatted ("Patch blocked: %s resolves outside the workspace scope %s.\n", safe, scope_root);
-              if (toolcall_append_result (&calls[index],
-                                      "Error: the patch references a path outside the workspace scope.")
-                  < 0)
-                return -1;
-              continue;
-            }
-          if (steer[0] != 0)
-            execute = 0;
-          else if (full_access)
-            execute = 1;
-          else if (run_patch_decision (&execute, steer, sizeof (steer)) < 0)
-            return -1;
-          if (execute)
-            {
-              if (tool_apply_patch (scope_root, calls[index].patch, &tool) < 0 || tool.failed)
-                {
-                  print_data_line (tool.status, strlen (tool.status));
-                  if (toolcall_append_result (&calls[index], tool.status) < 0)
-                    return -1;
-                  if (run_post_execution_steer (steer, sizeof (steer)) < 0)
-                    return -1;
-                  continue;
-                }
-              print_data_line (tool.status, strlen (tool.status));
-              if (toolcall_append_result (&calls[index], tool.status) < 0)
-                return -1;
-              if (run_post_execution_steer (steer, sizeof (steer)) < 0)
-                return -1;
-            }
-          else
-            {
-              snprintf (result, sizeof (result), "%s",
-                        steer[0] != 0 ? "Patch skipped because the human supplied a new direction."
-                                      : "Patch refused by the human.");
-              if (toolcall_append_result (&calls[index], result) < 0)
-                return -1;
-            }
-          continue;
-        }
-      if (calls[index].valid && calls[index].kind == TOOL_START_JOB)
-        {
-          int job_id = 0;
-
-          print_labeled_data ("\n[AI starts job]: ", calls[index].command);
-          if (cli_no_shell ())
-            {
-              if (toolcall_append_result (&calls[index], "Error: background jobs are disabled by --no-shell.") < 0)
-                return -1;
-              continue;
-            }
-          if (run_validate_workspace_command (calls[index].command) < 0)
-            {
-              if (toolcall_append_result (&calls[index], "Error: command references a path outside the workspace scope.")
-                  < 0)
-                return -1;
-              continue;
-            }
-          if (steer[0] != 0)
-            execute = 0;
-          else if (full_access)
-            execute = 1;
-          else if (run_command_decision (&calls[index], &execute, steer, sizeof (steer)) < 0)
-            return -1;
-          if (execute)
-            {
-              int spawned = job_spawn (calls[index].command, &job_id, scope_root,
-                                       cli_workspace_directory () != NULL && !full_access && !run_shell_direct ()
-                                           && landlock_enabled);
-
-              if (spawned < 0)
-                {
-                  snprintf (result, sizeof (result), "%s", spawned == -2
-                              ? "Error: too many jobs are running; stop one with stop_job before starting another."
-                              : "Execution error: cannot start the job.");
-                  if (toolcall_append_result (&calls[index], result) < 0)
-                    return -1;
-                  continue;
-                }
-              print_formatted ("[job %d started] log: %s\n", job_id, job_by_id (job_id)->log_path);
-              print_jobs_status ();
-              snprintf (result, sizeof (result),
-                        "[job %d started] Output appends to the job log; it is exempt from the command timeout. "
-                        "Poll with job_status %d and stop it with stop_job %d when done.",
-                        job_id, job_id, job_id);
-              if (toolcall_append_result (&calls[index], result) < 0)
-                return -1;
-              if (run_post_execution_steer (steer, sizeof (steer)) < 0)
-                return -1;
-            }
-          else
-            {
-              snprintf (result, sizeof (result), "%s",
-                        steer[0] != 0 ? "Job skipped because the human supplied a new direction."
-                                      : "Job refused by the human.");
-              if (toolcall_append_result (&calls[index], result) < 0)
-                return -1;
-            }
-          continue;
-        }
-      if (calls[index].valid && calls[index].kind == TOOL_JOB_STATUS)
-        {
-          reap_jobs ();
-          if (calls[index].job_id == 0)
-            {
-              char listing[MAX_JOBS * 192 + 64];
-
-              if (jobs_list (listing, sizeof (listing)) == 0)
-                {
-                  print_formatted ("[job status] no jobs\n");
-                  if (toolcall_append_result (&calls[index], "No jobs have been started.") < 0)
-                    return -1;
-                  continue;
-                }
-              if (toolcall_append_result (&calls[index], listing) < 0)
-                return -1;
-              continue;
-            }
-          {
-            Job *job = job_by_id (calls[index].job_id);
-
-            if (job == NULL)
-              {
-                snprintf (result, sizeof (result), "Error: no job with id %d; job_status without id lists them.",
-                          calls[index].job_id);
-                print_formatted ("%s\n", result);
-                if (toolcall_append_result (&calls[index], result) < 0)
-                  return -1;
-                continue;
-              }
-            {
-              long elapsed = (long)(time (NULL) - job->started);
-              const char *state = job_state_name (job);
-              char label[48];
-
-              snprintf (label, sizeof (label), "[job %d] %s: ", job->id, state);
-              print_labeled_data (label, job->command);
-              if (job->state == JOB_RUNNING)
-                snprintf (result, sizeof (result), "job %d: running, %lds elapsed. Log tail:", job->id, elapsed);
-              else
-                snprintf (result, sizeof (result), "job %d: %s after %lds, exit status %d. Log tail:", job->id, state,
-                          (long)(job->finished - job->started), job->exit_status);
-              output_length = read_log_tail (job->log_path, output, CAPTURE_SIZE, &dropped_length);
-              /* The human watches the same log tail the model receives,
-                 written like live command output, control bytes visible,
-                 so nothing is concealed. write_sanitized tracks the
-                 partial line or later notices would glue to it. */
-              write_sanitized (output, output_length);
-              print_line_break ();
-              if (append_bounded_output (&calls[index], result, output, output_length, dropped_length) < 0)
-                return -1;
-            }
-          }
-          continue;
-        }
-      if (calls[index].valid && calls[index].kind == TOOL_STOP_JOB)
-        {
-          Job *job;
-
-          print_formatted ("\n[AI stops job]: %d\n", calls[index].job_id);
-          if (cli_no_shell ())
-            {
-              if (toolcall_append_result (&calls[index], "Error: background jobs are disabled by --no-shell.") < 0)
-                return -1;
-              continue;
-            }
-          if (steer[0] != 0)
-            execute = 0;
-          else if (full_access)
-            execute = 1;
-          else if (run_stop_decision (&execute, steer, sizeof (steer)) < 0)
-            return -1;
-          if (!execute)
-            {
-              snprintf (result, sizeof (result), "%s",
-                        steer[0] != 0 ? "Stop skipped because the human supplied a new direction."
-                                      : "Stop refused by the human.");
-              if (toolcall_append_result (&calls[index], result) < 0)
-                return -1;
-              continue;
-            }
-          reap_jobs ();
-          job = job_by_id (calls[index].job_id);
-          if (job == NULL)
-            {
-              snprintf (result, sizeof (result), "Error: no job with id %d; job_status without id lists them.",
-                        calls[index].job_id);
-              print_formatted ("%s\n", result);
-              if (toolcall_append_result (&calls[index], result) < 0)
-                return -1;
-              continue;
-            }
-          if (job->state == JOB_RUNNING)
-            {
-              job_terminate (job);
-              print_formatted ("[job %d stopped] status %d\n", job->id, job->exit_status);
-              print_jobs_status ();
-              snprintf (result, sizeof (result), "[job %d stopped] exit status %d. Log tail:", job->id,
-                        job->exit_status);
-            }
-          else
-            snprintf (result, sizeof (result), "[job %d already %s] exit status %d. Log tail:", job->id,
-                      job_state_name (job), job->exit_status);
-          output_length = read_log_tail (job->log_path, output, CAPTURE_SIZE, &dropped_length);
-          write_sanitized (output, output_length);
-          print_line_break ();
-          if (append_bounded_output (&calls[index], result, output, output_length, dropped_length) < 0)
-            return -1;
-          if (run_post_execution_steer (steer, sizeof (steer)) < 0)
-            return -1;
-          continue;
-        }
-      if (calls[index].valid && calls[index].kind == TOOL_TASK)
-        {
-          print_formatted ("\n[AI delegates task]:\n");
-          print_data_line (calls[index].command, strlen (calls[index].command));
-          if (subagent_depth)
-            {
-              if (toolcall_append_result (&calls[index],
-                                      "Error: delegation is disabled inside subagents; handle the subtask yourself.")
-                  < 0)
-                return -1;
-              continue;
-            }
-          /* Terminal mode needs no gate here: the child's own command
-             approvals reach the human through /dev/tty. Under the TUI they
-             cannot, so an `a` runs the child --no-shell and only `f` (or
-             prior full access) grants it commands without approval. */
-          if (steer[0] != 0)
-            execute = 0;
-          else if (full_access)
-            execute = 1;
-          else if (run_command_decision (&calls[index], &execute, steer, sizeof (steer)) < 0)
-            return -1;
-          if (execute)
-            {
-              if (run_task (calls[index].command, output, CAPTURE_SIZE, &output_length, &dropped_length, &status,
-                            &timed_out)
-                  < 0)
-                {
-                  if (toolcall_append_result (&calls[index],
-                                          "Error: cannot start the subagent; fork or /proc/self/exe failed.")
-                      < 0)
-                    return -1;
-                  continue;
-                }
-              if (timed_out)
-                snprintf (result, sizeof (result), "Subagent timed out after %d seconds. Output tail:",
-                          command_timeout);
-              else
-                snprintf (result, sizeof (result), "Subagent finished, exit status %d. Output tail:", status);
-              if (append_bounded_output (&calls[index], result, output, output_length, dropped_length) < 0)
-                return -1;
-              if (run_post_execution_steer (steer, sizeof (steer)) < 0)
-                return -1;
-            }
-          else
-            {
-              snprintf (result, sizeof (result), "%s",
-                        steer[0] != 0 ? "Task skipped because the human supplied a new direction."
-                                      : "Task refused by the human.");
-              if (toolcall_append_result (&calls[index], result) < 0)
-                return -1;
-            }
-          continue;
-        }
-      if (calls[index].valid && calls[index].supported)
-        {
-          print_labeled_data ("\n[AI requests command]: ", calls[index].command);
-          if (cli_no_shell ())
-            {
-              if (toolcall_append_result (&calls[index],
-                                      "Error: the terminal tool is disabled by --no-shell; use read_file, list_dir, "
-                                      "or apply_patch.")
-                  < 0)
-                return -1;
-              continue;
-            }
-          if (run_validate_workspace_command (calls[index].command) < 0)
-            {
-              if (toolcall_append_result (&calls[index], "Error: command references a path outside the workspace scope.")
-                  < 0)
-                return -1;
-              continue;
-            }
-          if (steer[0] != 0)
-            execute = 0;
-          else if (full_access)
-            execute = 1;
-          else if (run_command_decision (&calls[index], &execute, steer, sizeof (steer)) < 0)
-            return -1;
-        }
-      if (execute && calls[index].valid && calls[index].supported)
-        {
-          if (run_command (calls[index].command, output, CAPTURE_SIZE, &output_length, &dropped_length, &status,
-                           &timed_out)
-              < 0)
-            {
-              snprintf (result, sizeof (result), "Execution error: %s", strerror (errno));
-              if (toolcall_append_result (&calls[index], result) < 0)
-                return -1;
-              continue;
-            }
-          if (timed_out)
-            snprintf (result, sizeof (result), "[command timed out after %d seconds] exit status %d. Output:",
-                      command_timeout, status);
-          else
-            snprintf (result, sizeof (result), "[command completed] exit status %d. Output:", status);
-          if (append_bounded_output (&calls[index], result, output, output_length, dropped_length) < 0)
-            return -1;
-          if (run_post_execution_steer (steer, sizeof (steer)) < 0)
-            return -1;
-        }
-      else if (!calls[index].valid)
+      if (!call->valid)
         {
           print_formatted ("Error: malformed or missing tool arguments.\n");
-          if (toolcall_append_result (&calls[index], "Error: malformed or missing tool arguments.") < 0)
-            return -1;
-        }
-      else if (!calls[index].supported)
-        {
-          if (toolcall_append_result (&calls[index],
-                                  "Error: unsupported tool; use run_terminal_command, read_file, list_dir, "
-                                  "apply_patch, plan, task, start_job, job_status, or stop_job.")
-              < 0)
+          if (toolcall_append_result (call, "Error: malformed or missing tool arguments.") < 0)
             return -1;
         }
       else
         {
-          snprintf (result, sizeof (result), "%s",
-                    steer[0] != 0 ? "Execution skipped because the human supplied a new direction."
-                                  : "Execution refused by the human.");
-          if (toolcall_append_result (&calls[index], result) < 0)
+          if (toolcall_append_result (call,
+                                      "Error: unsupported tool; use run_terminal_command, read_file, list_dir, "
+                                      "apply_patch, plan, task, start_job, job_status, or stop_job.")
+              < 0)
             return -1;
         }
     }
