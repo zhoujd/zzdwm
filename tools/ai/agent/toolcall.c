@@ -265,33 +265,11 @@ toolcall_append_call_arguments (Buffer *buffer, const ToolCall *call)
          || buffer_append_string (buffer, "\"") < 0;
 }
 
-int
-toolcall_parse (const cJSON *tool_call, ToolCall *call)
+/* The tool's wire name picks its kind; an unrecognized name keeps
+   TOOL_UNKNOWN so the loop can report the call as unsupported. */
+static void
+classify_tool_call (ToolCall *call)
 {
-  const cJSON *function;
-  const cJSON *id;
-  const cJSON *name;
-  const cJSON *arguments;
-  cJSON *argument_object;
-  const cJSON *command;
-
-  memset (call, 0, sizeof (*call));
-  strcpy (call->id, "tool-0");
-  strcpy (call->name, "unknown");
-  call->valid = 0;
-  if (!cJSON_IsObject (tool_call))
-    return -1;
-
-  id = cJSON_GetObjectItemCaseSensitive (tool_call, "id");
-  if (id != NULL && copy_json_string (id, call->id, sizeof (call->id)) < 0)
-    return -1;
-  function = cJSON_GetObjectItemCaseSensitive (tool_call, "function");
-  if (!cJSON_IsObject (function))
-    return -1;
-
-  name = cJSON_GetObjectItemCaseSensitive (function, "name");
-  if (copy_json_string (name, call->name, sizeof (call->name)) < 0)
-    return -1;
   if (strcmp (call->name, "plan") == 0)
     call->kind = TOOL_PLAN;
   else if (strcmp (call->name, "run_terminal_command") == 0)
@@ -313,96 +291,107 @@ toolcall_parse (const cJSON *tool_call, ToolCall *call)
   else
     call->kind = TOOL_UNKNOWN;
   call->supported = call->kind != TOOL_UNKNOWN;
+}
 
-  arguments = cJSON_GetObjectItemCaseSensitive (function, "arguments");
-  if (!cJSON_IsString (arguments))
-    return -1;
-  argument_object = cJSON_Parse (cJSON_GetStringValue (arguments));
-  if (argument_object == NULL)
-    return -1;
+/* One argument parser per tool kind. Each owns the parsed argument
+   object - it deletes it before returning - and sets call->valid;
+   -1 is only for a value that cannot be carried at all. */
+static int
+parse_plan_arguments (ToolCall *call, cJSON *argument_object)
+{
+  const cJSON *checklist = cJSON_GetObjectItemCaseSensitive (argument_object, "checklist");
 
-  if (call->kind == TOOL_PLAN)
+  /* A missing or oversized checklist stays visible as a rejected plan
+     call instead of being replaced by a shell tool call. */
+  call->valid = copy_json_string (checklist, call->checklist, sizeof (call->checklist)) == 0;
+  cJSON_Delete (argument_object);
+  return 0;
+}
+
+/* read_file and list_dir share the path parser; read_file alone takes
+   the offset and limit. */
+static int
+parse_path_arguments (ToolCall *call, cJSON *argument_object)
+{
+  const cJSON *path = cJSON_GetObjectItemCaseSensitive (argument_object, "path");
+
+  if (copy_json_string (path, call->path, sizeof (call->path)) < 0)
     {
-      const cJSON *checklist = cJSON_GetObjectItemCaseSensitive (argument_object, "checklist");
-
-      /* A missing or oversized checklist stays visible as a rejected plan
-         call instead of being replaced by a shell tool call. */
-      call->valid = copy_json_string (checklist, call->checklist, sizeof (call->checklist)) == 0;
       cJSON_Delete (argument_object);
-      return 0;
+      return -1;
     }
-
-  if (call->kind == TOOL_READ_FILE || call->kind == TOOL_LIST_DIR)
+  call->offset = 1;
+  call->limit = 0;
+  if (call->kind == TOOL_READ_FILE)
     {
-      const cJSON *path = cJSON_GetObjectItemCaseSensitive (argument_object, "path");
+      const cJSON *offset = cJSON_GetObjectItemCaseSensitive (argument_object, "offset");
+      const cJSON *limit = cJSON_GetObjectItemCaseSensitive (argument_object, "limit");
 
-      if (copy_json_string (path, call->path, sizeof (call->path)) < 0)
-        {
-          cJSON_Delete (argument_object);
-          return -1;
-        }
-      call->offset = 1;
-      call->limit = 0;
-      if (call->kind == TOOL_READ_FILE)
-        {
-          const cJSON *offset = cJSON_GetObjectItemCaseSensitive (argument_object, "offset");
-          const cJSON *limit = cJSON_GetObjectItemCaseSensitive (argument_object, "limit");
-
-          if (cJSON_IsNumber (offset))
-            call->offset = (long) offset->valuedouble;
-          if (call->offset < 1)
-            call->offset = 1;
-          if (cJSON_IsNumber (limit))
-            call->limit = (long) limit->valuedouble;
-          if (call->limit < 0)
-            call->limit = 0;
-        }
-      cJSON_Delete (argument_object);
-      call->valid = call->path[0] != 0;
-      return 0;
+      if (cJSON_IsNumber (offset))
+        call->offset = (long) offset->valuedouble;
+      if (call->offset < 1)
+        call->offset = 1;
+      if (cJSON_IsNumber (limit))
+        call->limit = (long) limit->valuedouble;
+      if (call->limit < 0)
+        call->limit = 0;
     }
+  cJSON_Delete (argument_object);
+  call->valid = call->path[0] != 0;
+  return 0;
+}
 
-  if (call->kind == TOOL_APPLY_PATCH)
+static int
+parse_patch_arguments (ToolCall *call, cJSON *argument_object)
+{
+  const cJSON *patch = cJSON_GetObjectItemCaseSensitive (argument_object, "patch");
+
+  if (copy_json_string (patch, call->patch, sizeof (call->patch)) < 0)
     {
-      const cJSON *patch = cJSON_GetObjectItemCaseSensitive (argument_object, "patch");
-
-      if (copy_json_string (patch, call->patch, sizeof (call->patch)) < 0)
-        {
-          cJSON_Delete (argument_object);
-          return -1;
-        }
       cJSON_Delete (argument_object);
-      call->valid = call->patch[0] != 0;
-      return 0;
+      return -1;
     }
+  cJSON_Delete (argument_object);
+  call->valid = call->patch[0] != 0;
+  return 0;
+}
 
-  if (call->kind == TOOL_JOB_STATUS || call->kind == TOOL_STOP_JOB)
+static int
+parse_job_arguments (ToolCall *call, cJSON *argument_object)
+{
+  const cJSON *id = cJSON_GetObjectItemCaseSensitive (argument_object, "id");
+
+  call->job_id = 0;
+  if (cJSON_IsNumber (id))
+    call->job_id = (int)id->valuedouble;
+  cJSON_Delete (argument_object);
+  /* job_status without an id lists every job; stop_job needs one. */
+  call->valid = call->kind == TOOL_JOB_STATUS || call->job_id >= 1;
+  return 0;
+}
+
+static int
+parse_task_arguments (ToolCall *call, cJSON *argument_object)
+{
+  const cJSON *prompt = cJSON_GetObjectItemCaseSensitive (argument_object, "prompt");
+
+  /* The prompt rides in call->command, bounded like an -exec prompt. */
+  if (copy_json_string (prompt, call->command, sizeof (call->command)) < 0)
     {
-      const cJSON *id = cJSON_GetObjectItemCaseSensitive (argument_object, "id");
-
-      call->job_id = 0;
-      if (cJSON_IsNumber (id))
-        call->job_id = (int)id->valuedouble;
       cJSON_Delete (argument_object);
-      /* job_status without an id lists every job; stop_job needs one. */
-      call->valid = call->kind == TOOL_JOB_STATUS || call->job_id >= 1;
-      return 0;
+      return -1;
     }
+  cJSON_Delete (argument_object);
+  call->valid = call->command[0] != 0;
+  return 0;
+}
 
-  if (call->kind == TOOL_TASK)
-    {
-      const cJSON *prompt = cJSON_GetObjectItemCaseSensitive (argument_object, "prompt");
-
-      /* The prompt rides in call->command, bounded like an -exec prompt. */
-      if (copy_json_string (prompt, call->command, sizeof (call->command)) < 0)
-        {
-          cJSON_Delete (argument_object);
-          return -1;
-        }
-      cJSON_Delete (argument_object);
-      call->valid = call->command[0] != 0;
-      return 0;
-    }
+/* The terminal and job-start tools, and any unrecognized tool, all
+   carry a single command string. */
+static int
+parse_command_arguments (ToolCall *call, cJSON *argument_object)
+{
+  const cJSON *command;
 
   command = cJSON_GetObjectItemCaseSensitive (argument_object, "command");
   if (copy_json_string (command, call->command, sizeof (call->command)) < 0)
@@ -413,4 +402,52 @@ toolcall_parse (const cJSON *tool_call, ToolCall *call)
   cJSON_Delete (argument_object);
   call->valid = call->command[0] != 0;
   return 0;
+}
+
+int
+toolcall_parse (const cJSON *tool_call, ToolCall *call)
+{
+  const cJSON *function;
+  const cJSON *id;
+  const cJSON *name;
+  const cJSON *arguments;
+  cJSON *argument_object;
+
+  memset (call, 0, sizeof (*call));
+  strcpy (call->id, "tool-0");
+  strcpy (call->name, "unknown");
+  call->valid = 0;
+  if (!cJSON_IsObject (tool_call))
+    return -1;
+
+  id = cJSON_GetObjectItemCaseSensitive (tool_call, "id");
+  if (id != NULL && copy_json_string (id, call->id, sizeof (call->id)) < 0)
+    return -1;
+  function = cJSON_GetObjectItemCaseSensitive (tool_call, "function");
+  if (!cJSON_IsObject (function))
+    return -1;
+
+  name = cJSON_GetObjectItemCaseSensitive (function, "name");
+  if (copy_json_string (name, call->name, sizeof (call->name)) < 0)
+    return -1;
+  classify_tool_call (call);
+
+  arguments = cJSON_GetObjectItemCaseSensitive (function, "arguments");
+  if (!cJSON_IsString (arguments))
+    return -1;
+  argument_object = cJSON_Parse (cJSON_GetStringValue (arguments));
+  if (argument_object == NULL)
+    return -1;
+
+  if (call->kind == TOOL_PLAN)
+    return parse_plan_arguments (call, argument_object);
+  if (call->kind == TOOL_READ_FILE || call->kind == TOOL_LIST_DIR)
+    return parse_path_arguments (call, argument_object);
+  if (call->kind == TOOL_APPLY_PATCH)
+    return parse_patch_arguments (call, argument_object);
+  if (call->kind == TOOL_JOB_STATUS || call->kind == TOOL_STOP_JOB)
+    return parse_job_arguments (call, argument_object);
+  if (call->kind == TOOL_TASK)
+    return parse_task_arguments (call, argument_object);
+  return parse_command_arguments (call, argument_object);
 }

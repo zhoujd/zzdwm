@@ -97,6 +97,35 @@ capture_chunk (const char *chunk, ssize_t received, char *output, size_t capacit
   return 0;
 }
 
+/* The forked child for a shell command: default signals, its own
+   process group, the pipe wired to stdout and stderr, the landlock
+   bounds, and then the shell itself. Never returns. */
+static void
+spawn_command_child (int pipe_fds[2], const char *command)
+{
+  struct sigaction action;
+
+  memset (&action, 0, sizeof (action));
+  action.sa_handler = SIG_DFL;
+  sigaction (SIGINT, &action, NULL);
+  sigaction (SIGTERM, &action, NULL);
+  setpgid (0, 0);
+  close (pipe_fds[0]);
+  dup2 (pipe_fds[1], STDOUT_FILENO);
+  dup2 (pipe_fds[1], STDERR_FILENO);
+  if (pipe_fds[1] != STDOUT_FILENO && pipe_fds[1] != STDERR_FILENO)
+    close (pipe_fds[1]);
+  /* The lexical filter only inspected the command string; Landlock
+     bounds what the executed tree can actually touch. A failure here
+     already printed a warning and the command still runs scoped by
+     the lexical filter alone. Shell-mode commands skip both filters:
+     the human typed them, exactly like --full-access. */
+  if (workspace_directory != NULL && !full_access && !shell_direct && landlock_enabled)
+    landlock_apply (workspace_root);
+  execl ("/bin/sh", "sh", "-c", command, (char *)NULL);
+  _exit (127);
+}
+
 int
 run_command (const char *command, char *output, size_t capacity, size_t *output_length, size_t *dropped_length,
              int *exit_status, int *timed_out)
@@ -132,29 +161,7 @@ run_command (const char *command, char *output, size_t capacity, size_t *output_
       return -1;
     }
   if (child == 0)
-    {
-      struct sigaction action;
-
-      memset (&action, 0, sizeof (action));
-      action.sa_handler = SIG_DFL;
-      sigaction (SIGINT, &action, NULL);
-      sigaction (SIGTERM, &action, NULL);
-      setpgid (0, 0);
-      close (pipe_fds[0]);
-      dup2 (pipe_fds[1], STDOUT_FILENO);
-      dup2 (pipe_fds[1], STDERR_FILENO);
-      if (pipe_fds[1] != STDOUT_FILENO && pipe_fds[1] != STDERR_FILENO)
-        close (pipe_fds[1]);
-      /* The lexical filter only inspected the command string; Landlock
-         bounds what the executed tree can actually touch. A failure here
-         already printed a warning and the command still runs scoped by
-         the lexical filter alone. Shell-mode commands skip both filters:
-         the human typed them, exactly like --full-access. */
-      if (workspace_directory != NULL && !full_access && !shell_direct && landlock_enabled)
-        landlock_apply (workspace_root);
-      execl ("/bin/sh", "sh", "-c", command, (char *)NULL);
-      _exit (127);
-    }
+    spawn_command_child (pipe_fds, command);
   setpgid (child, child);
   close (pipe_fds[1]);
   descriptor.fd = pipe_fds[0];
@@ -267,6 +274,47 @@ self_executable (void)
   return path[0] != 0 ? path : NULL;
 }
 
+/* The forked subagent child: a fresh argv for this binary with the
+   task prompt as a one-shot run, an empty stdin, and the pipe wired
+   to stdout and stderr. Never returns. */
+static void
+spawn_task_child (int pipe_fds[2], const char *self, const char *prompt)
+{
+  char *arguments[8];
+  int count = 0;
+  int null_fd;
+
+  arguments[count++] = (char *) self;
+  if (workspace_directory != NULL)
+    {
+      arguments[count++] = (char *) "-C";
+      arguments[count++] = (char *) workspace_root;
+    }
+  if (full_access)
+    arguments[count++] = (char *) "--full-access";
+  else if (ui_mode)
+    arguments[count++] = (char *) "--no-shell";
+  arguments[count++] = (char *) "-exec";
+  arguments[count++] = (char *) prompt;
+  arguments[count] = NULL;
+  setpgid (0, 0);
+  null_fd = open ("/dev/null", O_RDONLY);
+  if (null_fd >= 0)
+    {
+      dup2 (null_fd, STDIN_FILENO);
+      if (null_fd != STDIN_FILENO)
+        close (null_fd);
+    }
+  close (pipe_fds[0]);
+  dup2 (pipe_fds[1], STDOUT_FILENO);
+  dup2 (pipe_fds[1], STDERR_FILENO);
+  if (pipe_fds[1] != STDOUT_FILENO && pipe_fds[1] != STDERR_FILENO)
+    close (pipe_fds[1]);
+  setenv ("AI_SUBAGENT", "1", 1);
+  execv (self, arguments);
+  _exit (127);
+}
+
 /* Subagent delegation: fork and re-exec this binary with the task prompt as
    a one-shot run. The child gets an empty context and the inherited AI_*
    environment plus AI_SUBAGENT=1 (no task tool, no transcript). Its stdout
@@ -283,7 +331,6 @@ run_task (const char *prompt, char *output, size_t capacity, size_t *output_leng
 {
   const char *self = self_executable ();
   int pipe_fds[2];
-  int null_fd;
   pid_t child;
   time_t deadline = command_timeout > 0 ? time (NULL) + command_timeout : 0;
   size_t captured = 0;
@@ -312,40 +359,7 @@ run_task (const char *prompt, char *output, size_t capacity, size_t *output_leng
       return -1;
     }
   if (child == 0)
-    {
-      char *arguments[8];
-      int count = 0;
-
-      arguments[count++] = (char *) self;
-      if (workspace_directory != NULL)
-        {
-          arguments[count++] = (char *) "-C";
-          arguments[count++] = (char *) workspace_root;
-        }
-      if (full_access)
-        arguments[count++] = (char *) "--full-access";
-      else if (ui_mode)
-        arguments[count++] = (char *) "--no-shell";
-      arguments[count++] = (char *) "-exec";
-      arguments[count++] = (char *) prompt;
-      arguments[count] = NULL;
-      setpgid (0, 0);
-      null_fd = open ("/dev/null", O_RDONLY);
-      if (null_fd >= 0)
-        {
-          dup2 (null_fd, STDIN_FILENO);
-          if (null_fd != STDIN_FILENO)
-            close (null_fd);
-        }
-      close (pipe_fds[0]);
-      dup2 (pipe_fds[1], STDOUT_FILENO);
-      dup2 (pipe_fds[1], STDERR_FILENO);
-      if (pipe_fds[1] != STDOUT_FILENO && pipe_fds[1] != STDERR_FILENO)
-        close (pipe_fds[1]);
-      setenv ("AI_SUBAGENT", "1", 1);
-      execv (self, arguments);
-      _exit (127);
-    }
+    spawn_task_child (pipe_fds, self, prompt);
   setpgid (child, child);
   close (pipe_fds[1]);
   descriptor.fd = pipe_fds[0];

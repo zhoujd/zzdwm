@@ -83,6 +83,163 @@ valid_session_name (const char *name)
   return 1;
 }
 
+/* -S names the transcript: once only, exclusive with --resume, and a
+   plain filename part. */
+static int
+parse_session_flag (int argc, char **argv, int *index)
+{
+  if (++*index >= argc || argv[*index][0] == 0)
+    {
+      fprintf (stderr, "error: -S requires a session name\n");
+      return -1;
+    }
+  if (session_named ())
+    {
+      fprintf (stderr, "error: -S may only be supplied once\n");
+      return -1;
+    }
+  if (session_resume_path != NULL)
+    {
+      fprintf (stderr, "error: -S excludes --resume; the path already names a session\n");
+      return -1;
+    }
+  if (!valid_session_name (argv[*index]))
+    {
+      fprintf (stderr, "error: -S session name must be a plain filename part of 1 to %d bytes\n", MAX_NAME);
+      return -1;
+    }
+  session_set_name (argv[*index]);
+  return 0;
+}
+
+/* --resume points at an existing transcript file: once only, and
+   exclusive with -S and --continue. */
+static int
+parse_resume_flag (int argc, char **argv, int *index)
+{
+  if (++*index >= argc || argv[*index][0] == 0)
+    {
+      fprintf (stderr, "error: --resume requires a session file\n");
+      return -1;
+    }
+  if (session_resume_path != NULL || session_continue)
+    {
+      fprintf (stderr, "error: --resume may only be supplied once and excludes --continue\n");
+      return -1;
+    }
+  if (session_named ())
+    {
+      fprintf (stderr, "error: --resume excludes -S; the path already names a session\n");
+      return -1;
+    }
+  if (strlen (argv[*index]) >= MAX_PATH)
+    {
+      fprintf (stderr, "error: --resume path must be shorter than %zu bytes\n", (size_t)MAX_PATH);
+      return -1;
+    }
+  session_resume_path = argv[*index];
+  return 0;
+}
+
+/* -m overrides AI_MODEL for this run. */
+static int
+parse_model_flag (int argc, char **argv, int *index)
+{
+  if (++*index >= argc || argv[*index][0] == 0)
+    {
+      fprintf (stderr, "error: -m requires a model name\n");
+      return -1;
+    }
+  if (strlen (argv[*index]) >= MAX_MODEL)
+    {
+      fprintf (stderr, "error: -m model name must be shorter than %zu bytes\n", (size_t)MAX_MODEL);
+      return -1;
+    }
+  model_override = argv[*index];
+  return 0;
+}
+
+/* -t bounds every command; 0 means unlimited. */
+static int
+parse_timeout_flag (int argc, char **argv, int *index)
+{
+  if (++*index >= argc || argv[*index][0] == 0)
+    {
+      fprintf (stderr, "error: -t requires a timeout in seconds\n");
+      return -1;
+    }
+  if (timeout_override >= 0)
+    {
+      fprintf (stderr, "error: -t may only be supplied once\n");
+      return -1;
+    }
+  timeout_override = transport_parse_timeout_seconds (argv[*index], MAX_TIMEOUT);
+  if (timeout_override < 0)
+    {
+      fprintf (stderr, "error: -t must be 0 (unlimited) or at most %d seconds\n", MAX_TIMEOUT);
+      return -1;
+    }
+  return 0;
+}
+
+/* -C scopes the run to one directory. */
+static int
+parse_cwd_flag (int argc, char **argv, int *index)
+{
+  if (++*index >= argc || argv[*index][0] == 0)
+    {
+      fprintf (stderr, "error: -C requires a directory\n");
+      return -1;
+    }
+  if (workspace_directory != NULL)
+    {
+      fprintf (stderr, "error: -C may only be supplied once\n");
+      return -1;
+    }
+  workspace_directory = argv[*index];
+  return 0;
+}
+
+/* -f queues a file through the collector registered at startup. */
+static int
+parse_attachment_flag (int argc, char **argv, int *index)
+{
+  if (++*index >= argc || argv[*index][0] == 0)
+    {
+      fprintf (stderr, "error: -f requires a file path\n");
+      return -1;
+    }
+  if (attachment_collector (argv[*index]) < 0)
+    {
+      fprintf (stderr, "error: at most %d files may be attached\n", MAX_ATTACHMENTS);
+      return -1;
+    }
+  return 0;
+}
+
+/* -e takes the one-shot prompt; a duplicate is a usage error. */
+static int
+parse_exec_flag (int argc, char **argv, int *index)
+{
+  if (exec_prompt != NULL)
+    {
+      usage (stderr);
+      return -1;
+    }
+  if (++*index >= argc || argv[*index][0] == 0)
+    {
+      fprintf (stderr, "error: -exec requires a non-empty prompt\n");
+      return -1;
+    }
+  if (strlen (argv[*index]) >= MAX_COMMAND)
+    {
+      fprintf (stderr, "error: -exec prompt must be shorter than %d bytes\n", MAX_COMMAND);
+      return -1;
+    }
+  exec_prompt = argv[*index];
+  return 0;
+}
+
 int
 cli_parse_arguments (int argc, char **argv)
 {
@@ -96,27 +253,8 @@ cli_parse_arguments (int argc, char **argv)
         no_shell = 1;
       else if (strcmp (argv[index], "-S") == 0 || strcmp (argv[index], "--session") == 0)
         {
-          if (++index >= argc || argv[index][0] == 0)
-            {
-              fprintf (stderr, "error: -S requires a session name\n");
-              return -1;
-            }
-          if (session_named ())
-            {
-              fprintf (stderr, "error: -S may only be supplied once\n");
-              return -1;
-            }
-          if (session_resume_path != NULL)
-            {
-              fprintf (stderr, "error: -S excludes --resume; the path already names a session\n");
-              return -1;
-            }
-          if (!valid_session_name (argv[index]))
-            {
-              fprintf (stderr, "error: -S session name must be a plain filename part of 1 to %d bytes\n", MAX_NAME);
-              return -1;
-            }
-          session_set_name (argv[index]);
+          if (parse_session_flag (argc, argv, &index) < 0)
+            return -1;
         }
       else if (strcmp (argv[index], "--continue") == 0)
         {
@@ -129,108 +267,35 @@ cli_parse_arguments (int argc, char **argv)
         }
       else if (strcmp (argv[index], "--resume") == 0)
         {
-          if (++index >= argc || argv[index][0] == 0)
-            {
-              fprintf (stderr, "error: --resume requires a session file\n");
-              return -1;
-            }
-          if (session_resume_path != NULL || session_continue)
-            {
-              fprintf (stderr, "error: --resume may only be supplied once and excludes --continue\n");
-              return -1;
-            }
-          if (session_named ())
-            {
-              fprintf (stderr, "error: --resume excludes -S; the path already names a session\n");
-              return -1;
-            }
-          if (strlen (argv[index]) >= MAX_PATH)
-            {
-              fprintf (stderr, "error: --resume path must be shorter than %zu bytes\n", (size_t)MAX_PATH);
-              return -1;
-            }
-          session_resume_path = argv[index];
+          if (parse_resume_flag (argc, argv, &index) < 0)
+            return -1;
         }
       else if (strcmp (argv[index], "--ui") == 0)
         ui_mode = 1;
       else if (strcmp (argv[index], "-m") == 0 || strcmp (argv[index], "--model") == 0)
         {
-          if (++index >= argc || argv[index][0] == 0)
-            {
-              fprintf (stderr, "error: -m requires a model name\n");
-              return -1;
-            }
-          if (strlen (argv[index]) >= MAX_MODEL)
-            {
-              fprintf (stderr, "error: -m model name must be shorter than %zu bytes\n", (size_t)MAX_MODEL);
-              return -1;
-            }
-          model_override = argv[index];
+          if (parse_model_flag (argc, argv, &index) < 0)
+            return -1;
         }
       else if (strcmp (argv[index], "-t") == 0 || strcmp (argv[index], "--timeout") == 0)
         {
-          if (++index >= argc || argv[index][0] == 0)
-            {
-              fprintf (stderr, "error: -t requires a timeout in seconds\n");
-              return -1;
-            }
-          if (timeout_override >= 0)
-            {
-              fprintf (stderr, "error: -t may only be supplied once\n");
-              return -1;
-            }
-          timeout_override = transport_parse_timeout_seconds (argv[index], MAX_TIMEOUT);
-          if (timeout_override < 0)
-            {
-              fprintf (stderr, "error: -t must be 0 (unlimited) or at most %d seconds\n", MAX_TIMEOUT);
-              return -1;
-            }
+          if (parse_timeout_flag (argc, argv, &index) < 0)
+            return -1;
         }
       else if (strcmp (argv[index], "-C") == 0 || strcmp (argv[index], "--cwd") == 0)
         {
-          if (++index >= argc || argv[index][0] == 0)
-            {
-              fprintf (stderr, "error: -C requires a directory\n");
-              return -1;
-            }
-          if (workspace_directory != NULL)
-            {
-              fprintf (stderr, "error: -C may only be supplied once\n");
-              return -1;
-            }
-          workspace_directory = argv[index];
+          if (parse_cwd_flag (argc, argv, &index) < 0)
+            return -1;
         }
       else if (strcmp (argv[index], "-f") == 0)
         {
-          if (++index >= argc || argv[index][0] == 0)
-            {
-              fprintf (stderr, "error: -f requires a file path\n");
-              return -1;
-            }
-          if (attachment_collector (argv[index]) < 0)
-            {
-              fprintf (stderr, "error: at most %d files may be attached\n", MAX_ATTACHMENTS);
-              return -1;
-            }
+          if (parse_attachment_flag (argc, argv, &index) < 0)
+            return -1;
         }
       else if (strcmp (argv[index], "-exec") == 0 || strcmp (argv[index], "-e") == 0)
         {
-          if (exec_prompt != NULL)
-            {
-              usage (stderr);
-              return -1;
-            }
-          if (++index >= argc || argv[index][0] == 0)
-            {
-              fprintf (stderr, "error: -exec requires a non-empty prompt\n");
-              return -1;
-            }
-          if (strlen (argv[index]) >= MAX_COMMAND)
-            {
-              fprintf (stderr, "error: -exec prompt must be shorter than %d bytes\n", MAX_COMMAND);
-              return -1;
-            }
-          exec_prompt = argv[index];
+          if (parse_exec_flag (argc, argv, &index) < 0)
+            return -1;
         }
       else if (strcmp (argv[index], "--help") == 0)
         {

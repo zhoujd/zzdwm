@@ -362,7 +362,7 @@ reaches stdout and the tool result carries "malformed" to the model in
 the next request), suite 208/208 OK against the publish binary,
 test-ai green, `git diff --check` clean.
 
-### Phase 9 - cli.c and the monsters
+### Phase 9 - cli.c and the monsters [DONE]
 
 Move usage, valid_session_name, parse_arguments to cli.c. Then decompose in
 place, one commit each:
@@ -375,6 +375,58 @@ place, one commit each:
   run_command (147)** -> extract the cohesive inner blocks.
 
 Gate per commit: build + `make test`.
+Done: four commits. (1) "AI: extract the command-line surface into
+cli.c" (ea6de85): usage, valid_session_name, and parse_arguments →
+cli_parse_arguments moved verbatim behind seven getters
+(cli_workspace_directory, cli_model_override, cli_exec_prompt,
+cli_timeout_override, cli_no_shell, cli_session_continue,
+cli_session_resume_path) — the module keeps the parsed values private
+and ai.c reads them through the getters, no new shared variables. One
+seam: -f's attachment queue also grows at runtime (/file and @) and
+drains after each prompt, so the array stayed in ai.c and the parser
+appends through the registered collector (cli_set_attachment_collector,
+the jobs.c sink pattern); ai_main registers collect_attachment before
+parsing. def.h gained VERSION "1.0". ai.c went 2,346 → 2,122.
+(2) "AI: split process_tool_calls into a per-tool handler table"
+(c7ca35a): a uniform ToolHandler (ToolCall *call, const char
+*scope_root, char *steer), nine handlers whose bodies are the original
+if/else blocks moved verbatim (calls[index]. → call->, &calls[index] →
+call, sizeof (steer) → MAX_COMMAND, continue; → return 0;), the capture
+buffer hoisted from function-static to file-static output (same BSS
+slot, same nothing-persists-between-calls contract), and a kind-keyed
+table with the shared pre/post logic kept in the loop (malformed and
+unsupported reporting, steering_append, the HUMAN STEERING message).
+Dispatch is equivalent by construction: supported is
+kind != TOOL_UNKNOWN, so the table covers exactly the old chain, and
+the terminal tail's dead !valid/!supported branches moved to the loop
+where they were already reachable. (3) "AI: split ai_main startup into
+flag-group helpers" (5a212c5): setup_terminal, enter_workspace,
+build_one_shot_prompt, setup_runtime, print_startup_banner,
+open_session — the original ai_main regions in the original call order
+(seams: return 2/return 1 → return -1 with ai_main mapping back,
+sizeof (prompt) → capacity, struct sigaction action moved into
+setup_runtime, the two !one_shot banner wrappers folded into
+print_startup_banner, the transcript-persistence comment moved onto
+open_session). (4) "AI: extract the cohesive inner blocks of the parse
+and spawn functions": the plan's four named functions had all moved in
+earlier phases but kept their inner blocks, so this commit decomposed
+them where they now live: cli.c's value-taking flag bodies became seven
+parse_<flag>_flag helpers taking (argc, argv, &index) — ++*index and
+argv[*index] are the only textual seams — toolcall_parse's name→kind
+chain became classify_tool_call and its per-kind argument blocks became
+six parse_*_arguments handlers that each own the parsed cJSON object
+(deleting it before returning) and set call->valid, and
+run_command/run_task's `if (child == 0)` blocks became
+spawn_command_child/spawn_task_child, which never return (exec, with
+_exit (127) as the failure path); null_fd moved into the spawn helper
+with the rest of its declarations. Every move was verified mechanically
+— stripped-line comparison against the parent commit: VERIFY OK for the
+six ai.c helpers, the nine tool handlers, and the three modules' inner
+blocks. Gates, every commit: host -Werror build green, musl static
+publish green (statically linked, RW GNU_STACK, GNU_RELRO), CLI smokes
+(--version, --bogus, -S a/b, -C /nonexistent, -t bad, -m value
+chaining, -e duplicate, --resume/-S exclusion), suite 208/208 OK
+against the publish binary, `git diff --check` clean.
 
 ### Phase 10 - final gates and publish
 
