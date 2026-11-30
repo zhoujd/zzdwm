@@ -47,6 +47,8 @@ typedef unsigned long ulong;
 #define MAX_TOOL_CALLS 8
 #define MAX_RESPONSE (256 * 1024)
 #define MAX_TIMEOUT 1800
+#define CAPTURE_SIZE 65536
+#define MODEL_OUTPUT_SIZE 3072
 #define DEFAULT_ENDPOINT "http://127.0.0.1:8090/v1/chat/completions"
 #define EXIT_TIMEOUT 124
 #define EXIT_CANCELLED 130

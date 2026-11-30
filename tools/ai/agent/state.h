@@ -2,13 +2,16 @@
 #define AI_STATE_H
 
 #include <signal.h>
+#include <stdbool.h>
 
 /* The one shared runtime-state module: flags written or read from more
    than one module (the signal handler in ai.c, the request path in
-   transport.c, the command path in ai.c). They stay plain externs rather
-   than accessors because `interrupted` is written from a signal handler
-   and read in EINTR loops: every site must keep the exact
-   volatile-qualified access, not a function call.
+   transport.c, the command and input paths in ai.c, steering.c, and
+   run.c). They stay plain externs rather than accessors because
+   `interrupted` is written from a signal handler and read in EINTR loops:
+   every site must keep the exact volatile-qualified access, not a
+   function call; the two mode flags below are plain parse-time and
+   runtime state that several modules read.
 
    interrupted: set by SIGINT/SIGTERM; cleared before a command runs so a
    signal meant for the child is not mistaken for one meant for the agent;
@@ -16,9 +19,24 @@
 
    agent_exit_status: the process's exit status while it runs — EXIT_SUCCESS
    normally, EXIT_CANCELLED after SIGINT, EXIT_TIMEOUT after an API or
-   command timeout. ai_main returns it at exit. */
+   command timeout. ai_main returns it at exit.
+
+   one_shot: this run answers a single -e prompt and exits; set once in
+   ai_main from the argument and never changed afterwards. Gates piped
+   stdin prompts, /dev/tty fallbacks, and live input.
+
+   ui_mode: the ncurses TUI drives this run; set from --tui at parse time
+   and never changed afterwards. Gates terminal styling, prompt printing,
+   and the subagent child's --no-shell fallback.
+
+   full_access: commands and patches run without approval when set.
+   Starts from --full-access; the intervention 'f'orce answers and the
+   /force shell toggle flip it mid-run. */
 
 extern volatile sig_atomic_t interrupted;
 extern volatile sig_atomic_t agent_exit_status;
+extern int one_shot;
+extern int ui_mode;
+extern bool full_access;
 
 #endif

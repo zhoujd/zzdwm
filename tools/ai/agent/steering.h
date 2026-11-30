@@ -1,0 +1,49 @@
+#ifndef AI_STEERING_H
+#define AI_STEERING_H
+
+#include <stddef.h>
+
+/* Live steering and interactive input: the steering ring that queues lines
+   the human types while an AI request or a command runs, the one-character
+   no-echo terminal window that reads them, and the line readers behind the
+   intervention prompts. The ring, its mutex, and the terminal state are
+   module-private.
+
+   The live-input hooks are registered with the transport (see
+   transport_set_live_input) and called directly from the command-execution
+   loop; the readers are called from the intervention decisions. The
+   one_shot and full_access flags they consult live in state.h. */
+
+/* Whether at least one complete steering line is queued. */
+int steering_available (void);
+
+/* Drop every queued steering line (used when the conversation restarts). */
+void steering_clear (void);
+
+/* Drain every complete steering line into `steer` (newline-joined) and
+   return 1 if any was appended, 0 if none, or -1 when they cannot fit
+   (the buffer is left partially filled). */
+int steering_append (char *steer, size_t capacity);
+
+/* The live-input window. begin puts the terminal into one-character
+   no-echo mode (skipped for piped one-shot runs), poll reads and echoes
+   whatever has arrived and queues complete lines, end flushes the partial
+   line and restores the terminal. Safe to call when no input is open. */
+void steering_begin_live_input (void);
+void steering_poll_live_input (void);
+void steering_end_live_input (void);
+
+/* Whether C-J / Enter can be told apart (a real terminal is attached). */
+int steering_multiline_keys_active (void);
+
+/* Read one line (`steering_read_multiline`) or a multi-line block from
+   stdin into `buffer`, printing the prompts; return 0, or -1 on EOF or
+   when the input cannot fit. The interactive variants fall back to
+   /dev/tty for one-shot runs with piped stdin, since their answers must
+   come from the human, not the pipe. */
+int steering_read_multiline (const char *prompt, const char *continuation_prompt, char *buffer, size_t capacity);
+int steering_read_interactive_line (const char *prompt, char *buffer, size_t capacity);
+int steering_read_interactive_multiline (const char *prompt, const char *continuation_prompt, char *buffer,
+                                        size_t capacity);
+
+#endif

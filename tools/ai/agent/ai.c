@@ -1,21 +1,14 @@
 #define _GNU_SOURCE
 
 #include <dirent.h>
-#include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
-#include <libgen.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
-#include <pthread.h>
-#include <sys/types.h>
-#include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -29,7 +22,9 @@
 #include "json.h"
 #include "jobs.h"
 #include "prompt.h"
+#include "run.h"
 #include "session.h"
+#include "steering.h"
 #include "state.h"
 #include "transport.h"
 
@@ -45,10 +40,7 @@
 #define DEFAULT_TOOL_ROUNDS 128
 #define MAX_TOOL_ROUNDS 1024
 #define MESSAGE_SIZE (512 * 1024)
-#define CAPTURE_SIZE 65536
-#define MODEL_OUTPUT_SIZE 3072
 #define MAX_INITIAL_PROMPT (384 * 1024)
-#define MAX_STEERING_LINES 64
 #define MAX_SKILLS 64
 #define MAX_SKILL_NAME 64
 #define MAX_SKILL_DESC 512
@@ -70,36 +62,6 @@ typedef struct
   size_t length;
   MessageRole role;
 } Message;
-
-typedef enum
-{
-  TOOL_UNKNOWN,
-  TOOL_TERMINAL,
-  TOOL_PLAN,
-  TOOL_READ_FILE,
-  TOOL_LIST_DIR,
-  TOOL_APPLY_PATCH,
-  TOOL_START_JOB,
-  TOOL_JOB_STATUS,
-  TOOL_STOP_JOB,
-  TOOL_TASK,
-} ToolKind;
-
-typedef struct
-{
-  char id[MAX_ID];
-  char name[MAX_NAME];
-  char command[MAX_COMMAND];
-  char checklist[MAX_PLAN];
-  char path[PATH_MAX];
-  char patch[MAX_PATCH];
-  long offset;
-  long limit;
-  int job_id;
-  ToolKind kind;
-  int supported;
-  int valid;
-} ToolCall;
 
 typedef struct
 {
@@ -141,7 +103,6 @@ static long last_prompt_tokens;
 static long response_rounds;
 static int session_continue;
 static const char *session_resume_path;
-static int one_shot;
 static const char *attachment_paths[MAX_ATTACHMENTS];
 /* -f paths point into argv and live for the whole run; /file and @
    paths come from the reused prompt buffer, so they are copied here. */
@@ -150,7 +111,6 @@ static int attachment_count;
 static int max_tool_rounds = DEFAULT_TOOL_ROUNDS;
 static int streaming_enabled = 1;
 static int landlock_enabled = 1;
-static bool full_access = false; // Always default to secure mode
 /* --no-shell analyst mode: no terminal or job tools, file tools and plan
    only. Also forced onto TUI-mode subagents, whose approvals cannot be
    routed anywhere safe. */
@@ -159,36 +119,9 @@ static int no_shell;
    task tool is not registered and transcripts stay off, so delegation
    never nests and never writes a second session file. */
 static int subagent_depth;
-/* Set while a shell-mode `!` command runs: the human typed it directly, so
-   workspace scoping must not confine it. */
-static int shell_direct;
-static int ui_mode;
 static Skill skills[MAX_SKILLS];
 static int skill_count;
 
-typedef struct
-{
-  char text[MAX_COMMAND];
-  int complete;
-} SteeringLine;
-
-static SteeringLine steering_input[MAX_STEERING_LINES];
-static size_t steering_read_index;
-static size_t steering_write_index;
-static pthread_mutex_t steering_mutex = PTHREAD_MUTEX_INITIALIZER;
-
-typedef struct
-{
-  struct termios original_terminal;
-  char line[MAX_COMMAND];
-  size_t line_length;
-  size_t line_start;
-  int input_flags;
-  int terminal_configured;
-  int input_open;
-} LiveInput;
-
-static LiveInput live_input;
 static struct termios original_terminal;
 static int terminal_state_saved;
 
@@ -222,57 +155,6 @@ hide_control_characters (void)
   return atexit (restore_terminal_state);
 }
 
-static int
-take_steering (char *buffer, size_t capacity)
-{
-  int available = 0;
-
-  pthread_mutex_lock (&steering_mutex);
-  if (steering_input[steering_read_index].complete)
-    {
-      SteeringLine *line = &steering_input[steering_read_index];
-
-      if (strlen (line->text) < capacity)
-        {
-          strcpy (buffer, line->text);
-          available = 1;
-        }
-      line->complete = 0;
-      steering_read_index = (steering_read_index + 1) % MAX_STEERING_LINES;
-    }
-  pthread_mutex_unlock (&steering_mutex);
-  return available;
-}
-
-static int
-append_live_steering (char *steer, size_t capacity)
-{
-  char line[MAX_COMMAND];
-  size_t used;
-  int appended = 0;
-
-  if (capacity == 0)
-    return -1;
-  used = strlen (steer);
-  while (take_steering (line, sizeof (line)))
-    {
-      size_t line_length = strlen (line);
-
-      if (line_length == 0)
-        continue;
-      if (used != 0 && used + 1 >= capacity)
-        return -1;
-      if (line_length >= capacity - used - (used != 0 ? 1 : 0))
-        return -1;
-      if (used != 0)
-        steer[used++] = '\n';
-      memcpy (steer + used, line, line_length + 1);
-      used += line_length;
-      appended = 1;
-    }
-  return appended;
-}
-
 /* Handed to the editor so its blocking read aborts on a SIGINT that
    landed before the read instead of waiting for the next keypress. */
 static int
@@ -281,184 +163,6 @@ interrupt_is_pending (void)
   return interrupted;
 }
 
-static void
-queue_live_line (const char *text, size_t length)
-{
-  SteeringLine *slot;
-  int queued = 0;
-
-  pthread_mutex_lock (&steering_mutex);
-  slot = &steering_input[steering_write_index];
-  if (!slot->complete)
-    {
-      memcpy (slot->text, text, length + 1);
-      slot->complete = 1;
-      steering_write_index = (steering_write_index + 1) % MAX_STEERING_LINES;
-      queued = 1;
-    }
-  pthread_mutex_unlock (&steering_mutex);
-  if (queued)
-    print_labeled_data ("[live steering queued]: ", text);
-  else
-    print_formatted ("[live steering dropped]: steering queue is full\n");
-}
-
-static void
-erase_live_input (size_t length)
-{
-  /* Only the text after the last newline is on screen; erase and redraw
-     that current line instead of the whole multi-line buffer. */
-  if (length > live_input.line_length - live_input.line_start)
-    length = live_input.line_length - live_input.line_start;
-  if (length == 0)
-    return;
-  live_input.line_length -= length;
-  live_input.line[live_input.line_length] = 0;
-  if (live_input.terminal_configured)
-    print_formatted ("\r\33[K%s", live_input.line + live_input.line_start);
-}
-
-/* The transport's live-input hook: put the terminal into one-character
-   no-echo mode so steering lines can be read while a request runs. The
-   return value was always 0 and every caller ignored it, so the hook
-   signature is void. */
-static void
-begin_live_input (void)
-{
-  struct termios terminal;
-  int flags;
-
-  live_input.line_length = 0;
-  live_input.line_start = 0;
-  live_input.terminal_configured = 0;
-  if (one_shot && !isatty (STDIN_FILENO))
-    {
-      live_input.input_open = 0;
-      return;
-    }
-  flags = fcntl (STDIN_FILENO, F_GETFL, 0);
-  live_input.input_open = flags >= 0;
-  if (!live_input.input_open)
-    return;
-  live_input.input_flags = flags;
-  if (fcntl (STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) < 0)
-    {
-      live_input.input_open = 0;
-      return;
-    }
-  if (tcgetattr (STDIN_FILENO, &live_input.original_terminal) != 0)
-    return;
-  terminal = live_input.original_terminal;
-  /* The line is echoed by poll_live_input itself; keep the terminal
-     driver from echoing every character a second time. */
-  terminal.c_lflag &= ~(ICANON | ECHO | ECHONL);
-  terminal.c_cc[VMIN] = 0;
-  terminal.c_cc[VTIME] = 0;
-  if (tcsetattr (STDIN_FILENO, TCSANOW, &terminal) != 0)
-    return;
-  live_input.terminal_configured = 1;
-}
-
-static void
-poll_live_input (void)
-{
-  char character;
-  int queued_input = 0;
-
-  if (!live_input.input_open)
-    return;
-  while (read (STDIN_FILENO, &character, 1) == 1)
-    {
-      if (character == '\n' || character == '\r')
-        {
-          if (live_input.line_length == 0 && queued_input)
-            {
-              queue_live_line ("", 0);
-              queued_input = 0;
-            }
-          else if (live_input.line_length != 0)
-            {
-              if (live_input.line_length < sizeof (live_input.line) - 1)
-                live_input.line[live_input.line_length++] = '\n';
-              live_input.line[live_input.line_length] = 0;
-              queued_input = 1;
-              live_input.line_start = live_input.line_length;
-              if (live_input.terminal_configured)
-                print_formatted ("\r\n");
-            }
-        }
-      else if (character == 127 || character == 8)
-        erase_live_input (1);
-      else if (character == 4)
-        erase_live_input (live_input.line_length);
-      else if (character == 21)
-        {
-          size_t start = live_input.line_length;
-
-          while (start != live_input.line_start
-                 && live_input.line[start - 1] == ' ')
-            start--;
-          while (start != live_input.line_start
-                 && live_input.line[start - 1] != ' '
-                 && live_input.line[start - 1] != '\n')
-            start--;
-          erase_live_input (live_input.line_length - start);
-        }
-      else if (live_input.terminal_configured && character == 2)
-        ;
-      else if (live_input.terminal_configured && character == 6)
-        ;
-      else if (live_input.line_length < sizeof (live_input.line) - 1)
-        {
-          live_input.line[live_input.line_length++] = character;
-          if (live_input.terminal_configured)
-            write_all (STDOUT_FILENO, &character, 1);
-        }
-    }
-}
-
-static void
-end_live_input (void)
-{
-  if (live_input.line_length != 0)
-    {
-      live_input.line[live_input.line_length] = 0;
-      /* A partial line is still on screen; move below it before the
-         queued notice reprints it. */
-      if (live_input.terminal_configured
-          && live_input.line_length != live_input.line_start)
-        print_formatted ("\r\n");
-      queue_live_line (live_input.line, live_input.line_length);
-      live_input.line_length = 0;
-    }
-  live_input.line_start = 0;
-  if (live_input.terminal_configured)
-    tcsetattr (STDIN_FILENO, TCSANOW, &live_input.original_terminal);
-  fcntl (STDIN_FILENO, F_SETFL, live_input.input_flags);
-  live_input.terminal_configured = 0;
-  live_input.input_open = 0;
-}
-
-static int
-steering_available (void)
-{
-  int available;
-
-  pthread_mutex_lock (&steering_mutex);
-  available = steering_input[steering_read_index].complete;
-  pthread_mutex_unlock (&steering_mutex);
-  return available;
-}
-
-static void
-clear_steering (void)
-{
-  pthread_mutex_lock (&steering_mutex);
-  memset (steering_input, 0, sizeof (steering_input));
-  steering_read_index = 0;
-  steering_write_index = 0;
-  pthread_mutex_unlock (&steering_mutex);
-}
 
 /* Quote the undecodable bytes of one stored session line so a transcript
    saved before the UTF-8 gate re-enters the conversation as decodable
@@ -1022,6 +726,7 @@ configure_environment (void)
     }
   if (timeout_override >= 0)
     command_timeout = timeout_override;
+  run_set_timeout (command_timeout);
   value = config_value ("AI_TOOL_ROUNDS");
   if (value != NULL)
     {
@@ -1039,6 +744,7 @@ configure_environment (void)
   value = config_value ("AI_LANDLOCK");
   if (value != NULL)
     landlock_enabled = strcmp (value, "0") != 0;
+  run_set_landlock (landlock_enabled);
   subagent_depth = getenv ("AI_SUBAGENT") != NULL;
   return 0;
 }
@@ -1297,64 +1003,6 @@ build_request (char *request, size_t capacity, size_t *length)
 
 
 static int
-read_line (const char *prompt, char *buffer, size_t capacity)
-{
-  size_t length;
-  int character;
-
-  if (prompt != NULL && prompt[0] != 0)
-    print_formatted ("%s\n", prompt);
-  if (fgets (buffer, (int)capacity, stdin) == NULL)
-    return -1;
-  length = strlen (buffer);
-  if (length > 0 && buffer[length - 1] == '\n')
-    buffer[length - 1] = 0;
-  else
-    {
-      while ((character = getchar ()) != EOF && character != '\n')
-        ;
-    }
-  return 0;
-}
-
-static int
-multiline_keys_active (void)
-{
-  /* The TUI drives ai through a pipe and piped prompts keep the
-     empty-line convention; only a real terminal can tell C-J (newline)
-     apart from Enter (submit). */
-  return isatty (STDIN_FILENO);
-}
-
-static int
-read_multiline (const char *prompt, const char *continuation_prompt, char *buffer, size_t capacity)
-{
-  char line[MAX_LINE];
-  size_t length = 0;
-
-  if (multiline_keys_active ())
-    return editor_read (prompt, continuation_prompt, buffer, capacity);
-  buffer[0] = 0;
-  for (;;)
-    {
-      if (read_line (length == 0 ? prompt : continuation_prompt, line, sizeof (line)) < 0)
-        return -1;
-      if (line[0] == 0)
-        break;
-      if (length + strlen (line) + 2 >= capacity)
-        {
-          print_formatted ("error: input is too long\n");
-          return -1;
-        }
-      if (length != 0)
-        buffer[length++] = '\n';
-      memcpy (buffer + length, line, strlen (line) + 1);
-      length += strlen (line);
-    }
-  return 0;
-}
-
-static int
 append_tool_result (const ToolCall *call, const char *content)
 {
   char json[MESSAGE_SIZE];
@@ -1482,440 +1130,6 @@ add_assistant_response (const char *content, const ToolCall *calls, size_t call_
   return add_message (json, buffer.length, call_count != 0 ? ROLE_ASSISTANT_TOOLS : ROLE_ASSISTANT);
 }
 
-/* Echo one chunk to the terminal (with control bytes visible) and keep
-   its tail in the capture buffer, sliding earlier bytes out once it
-   fills. */
-static int
-capture_chunk (const char *chunk, ssize_t received, char *output, size_t capacity, size_t *captured,
-               size_t *dropped)
-{
-  size_t amount = (size_t)received;
-
-  if (write_sanitized (chunk, (size_t)received) < 0)
-    return -1;
-  /* Keep the tail: once the buffer fills, slide it so the model sees the
-     end of the output, where errors usually are. A single read never
-     exceeds sizeof(chunk), far below capacity. */
-  if (amount > capacity)
-    amount = capacity;
-  if (*captured + amount > capacity)
-    {
-      size_t shift = *captured + amount - capacity;
-
-      *dropped += shift;
-      memmove (output, output + shift, *captured - shift);
-      *captured -= shift;
-    }
-  memcpy (output + *captured, chunk, amount);
-  *captured += amount;
-  return 0;
-}
-
-static int
-run_command (const char *command, char *output, size_t capacity, size_t *output_length, size_t *dropped_length,
-             int *exit_status, int *timed_out)
-{
-  int pipe_fds[2];
-  pid_t child;
-  time_t deadline = command_timeout > 0 ? time (NULL) + command_timeout : 0;
-  size_t captured = 0;
-  size_t dropped = 0;
-  int status = 0;
-  int have_status = 0;
-  struct pollfd descriptor;
-
-  *timed_out = 0;
-
-  if (pipe2 (pipe_fds, O_CLOEXEC) < 0)
-    return -1;
-  /* Only the parent's read end polls; the child's dup2'd stdout stays
-     blocking, so a full pipe applies backpressure instead of failing
-     the command's writes mid-stream. */
-  if (fcntl (pipe_fds[0], F_SETFL, O_NONBLOCK) < 0)
-    {
-      close (pipe_fds[0]);
-      close (pipe_fds[1]);
-      return -1;
-    }
-  interrupted = 0;
-  child = fork ();
-  if (child < 0)
-    {
-      close (pipe_fds[0]);
-      close (pipe_fds[1]);
-      return -1;
-    }
-  if (child == 0)
-    {
-      struct sigaction action;
-
-      memset (&action, 0, sizeof (action));
-      action.sa_handler = SIG_DFL;
-      sigaction (SIGINT, &action, NULL);
-      sigaction (SIGTERM, &action, NULL);
-      setpgid (0, 0);
-      close (pipe_fds[0]);
-      dup2 (pipe_fds[1], STDOUT_FILENO);
-      dup2 (pipe_fds[1], STDERR_FILENO);
-      if (pipe_fds[1] != STDOUT_FILENO && pipe_fds[1] != STDERR_FILENO)
-        close (pipe_fds[1]);
-      /* The lexical filter only inspected the command string; Landlock
-         bounds what the executed tree can actually touch. A failure here
-         already printed a warning and the command still runs scoped by
-         the lexical filter alone. Shell-mode commands skip both filters:
-         the human typed them, exactly like --full-access. */
-      if (workspace_directory != NULL && !full_access && !shell_direct && landlock_enabled)
-        landlock_apply (workspace_root);
-      execl ("/bin/sh", "sh", "-c", command, (char *)NULL);
-      _exit (127);
-    }
-  setpgid (child, child);
-  close (pipe_fds[1]);
-  descriptor.fd = pipe_fds[0];
-  descriptor.events = POLLIN;
-  begin_live_input ();
-  print_formatted ("[live steering active]\n");
-  print_formatted ("[command output]\n");
-  for (;;)
-    {
-      char chunk[2048];
-      ssize_t received;
-      int poll_result;
-
-      if (interrupted)
-        kill (-child, SIGINT);
-      poll_result = poll (&descriptor, 1, 100);
-      if (poll_result < 0)
-        {
-          if (errno == EINTR)
-            continue;
-          break;
-        }
-      poll_live_input ();
-      if (poll_result > 0 && (descriptor.revents & (POLLIN | POLLHUP)))
-        {
-          received = read (pipe_fds[0], chunk, sizeof (chunk));
-          if (received > 0)
-            {
-              if (capture_chunk (chunk, received, output, capacity, &captured, &dropped) < 0)
-                break;
-            }
-          else if (received == 0)
-            break;
-          else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
-            break;
-        }
-      if (waitpid (child, &status, WNOHANG) == child)
-        {
-          /* The child is gone, but its last writes can still be buffered
-             in the pipe; drain them so the captured tail keeps the true
-             end of the output. The pipe is non-blocking, and a detached
-             descendant may keep the write end open, so stop at the first
-             dry read instead of waiting for EOF — and cap the effort, so
-             a descendant that floods the pipe cannot pin the loop. */
-          int rounds = 256;
-
-          while (rounds-- > 0)
-            {
-              received = read (pipe_fds[0], chunk, sizeof (chunk));
-              if (received < 0 && errno == EINTR)
-                continue;
-              if (received <= 0)
-                break;
-              if (capture_chunk (chunk, received, output, capacity, &captured, &dropped) < 0)
-                break;
-            }
-          have_status = 1;
-          break;
-        }
-      if (command_timeout > 0 && time (NULL) >= deadline)
-        {
-          kill (-child, SIGTERM);
-          sleep (1);
-          kill (-child, SIGKILL);
-          waitpid (child, &status, 0);
-          have_status = 1;
-          *timed_out = 1;
-          print_line_break ();
-          print_formatted ("[command timed out after %d seconds]\n", command_timeout);
-          agent_exit_status = EXIT_TIMEOUT;
-          break;
-        }
-    }
-  while (!have_status && waitpid (child, &status, 0) < 0 && errno == EINTR)
-    ;
-  end_live_input ();
-  print_line_break ();
-  print_formatted ("[live steering inactive]\n");
-  close (pipe_fds[0]);
-  if (WIFEXITED (status))
-    *exit_status = WEXITSTATUS (status);
-  else if (WIFSIGNALED (status))
-    *exit_status = 128 + WTERMSIG (status);
-  else
-    *exit_status = 1;
-  *output_length = captured;
-  *dropped_length = dropped;
-  output[captured] = 0;
-  return 0;
-}
-
-/* Resolve this executable once, so a task tool can re-exec the same static
-   binary as a fresh subagent. */
-static const char *
-self_executable (void)
-{
-  static char path[PATH_MAX];
-  static int resolved;
-
-  if (!resolved)
-    {
-      ssize_t length = readlink ("/proc/self/exe", path, sizeof (path) - 1);
-
-      if (length > 0)
-        path[length] = 0;
-      else
-        path[0] = 0;
-      resolved = 1;
-    }
-  return path[0] != 0 ? path : NULL;
-}
-
-/* Subagent delegation: fork and re-exec this binary with the task prompt as
-   a one-shot run. The child gets an empty context and the inherited AI_*
-   environment plus AI_SUBAGENT=1 (no task tool, no transcript). Its stdout
-   is captured tail-bounded like command output and also streamed live, so
-   the human watches the run and — in terminal mode — sees the child's own
-   approval prompts, which it reads from /dev/tty. Under the TUI no safe
-   approval routing exists, so the child is dropped to --no-shell unless
-   full access was granted. Unlike run_command, a timeout never sets the
-   parent's exit status: a slow subtask is the model's problem, not a
-   session failure. */
-static int
-task_run (const char *prompt, char *output, size_t capacity, size_t *output_length, size_t *dropped_length,
-          int *exit_status, int *timed_out)
-{
-  const char *self = self_executable ();
-  int pipe_fds[2];
-  int null_fd;
-  pid_t child;
-  time_t deadline = command_timeout > 0 ? time (NULL) + command_timeout : 0;
-  size_t captured = 0;
-  size_t dropped = 0;
-  int status = 0;
-  int have_status = 0;
-  struct pollfd descriptor;
-
-  *timed_out = 0;
-  if (self == NULL)
-    return -1;
-  if (pipe2 (pipe_fds, O_CLOEXEC) < 0)
-    return -1;
-  if (fcntl (pipe_fds[0], F_SETFL, O_NONBLOCK) < 0)
-    {
-      close (pipe_fds[0]);
-      close (pipe_fds[1]);
-      return -1;
-    }
-  interrupted = 0;
-  child = fork ();
-  if (child < 0)
-    {
-      close (pipe_fds[0]);
-      close (pipe_fds[1]);
-      return -1;
-    }
-  if (child == 0)
-    {
-      char *arguments[8];
-      int count = 0;
-
-      arguments[count++] = (char *) self;
-      if (workspace_directory != NULL)
-        {
-          arguments[count++] = (char *) "-C";
-          arguments[count++] = workspace_root;
-        }
-      if (full_access)
-        arguments[count++] = (char *) "--full-access";
-      else if (ui_mode)
-        arguments[count++] = (char *) "--no-shell";
-      arguments[count++] = (char *) "-exec";
-      arguments[count++] = (char *) prompt;
-      arguments[count] = NULL;
-      setpgid (0, 0);
-      null_fd = open ("/dev/null", O_RDONLY);
-      if (null_fd >= 0)
-        {
-          dup2 (null_fd, STDIN_FILENO);
-          if (null_fd != STDIN_FILENO)
-            close (null_fd);
-        }
-      close (pipe_fds[0]);
-      dup2 (pipe_fds[1], STDOUT_FILENO);
-      dup2 (pipe_fds[1], STDERR_FILENO);
-      if (pipe_fds[1] != STDOUT_FILENO && pipe_fds[1] != STDERR_FILENO)
-        close (pipe_fds[1]);
-      setenv ("AI_SUBAGENT", "1", 1);
-      execv (self, arguments);
-      _exit (127);
-    }
-  setpgid (child, child);
-  close (pipe_fds[1]);
-  descriptor.fd = pipe_fds[0];
-  descriptor.events = POLLIN;
-  print_formatted ("[task output]\n");
-  for (;;)
-    {
-      char chunk[2048];
-      ssize_t received;
-      int poll_result;
-
-      if (interrupted)
-        kill (-child, SIGINT);
-      poll_result = poll (&descriptor, 1, 100);
-      if (poll_result < 0)
-        {
-          if (errno == EINTR)
-            continue;
-          break;
-        }
-      if (poll_result > 0 && (descriptor.revents & (POLLIN | POLLHUP)))
-        {
-          received = read (pipe_fds[0], chunk, sizeof (chunk));
-          if (received > 0)
-            {
-              if (capture_chunk (chunk, received, output, capacity, &captured, &dropped) < 0)
-                break;
-            }
-          else if (received == 0)
-            break;
-          else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
-            break;
-        }
-      if (waitpid (child, &status, WNOHANG) == child)
-        {
-          /* Drain buffered last writes, like run_command's reaped pipe. */
-          int rounds = 256;
-
-          while (rounds-- > 0)
-            {
-              received = read (pipe_fds[0], chunk, sizeof (chunk));
-              if (received < 0 && errno == EINTR)
-                continue;
-              if (received <= 0)
-                break;
-              if (capture_chunk (chunk, received, output, capacity, &captured, &dropped) < 0)
-                break;
-            }
-          have_status = 1;
-          break;
-        }
-      if (command_timeout > 0 && time (NULL) >= deadline)
-        {
-          kill (-child, SIGTERM);
-          sleep (1);
-          kill (-child, SIGKILL);
-          waitpid (child, &status, 0);
-          have_status = 1;
-          *timed_out = 1;
-          print_line_break ();
-          print_formatted ("[task timed out after %d seconds]\n", command_timeout);
-          break;
-        }
-    }
-  while (!have_status && waitpid (child, &status, 0) < 0 && errno == EINTR)
-    ;
-  print_line_break ();
-  close (pipe_fds[0]);
-  if (WIFEXITED (status))
-    *exit_status = WEXITSTATUS (status);
-  else if (WIFSIGNALED (status))
-    *exit_status = 128 + WTERMSIG (status);
-  else
-    *exit_status = 1;
-  *output_length = captured;
-  *dropped_length = dropped;
-  output[captured] = 0;
-  return 0;
-}
-
-/* Assemble the conversation record of a shell-mode command: what the human
-   ran, the bounded output tail, and the exit status, tagged so the model can
-   tell prompt-issued commands from its own tool calls. */
-static int
-build_shell_message (char *message, size_t capacity, const char *command, const char *output,
-                     size_t output_length, size_t dropped, int timed_out, int status)
-{
-  Buffer body = { message, capacity, 0 };
-  size_t tail = MODEL_OUTPUT_SIZE;
-  size_t start = output_length > tail ? output_length - tail : 0;
-
-  if (buffer_append_string (&body,
-                            "HUMAN SHELL COMMAND (typed at the prompt with !, not a tool call):\n<bash-input>")
-      < 0
-      || append_xml_text (&body, command) < 0
-      || buffer_append_string (&body, "</bash-input>\n<bash-output>\n") < 0)
-    return -1;
-  if (timed_out
-      && buffer_append_formatted (&body, "[command timed out after %d seconds]\n", command_timeout) < 0)
-    return -1;
-  if (dropped > 0 && buffer_append_formatted (&body, "[... first %zu bytes dropped]\n", dropped) < 0)
-    return -1;
-  if (start != 0 && buffer_append_string (&body, "[output tail]\n") < 0)
-    return -1;
-  if (append_xml_escaped (&body, output + start, output_length - start) < 0
-      || buffer_append_formatted (&body, "</bash-output>\n[exit status: %d]\n", status) < 0)
-    return -1;
-  message[body.length < capacity ? body.length : capacity - 1] = 0;
-  return 0;
-}
-
-/* Shell mode: a submitted line starting with `!` runs the rest directly
-   through the shell. The human typed it, so it needs no approval and no
-   workspace scoping; the streamed output and exit status land in the
-   conversation as context for the next request. */
-static void
-run_shell_prompt (char *command)
-{
-  static char output[CAPTURE_SIZE + 1];
-  static char message[MAX_COMMAND * 6 + MODEL_OUTPUT_SIZE * 6 + 256];
-  size_t output_length = 0;
-  size_t dropped_length = 0;
-  int status = 0;
-  int timed_out = 0;
-
-  while (*command == ' ' || *command == '\t')
-    command++;
-  if (*command == 0)
-    {
-      print_formatted ("usage: ! <command> runs it here; its output joins the conversation\n");
-      return;
-    }
-  print_labeled_data ("\n[shell command]: ", command);
-  shell_direct = 1;
-  if (run_command (command, output, CAPTURE_SIZE, &output_length, &dropped_length, &status, &timed_out) < 0)
-    {
-      shell_direct = 0;
-      print_formatted ("error: cannot run command: %s\n", strerror (errno));
-      return;
-    }
-  shell_direct = 0;
-  if (timed_out)
-    print_formatted ("[shell command timed out] exit status %d\n", status);
-  else
-    print_formatted ("[shell command completed] exit status %d\n", status);
-  if (build_shell_message (message, sizeof (message), command, output, output_length, dropped_length,
-                           timed_out, status)
-      < 0)
-    {
-      print_formatted ("error: shell output cannot be represented within the bounded context\n");
-      return;
-    }
-  if (add_text_message ("user", message, 0) < 0)
-    print_formatted ("error: shell output cannot fit in the conversation\n");
-}
-
 /* Read the last `capacity` bytes of a job log for job_status; bytes
    before that are counted as dropped so the model knows the tail rule. */
 static size_t
@@ -1942,342 +1156,6 @@ read_log_tail (const char *path, char *buffer, size_t capacity, size_t *dropped)
     }
   fclose (log);
   return got;
-}
-
-static int
-read_interactive_line (const char *prompt, char *buffer, size_t capacity)
-{
-  size_t length;
-  FILE *terminal = stdin;
-  int from_tty = 0;
-
-  if (one_shot && !isatty (STDIN_FILENO))
-    {
-      terminal = fopen ("/dev/tty", "r");
-      if (terminal == NULL)
-        {
-          print_formatted ("error: command approval needs /dev/tty when stdin is piped\n");
-          return -1;
-        }
-      from_tty = 1;
-    }
-  /* Terminal answers type on the prompt line like the multiline reader;
-     piped consumers (the TUI) match whole prompt lines instead. */
-  if (isatty (STDIN_FILENO) || (from_tty && isatty (STDOUT_FILENO)))
-    print_formatted ("%s", prompt);
-  else
-    print_formatted ("%s\n", prompt);
-  if (fgets (buffer, (int)capacity, terminal) == NULL)
-    {
-      if (from_tty)
-        fclose (terminal);
-      return -1;
-    }
-  if (from_tty)
-    fclose (terminal);
-  length = strlen (buffer);
-  if (length > 0 && buffer[length - 1] == '\n')
-    buffer[length - 1] = 0;
-  else
-    {
-      int character;
-
-      while ((character = getc (terminal)) != EOF && character != '\n')
-        ;
-    }
-  return 0;
-}
-
-static int
-read_interactive_multiline (const char *prompt, const char *continuation_prompt, char *buffer, size_t capacity)
-{
-  FILE *terminal;
-  size_t length = 0;
-
-  buffer[0] = 0;
-  if (isatty (STDIN_FILENO) || !one_shot)
-    return read_multiline (prompt, continuation_prompt, buffer, capacity);
-  terminal = fopen ("/dev/tty", "r");
-  if (terminal == NULL)
-    {
-      print_formatted ("error: interactive steering needs /dev/tty when stdin is piped\n");
-      return -1;
-    }
-  if (isatty (STDOUT_FILENO))
-    print_formatted ("%s", prompt);
-  else
-    print_formatted ("%s\n", prompt);
-  for (;;)
-    {
-      char line[MAX_LINE];
-
-      if (fgets (line, sizeof (line), terminal) == NULL)
-        break;
-      line[strcspn (line, "\n")] = 0;
-      if (line[0] == 0)
-        {
-          fclose (terminal);
-          return 0;
-        }
-      if (length + strlen (line) + 2 >= capacity)
-        {
-          print_formatted ("error: input is too long\n");
-          fclose (terminal);
-          return -1;
-        }
-      if (length != 0)
-        buffer[length++] = '\n';
-      memcpy (buffer + length, line, strlen (line) + 1);
-      length += strlen (line);
-      print_formatted ("%s\n", continuation_prompt);
-    }
-  fclose (terminal);
-  return length == 0 ? -1 : 0;
-}
-
-static int
-command_decision (ToolCall *call, int *run, char *steer, size_t steer_capacity)
-{
-  char choice[MAX_LINE];
-
-  *run = 0;
-  steer[0] = 0;
-  for (;;)
-    {
-      if (read_interactive_line ("[a]llow, [e]dit, [s]teer without running, [n]o, [f]orce, [q]uit: ", choice,
-                                 sizeof (choice))
-          < 0)
-        return -1;
-      if (choice[0] == 'a' && choice[1] == 0)
-        {
-          *run = 1;
-          return 0;
-        }
-      if (choice[0] == 'e' && choice[1] == 0)
-        {
-          if (read_interactive_line ("[edited command]: ", call->command, sizeof (call->command)) < 0
-              || call->command[0] == 0)
-            continue;
-          print_labeled_data ("[AI command edited to]: ", call->command);
-          *run = 1;
-          return 0;
-        }
-      if (choice[0] == 'f' && choice[1] == 0)
-        {
-          full_access = 1;
-          print_formatted ("[force mode is now ON; commands run without approval]\n");
-          *run = 1;
-          return 0;
-        }
-      if (choice[0] == 's' && choice[1] == 0)
-        {
-          print_formatted (multiline_keys_active () ? "Steering: C-J newline, Enter submit.\n"
-                                                    : "Steering ends with an empty line.\n");
-          if (read_interactive_multiline ("[steer]: ", "[.....]: ", steer, steer_capacity) < 0 || steer[0] == 0)
-            continue;
-          return 0;
-        }
-      if ((choice[0] == 'n' || choice[0] == 'q') && choice[1] == 0)
-        return choice[0] == 'q' ? -1 : 0;
-      print_formatted ("Please answer a, e, s, n, f, or q.\n");
-    }
-}
-
-static int
-patch_decision (int *run, char *steer, size_t steer_capacity)
-{
-  char choice[MAX_LINE];
-
-  *run = 0;
-  steer[0] = 0;
-  for (;;)
-    {
-      if (read_interactive_line ("[a]llow, [s]teer without applying, [n]o, [f]orce, [q]uit: ", choice,
-                                 sizeof (choice))
-          < 0)
-        return -1;
-      if (choice[0] == 'a' && choice[1] == 0)
-        {
-          *run = 1;
-          return 0;
-        }
-      if (choice[0] == 'f' && choice[1] == 0)
-        {
-          full_access = 1;
-          print_formatted ("[force mode is now ON; patches apply without approval]\n");
-          *run = 1;
-          return 0;
-        }
-      if (choice[0] == 's' && choice[1] == 0)
-        {
-          print_formatted (multiline_keys_active () ? "Steering: C-J newline, Enter submit.\n"
-                                                    : "Steering ends with an empty line.\n");
-          if (read_interactive_multiline ("[steer]: ", "[.....]: ", steer, steer_capacity) < 0 || steer[0] == 0)
-            continue;
-          return 0;
-        }
-      if ((choice[0] == 'n' || choice[0] == 'q') && choice[1] == 0)
-        return choice[0] == 'q' ? -1 : 0;
-      print_formatted ("Please answer a, s, n, f, or q.\n");
-    }
-}
-
-/* Stopping a job the human wanted running is also a decision, so it gets
-   the same boundary as a patch: no edit option, the command is fixed. */
-static int
-stop_decision (int *run, char *steer, size_t steer_capacity)
-{
-  char choice[MAX_LINE];
-
-  *run = 0;
-  steer[0] = 0;
-  for (;;)
-    {
-      if (read_interactive_line ("[a]llow, [s]teer without stopping, [n]o, [f]orce, [q]uit: ", choice,
-                                 sizeof (choice))
-          < 0)
-        return -1;
-      if (choice[0] == 'a' && choice[1] == 0)
-        {
-          *run = 1;
-          return 0;
-        }
-      if (choice[0] == 'f' && choice[1] == 0)
-        {
-          full_access = 1;
-          print_formatted ("[force mode is now ON; jobs stop without approval]\n");
-          *run = 1;
-          return 0;
-        }
-      if (choice[0] == 's' && choice[1] == 0)
-        {
-          print_formatted (multiline_keys_active () ? "Steering: C-J newline, Enter submit.\n"
-                                                    : "Steering ends with an empty line.\n");
-          if (read_interactive_multiline ("[steer]: ", "[.....]: ", steer, steer_capacity) < 0 || steer[0] == 0)
-            continue;
-          return 0;
-        }
-      if ((choice[0] == 'n' || choice[0] == 'q') && choice[1] == 0)
-        return choice[0] == 'q' ? -1 : 0;
-      print_formatted ("Please answer a, s, n, f, or q.\n");
-    }
-}
-
-static int
-post_execution_steer (char *steer, size_t capacity)
-{
-  char answer[MAX_LINE];
-
-  for (;;)
-    {
-      if (!steering_available () || full_access)
-        return 0;
-      if (read_interactive_line ("[s]teer before next AI request, Enter to continue, q quit: ", answer, sizeof (answer))
-          < 0)
-        return -1;
-      if (answer[0] == 0)
-        return 0;
-      if (answer[0] == 'q' && answer[1] == 0)
-        return -1;
-      if (answer[0] == 's' && answer[1] == 0)
-        {
-          print_formatted (multiline_keys_active () ? "Steering: C-J newline, Enter submit.\n"
-                                                    : "Steering ends with an empty line.\n");
-          if (read_interactive_multiline ("[steer]: ", "[.....]: ", steer, capacity) < 0 || steer[0] == 0)
-            continue;
-          return 0;
-        }
-      print_formatted ("Please answer s, Enter, or q.\n");
-    }
-}
-
-static int
-normalize_scoped_path (const char *path, char *resolved, size_t capacity)
-{
-  char normalized[PATH_MAX];
-
-  if (path[0] == '/')
-    {
-      if (realpath (path, resolved) != NULL)
-        return 0;
-      if (strlen (path) >= capacity)
-        return -1;
-      strcpy (resolved, path);
-      return 0;
-    }
-  if (snprintf (normalized, sizeof (normalized), "%s/%s", workspace_root, path) >= (int)sizeof (normalized))
-    return -1;
-  if (realpath (normalized, resolved) != NULL)
-    return 0;
-  if (strlen (normalized) >= capacity)
-    return -1;
-  strcpy (resolved, normalized);
-  return 0;
-}
-
-static int
-contains_outside_path (const char *command)
-{
-  const char *start = command;
-  char candidate[PATH_MAX];
-  char resolved[PATH_MAX];
-
-  while (*start != 0)
-    {
-      const char *end = start;
-      int absolute = *start == '/';
-      char first;
-      const char *slash;
-
-      while (*end != 0 && !isspace ((unsigned char)*end))
-        end++;
-      if (end > start)
-        {
-          size_t length = (size_t)(end - start);
-
-          if (absolute)
-            {
-              if (length >= sizeof (candidate))
-                return 1;
-              memcpy (candidate, start, length);
-              candidate[length] = 0;
-              if (normalize_scoped_path (candidate, resolved, sizeof (resolved)) == 0
-                  && (strncmp (resolved, workspace_root, strlen (workspace_root)) != 0
-                      || (resolved[strlen (workspace_root)] != 0 && resolved[strlen (workspace_root)] != '/')))
-                return 1;
-            }
-          else if (length >= 2 && strncmp (start, "..", 2) == 0)
-            {
-              if (snprintf (candidate, sizeof (candidate), "%s/%.*s", workspace_root, (int)length, start)
-                  >= (int)sizeof (candidate))
-                return 1;
-              if (realpath (candidate, resolved) != NULL)
-                {
-                  if (strncmp (resolved, workspace_root, strlen (workspace_root)) != 0
-                      || (resolved[strlen (workspace_root)] != 0 && resolved[strlen (workspace_root)] != '/'))
-                    return 1;
-                }
-              else
-                {
-                  slash = start + 2;
-                  first = slash != end ? *slash : '/';
-                  if (first == '/' || first == 0)
-                    return 1;
-                }
-            }
-        }
-      start = *end == 0 ? end : end + 1;
-    }
-  return 0;
-}
-
-static int
-validate_workspace_command (const char *command)
-{
-  if (workspace_directory == NULL || !contains_outside_path (command))
-    return 0;
-  print_formatted ("Command blocked: it references a path outside the workspace scope %s.\n", workspace_root);
-  return -1;
 }
 
 static int
@@ -2446,7 +1324,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
             execute = 0;
           else if (full_access)
             execute = 1;
-          else if (patch_decision (&execute, steer, sizeof (steer)) < 0)
+          else if (run_patch_decision (&execute, steer, sizeof (steer)) < 0)
             return -1;
           if (execute)
             {
@@ -2455,14 +1333,14 @@ process_tool_calls (ToolCall *calls, size_t call_count)
                   print_data_line (tool.status, strlen (tool.status));
                   if (append_tool_result (&calls[index], tool.status) < 0)
                     return -1;
-                  if (post_execution_steer (steer, sizeof (steer)) < 0)
+                  if (run_post_execution_steer (steer, sizeof (steer)) < 0)
                     return -1;
                   continue;
                 }
               print_data_line (tool.status, strlen (tool.status));
               if (append_tool_result (&calls[index], tool.status) < 0)
                 return -1;
-              if (post_execution_steer (steer, sizeof (steer)) < 0)
+              if (run_post_execution_steer (steer, sizeof (steer)) < 0)
                 return -1;
             }
           else
@@ -2486,7 +1364,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
                 return -1;
               continue;
             }
-          if (validate_workspace_command (calls[index].command) < 0)
+          if (run_validate_workspace_command (calls[index].command) < 0)
             {
               if (append_tool_result (&calls[index], "Error: command references a path outside the workspace scope.")
                   < 0)
@@ -2497,12 +1375,12 @@ process_tool_calls (ToolCall *calls, size_t call_count)
             execute = 0;
           else if (full_access)
             execute = 1;
-          else if (command_decision (&calls[index], &execute, steer, sizeof (steer)) < 0)
+          else if (run_command_decision (&calls[index], &execute, steer, sizeof (steer)) < 0)
             return -1;
           if (execute)
             {
               int spawned = job_spawn (calls[index].command, &job_id, scope_root,
-                                       workspace_directory != NULL && !full_access && !shell_direct
+                                       workspace_directory != NULL && !full_access && !run_shell_direct ()
                                            && landlock_enabled);
 
               if (spawned < 0)
@@ -2522,7 +1400,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
                         job_id, job_id, job_id);
               if (append_tool_result (&calls[index], result) < 0)
                 return -1;
-              if (post_execution_steer (steer, sizeof (steer)) < 0)
+              if (run_post_execution_steer (steer, sizeof (steer)) < 0)
                 return -1;
             }
           else
@@ -2605,7 +1483,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
             execute = 0;
           else if (full_access)
             execute = 1;
-          else if (stop_decision (&execute, steer, sizeof (steer)) < 0)
+          else if (run_stop_decision (&execute, steer, sizeof (steer)) < 0)
             return -1;
           if (!execute)
             {
@@ -2643,7 +1521,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
           print_line_break ();
           if (append_bounded_output (&calls[index], result, output, output_length, dropped_length) < 0)
             return -1;
-          if (post_execution_steer (steer, sizeof (steer)) < 0)
+          if (run_post_execution_steer (steer, sizeof (steer)) < 0)
             return -1;
           continue;
         }
@@ -2667,11 +1545,11 @@ process_tool_calls (ToolCall *calls, size_t call_count)
             execute = 0;
           else if (full_access)
             execute = 1;
-          else if (command_decision (&calls[index], &execute, steer, sizeof (steer)) < 0)
+          else if (run_command_decision (&calls[index], &execute, steer, sizeof (steer)) < 0)
             return -1;
           if (execute)
             {
-              if (task_run (calls[index].command, output, CAPTURE_SIZE, &output_length, &dropped_length, &status,
+              if (run_task (calls[index].command, output, CAPTURE_SIZE, &output_length, &dropped_length, &status,
                             &timed_out)
                   < 0)
                 {
@@ -2688,7 +1566,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
                 snprintf (result, sizeof (result), "Subagent finished, exit status %d. Output tail:", status);
               if (append_bounded_output (&calls[index], result, output, output_length, dropped_length) < 0)
                 return -1;
-              if (post_execution_steer (steer, sizeof (steer)) < 0)
+              if (run_post_execution_steer (steer, sizeof (steer)) < 0)
                 return -1;
             }
           else
@@ -2713,7 +1591,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
                 return -1;
               continue;
             }
-          if (validate_workspace_command (calls[index].command) < 0)
+          if (run_validate_workspace_command (calls[index].command) < 0)
             {
               if (append_tool_result (&calls[index], "Error: command references a path outside the workspace scope.")
                   < 0)
@@ -2724,7 +1602,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
             execute = 0;
           else if (full_access)
             execute = 1;
-          else if (command_decision (&calls[index], &execute, steer, sizeof (steer)) < 0)
+          else if (run_command_decision (&calls[index], &execute, steer, sizeof (steer)) < 0)
             return -1;
         }
       if (execute && calls[index].valid && calls[index].supported)
@@ -2745,7 +1623,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
             snprintf (result, sizeof (result), "[command completed] exit status %d. Output:", status);
           if (append_bounded_output (&calls[index], result, output, output_length, dropped_length) < 0)
             return -1;
-          if (post_execution_steer (steer, sizeof (steer)) < 0)
+          if (run_post_execution_steer (steer, sizeof (steer)) < 0)
             return -1;
         }
       else if (!calls[index].valid)
@@ -2771,7 +1649,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
             return -1;
         }
     }
-  if (append_live_steering (steer, sizeof (steer)) < 0)
+  if (steering_append (steer, sizeof (steer)) < 0)
     return -1;
   if (steer[0] != 0)
     {
@@ -2792,7 +1670,7 @@ add_pending_request_steering (void)
   if (!steering_available ())
     return 0;
   steering[0] = 0;
-  if (append_live_steering (steering, sizeof (steering)) < 0)
+  if (steering_append (steering, sizeof (steering)) < 0)
     return -1;
   if (steering[0] == 0)
     return 0;
@@ -3448,6 +2326,14 @@ parse_arguments (int argc, char **argv)
   return 0;
 }
 
+/* The shell-mode `!` runner records its conversation messages through
+   this sink; run.c never touches the message store directly. */
+static int
+shell_message_sink (const char *message)
+{
+  return add_text_message ("user", message, 0);
+}
+
 int
 ai_main (int argc, char **argv)
 {
@@ -3486,6 +2372,7 @@ ai_main (int argc, char **argv)
       fprintf (stderr, "error: cannot enter %s: %s\n", workspace_directory, strerror (errno));
       return 2;
     }
+  run_set_workspace (workspace_directory, workspace_root);
   if (getcwd (current_directory, sizeof (current_directory)) == NULL)
     snprintf (current_directory, sizeof (current_directory), ".");
   one_shot = exec_prompt != NULL;
@@ -3509,11 +2396,13 @@ ai_main (int argc, char **argv)
   sigaction (SIGINT, &action, NULL);
   sigaction (SIGTERM, &action, NULL);
   signal (SIGPIPE, SIG_IGN);
-  /* The transport builds each request (and each retry) through ai.c's
+/* The transport builds each request (and each retry) through ai.c's
      build_request and drives the terminal's live input while the request
      runs; both are registered once, here, before the first request. */
   transport_set_request_builder (build_request);
-  transport_set_live_input (begin_live_input, live_steering_prompt, poll_live_input, end_live_input,
+  run_set_message_sink (shell_message_sink);
+  transport_set_live_input (steering_begin_live_input, live_steering_prompt, steering_poll_live_input,
+                            steering_end_live_input,
                             ui_mode || !one_shot);
   load_skills ();
   conversation_reset ();
@@ -3550,7 +2439,7 @@ ai_main (int argc, char **argv)
     }
   if (!one_shot)
     {
-      print_formatted (multiline_keys_active ()
+      print_formatted (steering_multiline_keys_active ()
                           ? "Multiline: C-J newline, Enter submit. /help shows commands.\n"
                           : "Multiline input ends with an empty line. /help shows commands.\n");
       print_formatted ("Live steering: type lines while AI requests or commands run.\n");
@@ -3598,7 +2487,7 @@ ai_main (int argc, char **argv)
         break;
       if (one_shot)
         ;
-      else if (read_multiline ("\n[You]: ", "[...]: ", prompt, sizeof (prompt)) < 0)
+      else if (steering_read_multiline ("\n[You]: ", "[...]: ", prompt, sizeof (prompt)) < 0)
         break;
       if (prompt[0] == 0)
         continue;
@@ -3620,7 +2509,7 @@ ai_main (int argc, char **argv)
       if (!one_shot && strcmp (prompt, "/new") == 0)
         {
           conversation_reset ();
-          clear_steering ();
+          steering_clear ();
           session_restart ();
           print_formatted ("[context reset]\n");
           continue;

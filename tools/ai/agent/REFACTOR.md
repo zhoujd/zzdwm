@@ -251,7 +251,7 @@ and terminal code. Gates: host -Werror build green, musl static publish
 green (statically linked, RW GNU_STACK, GNU_RELRO), suite 208/208 OK
 against the publish binary, test-ai green, `git diff --check` clean.
 
-### Phase 7 - steering.c, then run.c
+### Phase 7 - steering.c, then run.c [DONE]
 
 steering.c: LiveInput, the steering ring, read_line, read_multiline,
 read_interactive_line/multiline, and post_execution_steer's input half.
@@ -261,6 +261,58 @@ validate_workspace_command, and the decision functions
 (command_decision, patch_decision, stop_decision, post_execution_steer).
 The intervention modes are load-bearing guardrails - move, do not reshape.
 Gate: build + `make test` (the harness drives every intervention mode).
+Done: landed as one commit (the two modules share the intervention block:
+post_execution_steer's decision body sits in run.c while its input half
+sits in steering.c, so splitting them across commits would cut the
+guardrail mid-body). steering.c: take_steering, queue_live_line,
+erase_live_input, read_line, LiveInput and the steering ring with its
+mutex, steering_available, and the ten renamed exports (begin/poll/
+end_live_input, append_live_steering, clear_steering, multiline_keys_
+active, read_multiline, read_interactive_line, read_interactive_
+multiline — all now steering_*) moved verbatim, mechanically diffed
+against the previous commit: only the renames, the dropped `static`,
+the intra-module reader call names, and one signature re-wrap (the
+longer steering_read_interactive_multiline name pushed its parameter
+list past 100 columns) differ. run.c: capture_chunk, run_command,
+self_executable, build_shell_message, run_shell_prompt,
+normalize_scoped_path, contains_outside_path, validate_workspace_
+command, the four decision functions, and task_run (renamed run_task;
+the decision functions and the validator gained the run_ prefix) moved
+verbatim, same diff method: beyond the renames only three seam lines
+differ — the `(char *) workspace_root` child-argument cast (the module
+member is now const char *), the steering_* reader call names, and
+run_shell_prompt's tail recording through the registered message sink.
+The intervention modes (allow/edit/steer/refuse/quit, 'f'orce, and
+post-command steering under --full-access) moved unchanged; the suite
+that drives every mode ran 208/208 OK against both the steering-half
+intermediate publish binary and the combined publish binary.
+state.c/state.h gained one_shot, ui_mode, and full_access: the
+live-input hooks are void (*)(void) so one_shot cannot cross as a
+parameter, the decisions write full_access ('f' answers, /force), and
+run_task reads ui_mode; volatile stays only on the two signal-written
+flags. ToolKind and ToolCall moved verbatim to tool.h one phase early
+(plan: phase 8) because run.h's decision signatures need the complete
+type; phase 8 reuses them there. CAPTURE_SIZE and MODEL_OUTPUT_SIZE
+moved to def.h (shared by ai.c's buffers and run.c). MAX_STEERING_
+LINES and the ring types are steering-private; workspace_directory/
+workspace_root, command_timeout, landlock_enabled, and shell_direct are
+run-private, distributed through four narrow registrations plus one
+getter: run_set_workspace (ai_main, after the chdir guard),
+run_set_timeout and run_set_landlock (configure_environment, the
+transport_set_timeout precedent; ai.c keeps its own copies for the
+job_spawn Landlock gate and banner reads), run_set_message_sink
+(ai_main registers shell_message_sink wrapping add_text_message, the
+editor.h precedent), and run_shell_direct for the job_spawn gate. The
+transport's live-input hooks now register the steering functions with
+the ui_mode || !one_shot gate still evaluated once at registration;
+interrupt_is_pending stays in ai.c behind editor_set_interrupt_
+checker. Seven dead includes left ai.c with the moved code (fcntl.h,
+poll.h, pthread.h, sys/wait.h, ctype.h, sys/types.h, and libgen.h,
+which was already dead), leaving dirent/errno/limits/signal/stdint/
+stdio/stdlib/string/stdbool/termios/unistd. ai.c went from 3,843 to
+2,732 lines. Gates: host -Werror build green, musl static publish
+green (statically linked, RW GNU_STACK, GNU_RELRO), suite 208/208 OK
+against the publish binary, test-ai green, `git diff --check` clean.
 
 ### Phase 8 - toolcall.c
 

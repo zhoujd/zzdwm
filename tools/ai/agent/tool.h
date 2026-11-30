@@ -4,6 +4,8 @@
 #include <limits.h>
 #include <stddef.h>
 
+#include "def.h"
+
 /* The Makefile hands every header to the compiler on its own, where musl
    hides PATH_MAX from a bare -std=c11 unit; glibc always defines it. */
 #ifndef PATH_MAX
@@ -13,6 +15,40 @@
 #define MAX_PATCH (64 * 1024)
 #define MAX_PATCHABLE_FILE (1024 * 1024)
 #define TOOL_OUTPUT_SIZE (64 * 1024)
+
+/* One tool call as the model issued it: identity, the parsed fields the
+   dispatcher fills in (command, checklist, path, patch, ranges, job id),
+   the resolved kind, and the support/validity flags the process loop
+   checks before executing anything. */
+typedef enum
+{
+  TOOL_UNKNOWN,
+  TOOL_TERMINAL,
+  TOOL_PLAN,
+  TOOL_READ_FILE,
+  TOOL_LIST_DIR,
+  TOOL_APPLY_PATCH,
+  TOOL_START_JOB,
+  TOOL_JOB_STATUS,
+  TOOL_STOP_JOB,
+  TOOL_TASK,
+} ToolKind;
+
+typedef struct
+{
+  char id[MAX_ID];
+  char name[MAX_NAME];
+  char command[MAX_COMMAND];
+  char checklist[MAX_PLAN];
+  char path[PATH_MAX];
+  char patch[MAX_PATCH];
+  long offset;
+  long limit;
+  int job_id;
+  ToolKind kind;
+  int supported;
+  int valid;
+} ToolCall;
 
 /* One file-tool outcome. `body` points at storage owned by the tool module
    and stays valid until the next call into it, so the dispatcher copies it

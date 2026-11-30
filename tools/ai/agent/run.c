@@ -1,0 +1,748 @@
+#define _GNU_SOURCE
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "def.h"
+#include "landlock.h"
+#include "run.h"
+#include "state.h"
+#include "steering.h"
+#include "util.h"
+
+/* The Makefile hands every header to the compiler on its own, where musl
+   hides PATH_MAX from a bare -std=c11 unit; glibc always defines it. */
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
+/* Set while a shell-mode `!` command runs: the human typed it directly, so
+   workspace scoping must not confine it. */
+static int shell_direct;
+
+/* Execution scoping, registered once at startup and never changed. */
+static const char *workspace_directory;
+static const char *workspace_root;
+static int command_timeout = 600;
+static int landlock_enabled = 1;
+static RunMessageSink message_sink;
+
+void
+run_set_workspace (const char *directory, const char *root)
+{
+  workspace_directory = directory;
+  workspace_root = root;
+}
+
+void
+run_set_timeout (int seconds)
+{
+  command_timeout = seconds;
+}
+
+void
+run_set_landlock (int enabled)
+{
+  landlock_enabled = enabled;
+}
+
+void
+run_set_message_sink (RunMessageSink sink)
+{
+  message_sink = sink;
+}
+
+int
+run_shell_direct (void)
+{
+  return shell_direct;
+}
+
+/* Echo one chunk to the terminal (with control bytes visible) and keep
+   its tail in the capture buffer, sliding earlier bytes out once it
+   fills. */
+static int
+capture_chunk (const char *chunk, ssize_t received, char *output, size_t capacity, size_t *captured,
+               size_t *dropped)
+{
+  size_t amount = (size_t)received;
+
+  if (write_sanitized (chunk, (size_t)received) < 0)
+    return -1;
+  /* Keep the tail: once the buffer fills, slide it so the model sees the
+     end of the output, where errors usually are. A single read never
+     exceeds sizeof(chunk), far below capacity. */
+  if (amount > capacity)
+    amount = capacity;
+  if (*captured + amount > capacity)
+    {
+      size_t shift = *captured + amount - capacity;
+
+      *dropped += shift;
+      memmove (output, output + shift, *captured - shift);
+      *captured -= shift;
+    }
+  memcpy (output + *captured, chunk, amount);
+  *captured += amount;
+  return 0;
+}
+
+int
+run_command (const char *command, char *output, size_t capacity, size_t *output_length, size_t *dropped_length,
+             int *exit_status, int *timed_out)
+{
+  int pipe_fds[2];
+  pid_t child;
+  time_t deadline = command_timeout > 0 ? time (NULL) + command_timeout : 0;
+  size_t captured = 0;
+  size_t dropped = 0;
+  int status = 0;
+  int have_status = 0;
+  struct pollfd descriptor;
+
+  *timed_out = 0;
+
+  if (pipe2 (pipe_fds, O_CLOEXEC) < 0)
+    return -1;
+  /* Only the parent's read end polls; the child's dup2'd stdout stays
+     blocking, so a full pipe applies backpressure instead of failing
+     the command's writes mid-stream. */
+  if (fcntl (pipe_fds[0], F_SETFL, O_NONBLOCK) < 0)
+    {
+      close (pipe_fds[0]);
+      close (pipe_fds[1]);
+      return -1;
+    }
+  interrupted = 0;
+  child = fork ();
+  if (child < 0)
+    {
+      close (pipe_fds[0]);
+      close (pipe_fds[1]);
+      return -1;
+    }
+  if (child == 0)
+    {
+      struct sigaction action;
+
+      memset (&action, 0, sizeof (action));
+      action.sa_handler = SIG_DFL;
+      sigaction (SIGINT, &action, NULL);
+      sigaction (SIGTERM, &action, NULL);
+      setpgid (0, 0);
+      close (pipe_fds[0]);
+      dup2 (pipe_fds[1], STDOUT_FILENO);
+      dup2 (pipe_fds[1], STDERR_FILENO);
+      if (pipe_fds[1] != STDOUT_FILENO && pipe_fds[1] != STDERR_FILENO)
+        close (pipe_fds[1]);
+      /* The lexical filter only inspected the command string; Landlock
+         bounds what the executed tree can actually touch. A failure here
+         already printed a warning and the command still runs scoped by
+         the lexical filter alone. Shell-mode commands skip both filters:
+         the human typed them, exactly like --full-access. */
+      if (workspace_directory != NULL && !full_access && !shell_direct && landlock_enabled)
+        landlock_apply (workspace_root);
+      execl ("/bin/sh", "sh", "-c", command, (char *)NULL);
+      _exit (127);
+    }
+  setpgid (child, child);
+  close (pipe_fds[1]);
+  descriptor.fd = pipe_fds[0];
+  descriptor.events = POLLIN;
+  steering_begin_live_input ();
+  print_formatted ("[live steering active]\n");
+  print_formatted ("[command output]\n");
+  for (;;)
+    {
+      char chunk[2048];
+      ssize_t received;
+      int poll_result;
+
+      if (interrupted)
+        kill (-child, SIGINT);
+      poll_result = poll (&descriptor, 1, 100);
+      if (poll_result < 0)
+        {
+          if (errno == EINTR)
+            continue;
+          break;
+        }
+      steering_poll_live_input ();
+      if (poll_result > 0 && (descriptor.revents & (POLLIN | POLLHUP)))
+        {
+          received = read (pipe_fds[0], chunk, sizeof (chunk));
+          if (received > 0)
+            {
+              if (capture_chunk (chunk, received, output, capacity, &captured, &dropped) < 0)
+                break;
+            }
+          else if (received == 0)
+            break;
+          else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+            break;
+        }
+      if (waitpid (child, &status, WNOHANG) == child)
+        {
+          /* The child is gone, but its last writes can still be buffered
+             in the pipe; drain them so the captured tail keeps the true
+             end of the output. The pipe is non-blocking, and a detached
+             descendant may keep the write end open, so stop at the first
+             dry read instead of waiting for EOF — and cap the effort, so
+             a descendant that floods the pipe cannot pin the loop. */
+          int rounds = 256;
+
+          while (rounds-- > 0)
+            {
+              received = read (pipe_fds[0], chunk, sizeof (chunk));
+              if (received < 0 && errno == EINTR)
+                continue;
+              if (received <= 0)
+                break;
+              if (capture_chunk (chunk, received, output, capacity, &captured, &dropped) < 0)
+                break;
+            }
+          have_status = 1;
+          break;
+        }
+      if (command_timeout > 0 && time (NULL) >= deadline)
+        {
+          kill (-child, SIGTERM);
+          sleep (1);
+          kill (-child, SIGKILL);
+          waitpid (child, &status, 0);
+          have_status = 1;
+          *timed_out = 1;
+          print_line_break ();
+          print_formatted ("[command timed out after %d seconds]\n", command_timeout);
+          agent_exit_status = EXIT_TIMEOUT;
+          break;
+        }
+    }
+  while (!have_status && waitpid (child, &status, 0) < 0 && errno == EINTR)
+    ;
+  steering_end_live_input ();
+  print_line_break ();
+  print_formatted ("[live steering inactive]\n");
+  close (pipe_fds[0]);
+  if (WIFEXITED (status))
+    *exit_status = WEXITSTATUS (status);
+  else if (WIFSIGNALED (status))
+    *exit_status = 128 + WTERMSIG (status);
+  else
+    *exit_status = 1;
+  *output_length = captured;
+  *dropped_length = dropped;
+  output[captured] = 0;
+  return 0;
+}
+
+/* Resolve this executable once, so a task tool can re-exec the same static
+   binary as a fresh subagent. */
+static const char *
+self_executable (void)
+{
+  static char path[PATH_MAX];
+  static int resolved;
+
+  if (!resolved)
+    {
+      ssize_t length = readlink ("/proc/self/exe", path, sizeof (path) - 1);
+
+      if (length > 0)
+        path[length] = 0;
+      else
+        path[0] = 0;
+      resolved = 1;
+    }
+  return path[0] != 0 ? path : NULL;
+}
+
+/* Subagent delegation: fork and re-exec this binary with the task prompt as
+   a one-shot run. The child gets an empty context and the inherited AI_*
+   environment plus AI_SUBAGENT=1 (no task tool, no transcript). Its stdout
+   is captured tail-bounded like command output and also streamed live, so
+   the human watches the run and — in terminal mode — sees the child's own
+   approval prompts, which it reads from /dev/tty. Under the TUI no safe
+   approval routing exists, so the child is dropped to --no-shell unless
+   full access was granted. Unlike run_command, a timeout never sets the
+   parent's exit status: a slow subtask is the model's problem, not a
+   session failure. */
+int
+run_task (const char *prompt, char *output, size_t capacity, size_t *output_length, size_t *dropped_length,
+          int *exit_status, int *timed_out)
+{
+  const char *self = self_executable ();
+  int pipe_fds[2];
+  int null_fd;
+  pid_t child;
+  time_t deadline = command_timeout > 0 ? time (NULL) + command_timeout : 0;
+  size_t captured = 0;
+  size_t dropped = 0;
+  int status = 0;
+  int have_status = 0;
+  struct pollfd descriptor;
+
+  *timed_out = 0;
+  if (self == NULL)
+    return -1;
+  if (pipe2 (pipe_fds, O_CLOEXEC) < 0)
+    return -1;
+  if (fcntl (pipe_fds[0], F_SETFL, O_NONBLOCK) < 0)
+    {
+      close (pipe_fds[0]);
+      close (pipe_fds[1]);
+      return -1;
+    }
+  interrupted = 0;
+  child = fork ();
+  if (child < 0)
+    {
+      close (pipe_fds[0]);
+      close (pipe_fds[1]);
+      return -1;
+    }
+  if (child == 0)
+    {
+      char *arguments[8];
+      int count = 0;
+
+      arguments[count++] = (char *) self;
+      if (workspace_directory != NULL)
+        {
+          arguments[count++] = (char *) "-C";
+          arguments[count++] = (char *) workspace_root;
+        }
+      if (full_access)
+        arguments[count++] = (char *) "--full-access";
+      else if (ui_mode)
+        arguments[count++] = (char *) "--no-shell";
+      arguments[count++] = (char *) "-exec";
+      arguments[count++] = (char *) prompt;
+      arguments[count] = NULL;
+      setpgid (0, 0);
+      null_fd = open ("/dev/null", O_RDONLY);
+      if (null_fd >= 0)
+        {
+          dup2 (null_fd, STDIN_FILENO);
+          if (null_fd != STDIN_FILENO)
+            close (null_fd);
+        }
+      close (pipe_fds[0]);
+      dup2 (pipe_fds[1], STDOUT_FILENO);
+      dup2 (pipe_fds[1], STDERR_FILENO);
+      if (pipe_fds[1] != STDOUT_FILENO && pipe_fds[1] != STDERR_FILENO)
+        close (pipe_fds[1]);
+      setenv ("AI_SUBAGENT", "1", 1);
+      execv (self, arguments);
+      _exit (127);
+    }
+  setpgid (child, child);
+  close (pipe_fds[1]);
+  descriptor.fd = pipe_fds[0];
+  descriptor.events = POLLIN;
+  print_formatted ("[task output]\n");
+  for (;;)
+    {
+      char chunk[2048];
+      ssize_t received;
+      int poll_result;
+
+      if (interrupted)
+        kill (-child, SIGINT);
+      poll_result = poll (&descriptor, 1, 100);
+      if (poll_result < 0)
+        {
+          if (errno == EINTR)
+            continue;
+          break;
+        }
+      if (poll_result > 0 && (descriptor.revents & (POLLIN | POLLHUP)))
+        {
+          received = read (pipe_fds[0], chunk, sizeof (chunk));
+          if (received > 0)
+            {
+              if (capture_chunk (chunk, received, output, capacity, &captured, &dropped) < 0)
+                break;
+            }
+          else if (received == 0)
+            break;
+          else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+            break;
+        }
+      if (waitpid (child, &status, WNOHANG) == child)
+        {
+          /* Drain buffered last writes, like run_command's reaped pipe. */
+          int rounds = 256;
+
+          while (rounds-- > 0)
+            {
+              received = read (pipe_fds[0], chunk, sizeof (chunk));
+              if (received < 0 && errno == EINTR)
+                continue;
+              if (received <= 0)
+                break;
+              if (capture_chunk (chunk, received, output, capacity, &captured, &dropped) < 0)
+                break;
+            }
+          have_status = 1;
+          break;
+        }
+      if (command_timeout > 0 && time (NULL) >= deadline)
+        {
+          kill (-child, SIGTERM);
+          sleep (1);
+          kill (-child, SIGKILL);
+          waitpid (child, &status, 0);
+          have_status = 1;
+          *timed_out = 1;
+          print_line_break ();
+          print_formatted ("[task timed out after %d seconds]\n", command_timeout);
+          break;
+        }
+    }
+  while (!have_status && waitpid (child, &status, 0) < 0 && errno == EINTR)
+    ;
+  print_line_break ();
+  close (pipe_fds[0]);
+  if (WIFEXITED (status))
+    *exit_status = WEXITSTATUS (status);
+  else if (WIFSIGNALED (status))
+    *exit_status = 128 + WTERMSIG (status);
+  else
+    *exit_status = 1;
+  *output_length = captured;
+  *dropped_length = dropped;
+  output[captured] = 0;
+  return 0;
+}
+
+/* Assemble the conversation record of a shell-mode command: what the human
+   ran, the bounded output tail, and the exit status, tagged so the model can
+   tell prompt-issued commands from its own tool calls. */
+static int
+build_shell_message (char *message, size_t capacity, const char *command, const char *output,
+                     size_t output_length, size_t dropped, int timed_out, int status)
+{
+  Buffer body = { message, capacity, 0 };
+  size_t tail = MODEL_OUTPUT_SIZE;
+  size_t start = output_length > tail ? output_length - tail : 0;
+
+  if (buffer_append_string (&body,
+                            "HUMAN SHELL COMMAND (typed at the prompt with !, not a tool call):\n<bash-input>")
+      < 0
+      || append_xml_text (&body, command) < 0
+      || buffer_append_string (&body, "</bash-input>\n<bash-output>\n") < 0)
+    return -1;
+  if (timed_out
+      && buffer_append_formatted (&body, "[command timed out after %d seconds]\n", command_timeout) < 0)
+    return -1;
+  if (dropped > 0 && buffer_append_formatted (&body, "[... first %zu bytes dropped]\n", dropped) < 0)
+    return -1;
+  if (start != 0 && buffer_append_string (&body, "[output tail]\n") < 0)
+    return -1;
+  if (append_xml_escaped (&body, output + start, output_length - start) < 0
+      || buffer_append_formatted (&body, "</bash-output>\n[exit status: %d]\n", status) < 0)
+    return -1;
+  message[body.length < capacity ? body.length : capacity - 1] = 0;
+  return 0;
+}
+
+/* Shell mode: a submitted line starting with `!` runs the rest directly
+   through the shell. The human typed it, so it needs no approval and no
+   workspace scoping; the streamed output and exit status land in the
+   conversation as context for the next request. */
+void
+run_shell_prompt (char *command)
+{
+  static char output[CAPTURE_SIZE + 1];
+  static char message[MAX_COMMAND * 6 + MODEL_OUTPUT_SIZE * 6 + 256];
+  size_t output_length = 0;
+  size_t dropped_length = 0;
+  int status = 0;
+  int timed_out = 0;
+
+  while (*command == ' ' || *command == '\t')
+    command++;
+  if (*command == 0)
+    {
+      print_formatted ("usage: ! <command> runs it here; its output joins the conversation\n");
+      return;
+    }
+  print_labeled_data ("\n[shell command]: ", command);
+  shell_direct = 1;
+  if (run_command (command, output, CAPTURE_SIZE, &output_length, &dropped_length, &status, &timed_out) < 0)
+    {
+      shell_direct = 0;
+      print_formatted ("error: cannot run command: %s\n", strerror (errno));
+      return;
+    }
+  shell_direct = 0;
+  if (timed_out)
+    print_formatted ("[shell command timed out] exit status %d\n", status);
+  else
+    print_formatted ("[shell command completed] exit status %d\n", status);
+  if (build_shell_message (message, sizeof (message), command, output, output_length, dropped_length,
+                           timed_out, status)
+      < 0)
+    {
+      print_formatted ("error: shell output cannot be represented within the bounded context\n");
+      return;
+    }
+  if (message_sink (message) < 0)
+    print_formatted ("error: shell output cannot fit in the conversation\n");
+}
+
+int
+run_command_decision (ToolCall *call, int *run, char *steer, size_t steer_capacity)
+{
+  char choice[MAX_LINE];
+
+  *run = 0;
+  steer[0] = 0;
+  for (;;)
+    {
+      if (steering_read_interactive_line ("[a]llow, [e]dit, [s]teer without running, [n]o, [f]orce, [q]uit: ", choice,
+                                 sizeof (choice))
+          < 0)
+        return -1;
+      if (choice[0] == 'a' && choice[1] == 0)
+        {
+          *run = 1;
+          return 0;
+        }
+      if (choice[0] == 'e' && choice[1] == 0)
+        {
+          if (steering_read_interactive_line ("[edited command]: ", call->command, sizeof (call->command)) < 0
+              || call->command[0] == 0)
+            continue;
+          print_labeled_data ("[AI command edited to]: ", call->command);
+          *run = 1;
+          return 0;
+        }
+      if (choice[0] == 'f' && choice[1] == 0)
+        {
+          full_access = 1;
+          print_formatted ("[force mode is now ON; commands run without approval]\n");
+          *run = 1;
+          return 0;
+        }
+      if (choice[0] == 's' && choice[1] == 0)
+        {
+          print_formatted (steering_multiline_keys_active () ? "Steering: C-J newline, Enter submit.\n"
+                                                    : "Steering ends with an empty line.\n");
+          if (steering_read_interactive_multiline ("[steer]: ", "[.....]: ", steer, steer_capacity) < 0 || steer[0] == 0)
+            continue;
+          return 0;
+        }
+      if ((choice[0] == 'n' || choice[0] == 'q') && choice[1] == 0)
+        return choice[0] == 'q' ? -1 : 0;
+      print_formatted ("Please answer a, e, s, n, f, or q.\n");
+    }
+}
+
+int
+run_patch_decision (int *run, char *steer, size_t steer_capacity)
+{
+  char choice[MAX_LINE];
+
+  *run = 0;
+  steer[0] = 0;
+  for (;;)
+    {
+      if (steering_read_interactive_line ("[a]llow, [s]teer without applying, [n]o, [f]orce, [q]uit: ", choice,
+                                 sizeof (choice))
+          < 0)
+        return -1;
+      if (choice[0] == 'a' && choice[1] == 0)
+        {
+          *run = 1;
+          return 0;
+        }
+      if (choice[0] == 'f' && choice[1] == 0)
+        {
+          full_access = 1;
+          print_formatted ("[force mode is now ON; patches apply without approval]\n");
+          *run = 1;
+          return 0;
+        }
+      if (choice[0] == 's' && choice[1] == 0)
+        {
+          print_formatted (steering_multiline_keys_active () ? "Steering: C-J newline, Enter submit.\n"
+                                                    : "Steering ends with an empty line.\n");
+          if (steering_read_interactive_multiline ("[steer]: ", "[.....]: ", steer, steer_capacity) < 0 || steer[0] == 0)
+            continue;
+          return 0;
+        }
+      if ((choice[0] == 'n' || choice[0] == 'q') && choice[1] == 0)
+        return choice[0] == 'q' ? -1 : 0;
+      print_formatted ("Please answer a, s, n, f, or q.\n");
+    }
+}
+
+/* Stopping a job the human wanted running is also a decision, so it gets
+   the same boundary as a patch: no edit option, the command is fixed. */
+int
+run_stop_decision (int *run, char *steer, size_t steer_capacity)
+{
+  char choice[MAX_LINE];
+
+  *run = 0;
+  steer[0] = 0;
+  for (;;)
+    {
+      if (steering_read_interactive_line ("[a]llow, [s]teer without stopping, [n]o, [f]orce, [q]uit: ", choice,
+                                 sizeof (choice))
+          < 0)
+        return -1;
+      if (choice[0] == 'a' && choice[1] == 0)
+        {
+          *run = 1;
+          return 0;
+        }
+      if (choice[0] == 'f' && choice[1] == 0)
+        {
+          full_access = 1;
+          print_formatted ("[force mode is now ON; jobs stop without approval]\n");
+          *run = 1;
+          return 0;
+        }
+      if (choice[0] == 's' && choice[1] == 0)
+        {
+          print_formatted (steering_multiline_keys_active () ? "Steering: C-J newline, Enter submit.\n"
+                                                    : "Steering ends with an empty line.\n");
+          if (steering_read_interactive_multiline ("[steer]: ", "[.....]: ", steer, steer_capacity) < 0 || steer[0] == 0)
+            continue;
+          return 0;
+        }
+      if ((choice[0] == 'n' || choice[0] == 'q') && choice[1] == 0)
+        return choice[0] == 'q' ? -1 : 0;
+      print_formatted ("Please answer a, s, n, f, or q.\n");
+    }
+}
+
+int
+run_post_execution_steer (char *steer, size_t capacity)
+{
+  char answer[MAX_LINE];
+
+  for (;;)
+    {
+      if (!steering_available () || full_access)
+        return 0;
+      if (steering_read_interactive_line ("[s]teer before next AI request, Enter to continue, q quit: ", answer, sizeof (answer))
+          < 0)
+        return -1;
+      if (answer[0] == 0)
+        return 0;
+      if (answer[0] == 'q' && answer[1] == 0)
+        return -1;
+      if (answer[0] == 's' && answer[1] == 0)
+        {
+          print_formatted (steering_multiline_keys_active () ? "Steering: C-J newline, Enter submit.\n"
+                                                    : "Steering ends with an empty line.\n");
+          if (steering_read_interactive_multiline ("[steer]: ", "[.....]: ", steer, capacity) < 0 || steer[0] == 0)
+            continue;
+          return 0;
+        }
+      print_formatted ("Please answer s, Enter, or q.\n");
+    }
+}
+
+static int
+normalize_scoped_path (const char *path, char *resolved, size_t capacity)
+{
+  char normalized[PATH_MAX];
+
+  if (path[0] == '/')
+    {
+      if (realpath (path, resolved) != NULL)
+        return 0;
+      if (strlen (path) >= capacity)
+        return -1;
+      strcpy (resolved, path);
+      return 0;
+    }
+  if (snprintf (normalized, sizeof (normalized), "%s/%s", workspace_root, path) >= (int)sizeof (normalized))
+    return -1;
+  if (realpath (normalized, resolved) != NULL)
+    return 0;
+  if (strlen (normalized) >= capacity)
+    return -1;
+  strcpy (resolved, normalized);
+  return 0;
+}
+
+static int
+contains_outside_path (const char *command)
+{
+  const char *start = command;
+  char candidate[PATH_MAX];
+  char resolved[PATH_MAX];
+
+  while (*start != 0)
+    {
+      const char *end = start;
+      int absolute = *start == '/';
+      char first;
+      const char *slash;
+
+      while (*end != 0 && !isspace ((unsigned char)*end))
+        end++;
+      if (end > start)
+        {
+          size_t length = (size_t)(end - start);
+
+          if (absolute)
+            {
+              if (length >= sizeof (candidate))
+                return 1;
+              memcpy (candidate, start, length);
+              candidate[length] = 0;
+              if (normalize_scoped_path (candidate, resolved, sizeof (resolved)) == 0
+                  && (strncmp (resolved, workspace_root, strlen (workspace_root)) != 0
+                      || (resolved[strlen (workspace_root)] != 0 && resolved[strlen (workspace_root)] != '/')))
+                return 1;
+            }
+          else if (length >= 2 && strncmp (start, "..", 2) == 0)
+            {
+              if (snprintf (candidate, sizeof (candidate), "%s/%.*s", workspace_root, (int)length, start)
+                  >= (int)sizeof (candidate))
+                return 1;
+              if (realpath (candidate, resolved) != NULL)
+                {
+                  if (strncmp (resolved, workspace_root, strlen (workspace_root)) != 0
+                      || (resolved[strlen (workspace_root)] != 0 && resolved[strlen (workspace_root)] != '/'))
+                    return 1;
+                }
+              else
+                {
+                  slash = start + 2;
+                  first = slash != end ? *slash : '/';
+                  if (first == '/' || first == 0)
+                    return 1;
+                }
+            }
+        }
+      start = *end == 0 ? end : end + 1;
+    }
+  return 0;
+}
+
+int
+run_validate_workspace_command (const char *command)
+{
+  if (workspace_directory == NULL || !contains_outside_path (command))
+    return 0;
+  print_formatted ("Command blocked: it references a path outside the workspace scope %s.\n", workspace_root);
+  return -1;
+}
