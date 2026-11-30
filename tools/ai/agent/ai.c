@@ -34,6 +34,7 @@
 #include "config.h"
 #include "util.h"
 #include "json.h"
+#include "jobs.h"
 
 #include "cJSON.h"
 
@@ -69,12 +70,10 @@
 #define MAX_HOST 128
 #define MAX_PATH 384
 #define MAX_KEY 512
-#define MAX_COMMAND 8192
 #define MAX_PLAN 4096
 #define MAX_ID 256
 #define MAX_NAME 128
 #define MAX_TOOL_CALLS 8
-#define MAX_JOBS 16
 #define MAX_MESSAGES 24
 #define MAX_SUMMARY (8 * 1024)
 #define MAX_SUMMARY_REQUEST (192 * 1024)
@@ -226,32 +225,6 @@ static volatile sig_atomic_t agent_exit_status;
 static int ui_mode;
 static Skill skills[MAX_SKILLS];
 static int skill_count;
-
-/* Background jobs: run_command children without the foreground wait.
-   Exited entries stay pollable until the table fills, then the oldest
-   finished one is evicted for a new job. */
-typedef enum
-{
-  JOB_RUNNING,
-  JOB_EXITED,
-  JOB_STOPPED
-} JobState;
-
-typedef struct
-{
-  int used;
-  int id;
-  pid_t pid;
-  char command[MAX_COMMAND];
-  char log_path[PATH_MAX + 32];
-  time_t started;
-  time_t finished;
-  JobState state;
-  int exit_status;
-} Job;
-
-static Job jobs[MAX_JOBS];
-static int job_sequence;
 
 typedef struct
 {
@@ -3544,213 +3517,6 @@ run_shell_prompt (char *command)
     print_formatted ("error: shell output cannot fit in the conversation\n");
 }
 
-static Job *
-job_by_id (int id)
-{
-  size_t index;
-
-  for (index = 0; index < MAX_JOBS; index++)
-    if (jobs[index].used && jobs[index].id == id)
-      return &jobs[index];
-  return NULL;
-}
-
-static const char *
-job_state_name (const Job *job)
-{
-  return job->state == JOB_RUNNING   ? "running"
-         : job->state == JOB_STOPPED ? "stopped"
-                                     : "exited";
-}
-
-/* The [jobs] marker rides regular output so the TUI status line and the
-   plain terminal both see the live-job picture whenever it changes. */
-static void
-print_jobs_status (void)
-{
-  size_t index;
-  int running = 0;
-  long longest = 0;
-
-  for (index = 0; index < MAX_JOBS; index++)
-    if (jobs[index].used && jobs[index].state == JOB_RUNNING)
-      {
-        long elapsed = (long)(time (NULL) - jobs[index].started);
-
-        running++;
-        if (elapsed > longest)
-          longest = elapsed;
-      }
-  if (running > 0)
-    print_formatted ("[jobs] %d running (longest %lds)\n", running, longest);
-  else
-    print_formatted ("[jobs] none\n");
-}
-
-/* Harvest finished job children without blocking; statuses are fresh
-   whenever the model can ask, which is whenever a round begins. */
-static void
-reap_jobs (void)
-{
-  size_t index;
-  int changed = 0;
-
-  for (index = 0; index < MAX_JOBS; index++)
-    {
-      int status;
-
-      if (!jobs[index].used || jobs[index].state != JOB_RUNNING)
-        continue;
-      if (waitpid (jobs[index].pid, &status, WNOHANG) != jobs[index].pid)
-        continue;
-      if (WIFEXITED (status))
-        jobs[index].exit_status = WEXITSTATUS (status);
-      else if (WIFSIGNALED (status))
-        jobs[index].exit_status = 128 + WTERMSIG (status);
-      else
-        jobs[index].exit_status = 1;
-      jobs[index].finished = time (NULL);
-      jobs[index].state = JOB_EXITED;
-      {
-        char label[80];
-
-        snprintf (label, sizeof (label), "[job %d exited] status %d after %lds: ", jobs[index].id,
-                  jobs[index].exit_status, (long)(jobs[index].finished - jobs[index].started));
-        print_labeled_data (label, jobs[index].command);
-      }
-      changed = 1;
-    }
-  if (changed)
-    print_jobs_status ();
-}
-
-/* Same escalation as command-timeout expiry: SIGTERM to the process
-   group, a grace second, then SIGKILL. */
-static void
-job_terminate (Job *job)
-{
-  int status = 0;
-  time_t deadline = time (NULL) + 1;
-
-  kill (-job->pid, SIGTERM);
-  while (time (NULL) < deadline)
-    {
-      if (waitpid (job->pid, &status, WNOHANG) == job->pid)
-        goto finished;
-      usleep (50000);
-    }
-  kill (-job->pid, SIGKILL);
-  while (waitpid (job->pid, &status, 0) < 0 && errno == EINTR)
-    ;
-finished:
-  if (WIFEXITED (status))
-    job->exit_status = WEXITSTATUS (status);
-  else if (WIFSIGNALED (status))
-    job->exit_status = 128 + WTERMSIG (status);
-  job->finished = time (NULL);
-  job->state = JOB_STOPPED;
-}
-
-/* Jobs never outlive the agent silently: normal exit paths run this via
-   atexit, terminate every live job, and say how many. */
-static void
-jobs_shutdown (void)
-{
-  size_t index;
-  int stopped = 0;
-
-  for (index = 0; index < MAX_JOBS; index++)
-    if (jobs[index].used && jobs[index].state == JOB_RUNNING)
-      {
-        job_terminate (&jobs[index]);
-        stopped++;
-      }
-  if (stopped > 0)
-    print_formatted ("[%d job%s stopped]\n", stopped, stopped == 1 ? "" : "s");
-}
-
-/* Fork a run_command-style child with two changes: stdout and stderr
-   append to <scope>/.ai/jobs/<id>.log and nobody waits. Returns 0 with
-   *id_result set, -1 on system error, -2 when no slot is free. */
-static int
-job_spawn (const char *command, int *id_result)
-{
-  char log_directory[PATH_MAX + 16];
-  char log_path[PATH_MAX + 32];
-  const char *root = workspace_directory != NULL ? workspace_root : current_directory;
-  int log_fd;
-  pid_t child;
-  size_t index;
-  Job *slot = NULL;
-  Job *oldest_finished = NULL;
-
-  for (index = 0; index < MAX_JOBS; index++)
-    {
-      if (!jobs[index].used)
-        {
-          slot = &jobs[index];
-          break;
-        }
-      if (jobs[index].state != JOB_RUNNING
-          && (oldest_finished == NULL || jobs[index].finished < oldest_finished->finished))
-        oldest_finished = &jobs[index];
-    }
-  if (slot == NULL)
-    {
-      if (oldest_finished == NULL)
-        return -2;
-      slot = oldest_finished;
-    }
-  snprintf (log_directory, sizeof (log_directory), "%s/.ai/jobs", root);
-  mkdir (root, 0777);
-  snprintf (log_path, sizeof (log_path), "%s/.ai", root);
-  mkdir (log_path, 0777);
-  mkdir (log_directory, 0777);
-  slot->id = ++job_sequence;
-  snprintf (log_path, sizeof (log_path), "%s/%d.log", log_directory, slot->id);
-  log_fd = open (log_path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
-  if (log_fd < 0)
-    return -1;
-  child = fork ();
-  if (child < 0)
-    {
-      close (log_fd);
-      return -1;
-    }
-  if (child == 0)
-    {
-      struct sigaction action;
-
-      memset (&action, 0, sizeof (action));
-      action.sa_handler = SIG_DFL;
-      sigaction (SIGINT, &action, NULL);
-      sigaction (SIGTERM, &action, NULL);
-      setpgid (0, 0);
-      dup2 (log_fd, STDOUT_FILENO);
-      dup2 (log_fd, STDERR_FILENO);
-      if (log_fd != STDOUT_FILENO && log_fd != STDERR_FILENO)
-        close (log_fd);
-      /* Same rule as run_command children: scoped workspaces confine the
-         executed tree; the human-approved start does not lift it. */
-      if (workspace_directory != NULL && !full_access && !shell_direct && landlock_enabled)
-        landlock_apply (workspace_root);
-      execl ("/bin/sh", "sh", "-c", command, (char *)NULL);
-      _exit (127);
-    }
-  setpgid (child, child);
-  close (log_fd);
-  memset (slot, 0, sizeof (*slot));
-  slot->used = 1;
-  slot->id = job_sequence;
-  slot->pid = child;
-  snprintf (slot->command, sizeof (slot->command), "%s", command);
-  snprintf (slot->log_path, sizeof (slot->log_path), "%s", log_path);
-  slot->started = time (NULL);
-  slot->state = JOB_RUNNING;
-  *id_result = slot->id;
-  return 0;
-}
-
 /* Read the last `capacity` bytes of a job log for job_status; bytes
    before that are counted as dropped so the model knows the tail rule. */
 static size_t
@@ -4336,7 +4102,9 @@ process_tool_calls (ToolCall *calls, size_t call_count)
             return -1;
           if (execute)
             {
-              int spawned = job_spawn (calls[index].command, &job_id);
+              int spawned = job_spawn (calls[index].command, &job_id, scope_root,
+                                       workspace_directory != NULL && !full_access && !shell_direct
+                                           && landlock_enabled);
 
               if (spawned < 0)
                 {
@@ -4370,50 +4138,18 @@ process_tool_calls (ToolCall *calls, size_t call_count)
         }
       if (calls[index].valid && calls[index].kind == TOOL_JOB_STATUS)
         {
-          size_t job_index;
-
           reap_jobs ();
           if (calls[index].job_id == 0)
             {
               char listing[MAX_JOBS * 192 + 64];
-              Buffer summary = { listing, sizeof (listing), 0 };
-              int printed = 0;
 
-              for (job_index = 0; job_index < MAX_JOBS; job_index++)
-                if (jobs[job_index].used)
-                  {
-                    long elapsed = (long)(time (NULL) - jobs[job_index].started);
-                    const char *state = job_state_name (&jobs[job_index]);
-
-                    printed++;
-                    {
-                      char label[80];
-
-                      snprintf (label, sizeof (label), "[job %d] %s, %lds: ", jobs[job_index].id, state, elapsed);
-                      print_labeled_data (label, jobs[job_index].command);
-                    }
-                    if (jobs[job_index].state == JOB_RUNNING)
-                      {
-                        if (buffer_append_formatted (&summary, "%sjob %d: running for %lds: %s",
-                                                     printed == 1 ? "" : "\n", jobs[job_index].id, elapsed,
-                                                     jobs[job_index].command)
-                            < 0)
-                          break;
-                      }
-                    else if (buffer_append_formatted (&summary, "%sjob %d: %s after %lds, exit status %d: %s",
-                                                      printed == 1 ? "" : "\n", jobs[job_index].id, state, elapsed,
-                                                      jobs[job_index].exit_status, jobs[job_index].command)
-                             < 0)
-                      break;
-                  }
-              if (printed == 0)
+              if (jobs_list (listing, sizeof (listing)) == 0)
                 {
                   print_formatted ("[job status] no jobs\n");
                   if (append_tool_result (&calls[index], "No jobs have been started.") < 0)
                     return -1;
                   continue;
                 }
-              listing[summary.length < sizeof (listing) ? summary.length : sizeof (listing) - 1] = 0;
               if (append_tool_result (&calls[index], listing) < 0)
                 return -1;
               continue;

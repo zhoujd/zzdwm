@@ -99,12 +99,36 @@ on the controlling tty gets job-control-stopped by SIGTTIN when the
 pty-harness child reads /dev/tty from a background group, which looks
 like a hang (one run froze at 50%).
 
-### Phase 3 - jobs.c
+### Phase 3 - jobs.c [DONE]
 
 Move the Job table, job_by_id, print_jobs_status, reap_jobs, job_terminate,
 jobs_shutdown, job_spawn. The table statics become module-private; the
 dispatcher already calls through a narrow surface. Gate: build + `make test`;
 also run `make test-ai` if available (jobs appear in replayed sessions).
+Done: JobState/Job/MAX_JOBS and the jobs/job_sequence statics moved; the
+seven functions moved verbatim except two seam changes. The dispatcher's
+one direct walk over the table (job_status without an id) became jobs_list
+in jobs.c — same per-job prints, same listing text, same truncation — so
+the table really is module-private now. job_spawn takes (log_root, confine)
+from the caller: the dispatcher already computed scope_root, and the
+landlock gate reads the same four runtime flags run_command uses, so jobs.c
+depends on no ai.c state. MAX_COMMAND moved to def.h (Job.command needs
+it); read_log_tail stayed in ai.c (job I/O belongs to run.c, phase 7).
+Gates: host -Werror build green, musl static publish green (zhoujd/alpine
+rebuilt from docker/dockerfiles/build/alpine.dockerfile — Docker Hub is
+unreachable, the linuxcontainers base and Tsinghua mirrors work), suite
+208/208 OK against the publish binary, test-ai green, `git diff --check`
+clean. Operational notes: (1) host `make test` cannot run after a publish
+build — the container's pkg-config flags differ from the host's, so make
+rebuilds and tries the host static link, which binutils ld 2.38 rejects
+(`-Wl,-w`); run the suites as `python3 test/test_agent.py` and
+`python3 test/test_ai.py` against the publish binary instead. (2) `setsid`
+in a foreground call forks and the parent exits 0 at once — the shell
+reports the parent's status, not the suite's, and the run keeps going
+detached (two overlapping suites did exactly that and had to be killed);
+this Bash environment has no controlling tty, so the phase-2 SIGTTIN
+hazard does not apply — use a tracked background command and wait for its
+completion.
 
 ### Phase 4 - session.c
 

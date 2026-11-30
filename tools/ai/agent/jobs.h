@@ -1,0 +1,86 @@
+#ifndef AI_JOBS_H
+#define AI_JOBS_H
+
+#include <limits.h>
+#include <stddef.h>
+#include <sys/types.h>
+#include <time.h>
+
+#include "def.h"
+
+/* The Makefile hands every header to the compiler on its own, where musl
+   hides PATH_MAX from a bare -std=c11 unit; glibc always defines it. */
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
+#define MAX_JOBS 16
+
+/* Background jobs: run_command children without the foreground wait.
+   Exited entries stay pollable until the table fills, then the oldest
+   finished one is evicted for a new job. */
+typedef enum
+{
+  JOB_RUNNING,
+  JOB_EXITED,
+  JOB_STOPPED
+} JobState;
+
+typedef struct
+{
+  int used;
+  int id;
+  pid_t pid;
+  char command[MAX_COMMAND];
+  char log_path[PATH_MAX + 32];
+  time_t started;
+  time_t finished;
+  JobState state;
+  int exit_status;
+} Job;
+
+/* Look up a job by its id. Returns the table entry, or NULL when no job
+   with that id exists; the entry stays valid until the next call into
+   this module, which may reuse its slot. */
+Job *job_by_id (int id);
+
+/* The state name exactly as the job_status and stop_job messages print
+   it: "running", "exited", or "stopped". */
+const char *job_state_name (const Job *job);
+
+/* The job_status listing for a call without an id: one line per job for
+   the human through the labeled-data printers, and the same facts folded
+   into `listing` for the model. `listing` gets the summary text,
+   NUL-terminated within `capacity` (which must exceed 0 and is expected
+   to size MAX_JOBS entries). Returns the number of listed jobs; 0 means
+   the table is empty and nothing was written but the terminator. */
+int jobs_list (char *listing, size_t capacity);
+
+/* Print the [jobs] status line so the TUI status line and the plain
+   terminal both see the live-job picture whenever it changes. */
+void print_jobs_status (void);
+
+/* Harvest finished job children without blocking; statuses are fresh
+   whenever the model can ask, which is whenever a round begins. */
+void reap_jobs (void);
+
+/* Terminate one job with the same escalation as command-timeout expiry:
+   SIGTERM to the process group, a grace second, then SIGKILL. Updates
+   the entry's state, exit status, and finish time. */
+void job_terminate (Job *job);
+
+/* Jobs never outlive the agent silently: normal exit paths register this
+   via atexit, it terminates every live job, and says how many. */
+void jobs_shutdown (void);
+
+/* Fork a run_command-style child with two changes: stdout and stderr
+   append to <log_root>/.ai/jobs/<id>.log and nobody waits. The caller
+   owns the workspace-scope decision: log_root is the workspace root when
+   scoped and the current directory otherwise, and confine is nonzero
+   only when the child must be landlock-confined to log_root before exec
+   — a scoped workspace stays the boundary even though the human approved
+   the start. Returns 0 with *id_result set, -1 on a system error, -2
+   when no slot is free. */
+int job_spawn (const char *command, int *id_result, const char *log_root, int confine);
+
+#endif

@@ -38,6 +38,7 @@ typedef unsigned long ulong;
  */
 #define MAX_MODEL 128
 #define MAX_ATTACHMENTS 8
+#define MAX_COMMAND 8192
 #define EXIT_TIMEOUT 124
 #define EXIT_CANCELLED 130
 
