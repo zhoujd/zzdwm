@@ -314,12 +314,53 @@ stdio/stdlib/string/stdbool/termios/unistd. ai.c went from 3,843 to
 green (statically linked, RW GNU_STACK, GNU_RELRO), suite 208/208 OK
 against the publish binary, test-ai green, `git diff --check` clean.
 
-### Phase 8 - toolcall.c
+### Phase 8 - toolcall.c [DONE]
 
 Move ToolCall/ToolKind, parse_tool_call, append_tool_result,
 append_tool_output, append_tool_call_arguments (the JSON-string guardrail),
 and the skills loader if it has not landed earlier. Gate: build +
 `make test`; manually verify a malformed tool call still surfaces verbatim.
+Done: ToolKind/ToolCall had already moved to tool.h in phase 7 (run.h's
+decision signatures need the complete type); Skill and its dimension
+macros (MAX_SKILL_NAME, MAX_SKILL_DESC, MAX_SKILL_BODY, SKILLS_DIR)
+joined them there so the catalog lookups can hand entries to ai.c's
+consumers; MESSAGE_SIZE moved to def.h (shared by the store and the
+moved encoders); MAX_SKILLS (64) became toolcall-private. toolcall.c:
+copy_skill_field, read_skill, skill_defined, load_skills_from (all
+private), load_skills → toolcall_load_skills, find_skill →
+toolcall_find_skill (returning const Skill * — the module owns the
+table, and handle_skill_command's local became const to match),
+append_tool_result → toolcall_append_result, append_tool_output →
+toolcall_append_output, append_tool_call_arguments →
+toolcall_append_call_arguments, parse_tool_call → toolcall_parse —
+moved verbatim, mechanically diffed against the previous commit: only
+the module prefixes, the dropped `static`, the const return, and the
+two sink lines differ (append_tool_result and append_tool_output end
+`return tool_message_sink (json, buffer.length);` where they ended
+`return add_message (json, buffer.length, ROLE_TOOL);` — the role
+constant moved into the registered sink, the shell_message_sink
+precedent). The JSON-string guardrail is untouched: arguments are
+re-encoded as an argument object, escaped, then escaped again for the
+enclosing message string, and a malformed call still parses into a
+visible rejected call (valid stays 0) rather than being dropped.
+Seams, all behavior-preserving: (1) toolcall_set_tool_message_sink
+registered once in ai_main (tool_message_sink wraps add_message with
+ROLE_TOOL fixed — the run.c message-sink pattern). (2) The skills
+consumers stay in ai.c per the plan's letter (the loader moves, not
+the subsystem): add_skills_message and the /skills listing read the
+catalog through toolcall_skill_count/toolcall_skill_at (jobs.c-style
+accessors; one `const Skill *skill = toolcall_skill_at (index)` local
+replaces the direct table index in add_skills_message's listing loop),
+and handle_skill_command looks up through toolcall_find_skill.
+add_assistant_response stays in ai.c (the plan does not list it) and
+calls toolcall_append_call_arguments for the wire-side re-encode.
+dirent.h left ai.c with the loader. ai.c went from 2,732 to 2,346
+lines. Gates: host -Werror build green, musl static publish green
+(statically linked, RW GNU_STACK, GNU_RELRO), the malformed-argument
+tests run by hand against the host build (both green: the rejection
+reaches stdout and the tool result carries "malformed" to the model in
+the next request), suite 208/208 OK against the publish binary,
+test-ai green, `git diff --check` clean.
 
 ### Phase 9 - cli.c and the monsters
 

@@ -16,6 +16,7 @@ OBJ := \
 	utf.o \
 	editor.o \
 	tool.o \
+	toolcall.o \
 	landlock.o \
 	config.o \
 	util.o \
@@ -28,7 +29,7 @@ OBJ := \
 	steering.o \
 	transport.o
 
-HEADERS = def.h editor.h tool.h landlock.h config.h util.h json.h jobs.h prompt.h run.h session.h \
+HEADERS = def.h editor.h tool.h toolcall.h landlock.h config.h util.h json.h jobs.h prompt.h run.h session.h \
 	state.h steering.h transport.h
 
 # Compiler, linker, and their flags. DEBUG keeps the static link and

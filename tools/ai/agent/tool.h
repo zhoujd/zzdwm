@@ -15,6 +15,10 @@
 #define MAX_PATCH (64 * 1024)
 #define MAX_PATCHABLE_FILE (1024 * 1024)
 #define TOOL_OUTPUT_SIZE (64 * 1024)
+#define MAX_SKILL_NAME 64
+#define MAX_SKILL_DESC 512
+#define MAX_SKILL_BODY 4096
+#define SKILLS_DIR ".agents/skills"
 
 /* One tool call as the model issued it: identity, the parsed fields the
    dispatcher fills in (command, checklist, path, patch, ranges, job id),
@@ -49,6 +53,18 @@ typedef struct
   int supported;
   int valid;
 } ToolCall;
+
+/* One skills-catalog entry: the name and description read from the
+   SKILL.md frontmatter, the directory it was loaded from, and the base
+   it lives under (the project's .agents/skills or the user's
+   ~/.ai/skills). The catalog itself stays behind toolcall.c's lookups. */
+typedef struct
+{
+  char name[MAX_SKILL_NAME];
+  char description[MAX_SKILL_DESC];
+  char directory[MAX_SKILL_NAME];
+  char base[MAX_PATH];
+} Skill;
 
 /* One file-tool outcome. `body` points at storage owned by the tool module
    and stays valid until the next call into it, so the dispatcher copies it

@@ -1,6 +1,5 @@
 #define _GNU_SOURCE
 
-#include <dirent.h>
 #include <errno.h>
 #include <limits.h>
 #include <signal.h>
@@ -16,6 +15,7 @@
 
 #include "def.h"
 #include "tool.h"
+#include "toolcall.h"
 #include "landlock.h"
 #include "config.h"
 #include "util.h"
@@ -39,13 +39,7 @@
 #define COMPACTION_MIN_ROUNDS 4
 #define DEFAULT_TOOL_ROUNDS 128
 #define MAX_TOOL_ROUNDS 1024
-#define MESSAGE_SIZE (512 * 1024)
 #define MAX_INITIAL_PROMPT (384 * 1024)
-#define MAX_SKILLS 64
-#define MAX_SKILL_NAME 64
-#define MAX_SKILL_DESC 512
-#define MAX_SKILL_BODY 4096
-#define SKILLS_DIR ".agents/skills"
 
 typedef enum
 {
@@ -62,14 +56,6 @@ typedef struct
   size_t length;
   MessageRole role;
 } Message;
-
-typedef struct
-{
-  char name[MAX_SKILL_NAME];
-  char description[MAX_SKILL_DESC];
-  char directory[MAX_SKILL_NAME];
-  char base[MAX_PATH];
-} Skill;
 
 static Message messages[MAX_MESSAGES];
 static size_t message_count;
@@ -119,8 +105,6 @@ static int no_shell;
    task tool is not registered and transcripts stay off, so delegation
    never nests and never writes a second session file. */
 static int subagent_depth;
-static Skill skills[MAX_SKILLS];
-static int skill_count;
 
 static struct termios original_terminal;
 static int terminal_state_saved;
@@ -326,145 +310,6 @@ add_text_message (const char *role, const char *content, int system)
   return add_message (json, buffer.length, system ? ROLE_SYSTEM : ROLE_USER);
 }
 
-static void
-copy_skill_field (char *destination, size_t capacity, char *value)
-{
-  trim_spaces (value);
-  strip_quotes (value);
-  /* %.*s rather than %s: the precision states the same bound as the size,
-     so the compiler can see the copy cannot run past the field, which
-     -Wformat-truncation under -Werror demands once inlining gives it
-     concrete source and destination sizes. The output is identical either
-     way; snprintf truncates and terminates in both forms. */
-  snprintf (destination, capacity, "%.*s", (int)(capacity - 1), value);
-}
-
-static int
-read_skill (const char *base, const char *directory)
-{
-  char path[MAX_PATH + MAX_SKILL_NAME + 16];
-  char line[1024];
-  Skill *skill;
-  FILE *file;
-  int frontmatter = 0;
-
-  snprintf (path, sizeof (path), "%s/%s/SKILL.md", base, directory);
-  file = fopen (path, "r");
-  if (file == NULL)
-    return -1;
-  skill = &skills[skill_count];
-  memset (skill, 0, sizeof (*skill));
-  strncpy (skill->name, directory, sizeof (skill->name) - 1);
-  strncpy (skill->directory, directory, sizeof (skill->directory) - 1);
-  strncpy (skill->base, base, sizeof (skill->base) - 1);
-  while (fgets (line, sizeof (line), file) != NULL)
-    {
-      trim_spaces (line);
-      if (strcmp (line, "---") == 0)
-        {
-          if (frontmatter)
-            break;
-          frontmatter = 1;
-          continue;
-        }
-      if (!frontmatter)
-        continue;
-      if (strncmp (line, "name:", 5) == 0)
-        copy_skill_field (skill->name, sizeof (skill->name), line + 5);
-      else if (strncmp (line, "description:", 12) == 0)
-        copy_skill_field (skill->description, sizeof (skill->description), line + 12);
-    }
-  fclose (file);
-  return 0;
-}
-
-/* Project skills load from .agents/skills in the working directory;
-   user-level skills from ~/.ai/skills apply in every project. When
-   both define the same skill the project wins: skip_known drops a
-   global directory name that matches an already-loaded skill's name
-   or directory. */
-static int
-skill_defined (const char *name)
-{
-  int index;
-
-  for (index = 0; index < skill_count; index++)
-    if (strcmp (skills[index].name, name) == 0 || strcmp (skills[index].directory, name) == 0)
-      return 1;
-  return 0;
-}
-
-/* Returns how many well-formed skills were skipped because the shared
-   budget was already full; the caller reports that, so a silently
-   missing skill cannot go unnoticed. */
-static int
-load_skills_from (const char *base, int skip_known)
-{
-  DIR *directory = opendir (base);
-  struct dirent *entry;
-  int skipped = 0;
-
-  if (directory == NULL)
-    return 0;
-  while ((entry = readdir (directory)) != NULL)
-    {
-      if (entry->d_name[0] == '.')
-        continue;
-      if (strlen (entry->d_name) >= MAX_SKILL_NAME)
-        continue;
-      if (skip_known && skill_defined (entry->d_name))
-        continue;
-      if (skill_count >= MAX_SKILLS)
-        {
-          skipped++;
-          continue;
-        }
-      if (read_skill (base, entry->d_name) == 0)
-        skill_count++;
-    }
-  closedir (directory);
-  return skipped;
-}
-
-static void
-load_skills (void)
-{
-  const char *home = getenv ("HOME");
-  char base[MAX_PATH];
-  int skipped;
-  int index;
-
-  skipped = load_skills_from (SKILLS_DIR, 0);
-  if (home != NULL && home[0] != 0)
-    {
-      if (snprintf (base, sizeof (base), "%s/.ai/skills", home) < (int)sizeof (base))
-        skipped += load_skills_from (base, 1);
-    }
-  if (skipped > 0)
-    fprintf (stderr, "warning: %d skill%s skipped; the budget is %d\n", skipped, skipped == 1 ? "" : "s",
-             MAX_SKILLS);
-  for (index = 1; index < skill_count; index++)
-    {
-      Skill key = skills[index];
-      int sorted;
-
-      for (sorted = index - 1; sorted >= 0 && strcmp (skills[sorted].name, key.name) > 0; sorted--)
-        skills[sorted + 1] = skills[sorted];
-      skills[sorted + 1] = key;
-    }
-}
-
-static Skill *
-find_skill (const char *name)
-{
-  int index;
-
-  for (index = 0; index < skill_count; index++)
-    if (strcmp (skills[index].name, name) == 0 || strcmp (skills[index].directory, name) == 0)
-      return &skills[index];
-  return NULL;
-}
-
 static int
 add_skills_message (void)
 {
@@ -473,11 +318,11 @@ add_skills_message (void)
   const char *global_base = NULL;
   int index;
 
-  if (skill_count == 0)
+  if (toolcall_skill_count () == 0)
     return 0;
-  for (index = 0; index < skill_count && global_base == NULL; index++)
-    if (strcmp (skills[index].base, SKILLS_DIR) != 0)
-      global_base = skills[index].base;
+  for (index = 0; index < toolcall_skill_count () && global_base == NULL; index++)
+    if (strcmp (toolcall_skill_at (index)->base, SKILLS_DIR) != 0)
+      global_base = toolcall_skill_at (index)->base;
   if (global_base == NULL)
     {
       if (buffer_append_string (&buffer, "Skills available under " SKILLS_DIR "/<skill>/SKILL.md:\n") < 0)
@@ -488,15 +333,17 @@ add_skills_message (void)
                                     global_base)
            < 0)
     return -1;
-  for (index = 0; index < skill_count; index++)
+  for (index = 0; index < toolcall_skill_count (); index++)
     {
-      if (strcmp (skills[index].name, skills[index].directory) == 0)
+      const Skill *skill = toolcall_skill_at (index);
+
+      if (strcmp (skill->name, skill->directory) == 0)
         {
-          if (buffer_append_formatted (&buffer, "- %s: %s\n", skills[index].name, skills[index].description) < 0)
+          if (buffer_append_formatted (&buffer, "- %s: %s\n", skill->name, skill->description) < 0)
             return -1;
         }
-      else if (buffer_append_formatted (&buffer, "- %s (%s): %s\n", skills[index].name, skills[index].directory,
-                                        skills[index].description)
+      else if (buffer_append_formatted (&buffer, "- %s (%s): %s\n", skill->name, skill->directory,
+                                        skill->description)
                < 0)
         return -1;
     }
@@ -523,12 +370,12 @@ handle_skill_command (char *name)
 {
   char path[MAX_PATH + MAX_SKILL_NAME + 16];
   char body[MAX_SKILL_BODY + 16];
-  Skill *skill;
+  const Skill *skill;
   FILE *file;
   size_t length;
 
   trim_spaces (name);
-  skill = find_skill (name);
+  skill = toolcall_find_skill (name);
   if (skill == NULL)
     {
       print_formatted ("error: unknown skill; /skills lists them\n");
@@ -1003,98 +850,6 @@ build_request (char *request, size_t capacity, size_t *length)
 
 
 static int
-append_tool_result (const ToolCall *call, const char *content)
-{
-  char json[MESSAGE_SIZE];
-  Buffer buffer = { json, sizeof (json), 0 };
-
-  if (buffer_append_string (&buffer, "{\"role\":\"tool\",\"tool_call_id\":") < 0
-      || append_json_text (&buffer, call->id) < 0 || buffer_append_string (&buffer, ",\"name\":") < 0
-      || append_json_text (&buffer, call->name) < 0 || buffer_append_string (&buffer, ",\"content\":") < 0
-      || append_json_text (&buffer, content) < 0 || buffer_append_string (&buffer, "}") < 0)
-    return -1;
-  return add_message (json, buffer.length, ROLE_TOOL);
-}
-
-static int
-append_tool_output (const ToolCall *call, const char *prefix, const char *output, size_t output_length)
-{
-  char content[MODEL_OUTPUT_SIZE + MAX_LINE];
-  char json[MESSAGE_SIZE];
-  Buffer buffer = { json, sizeof (json), 0 };
-  size_t content_length;
-
-  content_length = strlen (prefix);
-  if (content_length >= sizeof (content) || output_length > sizeof (content) - content_length - 1)
-    return -1;
-  memcpy (content, prefix, content_length);
-  memcpy (content + content_length, output, output_length);
-  content[content_length + output_length] = 0;
-
-  if (buffer_append_string (&buffer, "{\"role\":\"tool\",\"tool_call_id\":") < 0
-      || append_json_text (&buffer, call->id) < 0 || buffer_append_string (&buffer, ",\"name\":") < 0
-      || append_json_text (&buffer, call->name) < 0 || buffer_append_string (&buffer, ",\"content\":") < 0
-      || append_json_string (&buffer, content, content_length + output_length) < 0
-      || buffer_append_string (&buffer, "}") < 0)
-    return -1;
-  return add_message (json, buffer.length, ROLE_TOOL);
-}
-
-static int
-append_tool_call_arguments (Buffer *buffer, const ToolCall *call)
-{
-  static char arguments[6 * MAX_PATCH + 96];
-  const char *key;
-  const char *value;
-  Buffer inner = { arguments, sizeof (arguments), 0 };
-
-  /* Re-encode the argument keys of the called built-in tool. The arguments
-     are a JSON string nested inside the message JSON, so each value is
-     escaped for the argument object and the whole argument text is escaped
-     again for the enclosing message string. */
-  if (call->kind == TOOL_PLAN)
-    {
-      key = "checklist";
-      value = call->checklist;
-    }
-  else if (call->kind == TOOL_READ_FILE || call->kind == TOOL_LIST_DIR)
-    {
-      key = "path";
-      value = call->path;
-    }
-  else if (call->kind == TOOL_APPLY_PATCH)
-    {
-      key = "patch";
-      value = call->patch;
-    }
-  else
-    {
-      key = "command";
-      value = call->command;
-    }
-  if (buffer_append_string (&inner, "{\"") < 0 || buffer_append_string (&inner, key) < 0
-      || buffer_append_string (&inner, "\":\"") < 0
-      || append_json_string_body (&inner, value, strlen (value)) < 0
-      || buffer_append_string (&inner, "\"") < 0)
-    return -1;
-  if (call->kind == TOOL_READ_FILE)
-    {
-      char optionals[96];
-
-      if (snprintf (optionals, sizeof (optionals), ",\"offset\":%ld,\"limit\":%ld", call->offset, call->limit)
-          >= (int)sizeof (optionals))
-        return -1;
-      if (buffer_append_string (&inner, optionals) < 0)
-        return -1;
-    }
-  if (buffer_append_string (&inner, "}") < 0)
-    return -1;
-  return buffer_append_string (buffer, "\"") < 0
-         || append_json_string_body (buffer, arguments, inner.length) < 0
-         || buffer_append_string (buffer, "\"") < 0;
-}
-
-static int
 add_assistant_response (const char *content, const ToolCall *calls, size_t call_count)
 {
   char json[MESSAGE_SIZE];
@@ -1118,7 +873,7 @@ add_assistant_response (const char *content, const ToolCall *calls, size_t call_
               || buffer_append_string (&buffer, ",\"function\":{\"name\":") < 0
               || append_json_text (&buffer, calls[index].name) < 0
               || buffer_append_string (&buffer, ",\"arguments\":") < 0
-              || append_tool_call_arguments (&buffer, &calls[index]) < 0
+              || toolcall_append_call_arguments (&buffer, &calls[index]) < 0
               || buffer_append_string (&buffer, "}}") < 0)
             return -1;
         }
@@ -1185,10 +940,10 @@ append_bounded_output (const ToolCall *call, const char *prefix, const char *out
                                         start != 0 ? "[output tail]\n" : "");
       if (prefix_length >= sizeof (prefix_text))
         return -1;
-      if (append_tool_output (call, prefix_text, output + start, output_length - start) == 0)
+      if (toolcall_append_output (call, prefix_text, output + start, output_length - start) == 0)
         return 0;
       if (tail <= 256)
-        return append_tool_result (call, "Command output could not be represented within the bounded context.");
+        return toolcall_append_result (call, "Command output could not be represented within the bounded context.");
       tail /= 2;
     }
 }
@@ -1260,7 +1015,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
       if (calls[index].valid && calls[index].kind == TOOL_PLAN)
         {
           record_plan (calls[index].checklist);
-          if (append_tool_result (&calls[index],
+          if (toolcall_append_result (&calls[index],
                                   plan_active ? "Plan recorded; it stays pinned in every later request."
                                               : "Plan cleared.")
               < 0)
@@ -1274,7 +1029,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
               || tool.failed)
             {
               print_data_line (tool.status, strlen (tool.status));
-              if (append_tool_result (&calls[index], tool.status) < 0)
+              if (toolcall_append_result (&calls[index], tool.status) < 0)
                 return -1;
               continue;
             }
@@ -1293,7 +1048,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
           if (tool_list_dir (scope_root, calls[index].path, &tool) < 0 || tool.failed)
             {
               print_data_line (tool.status, strlen (tool.status));
-              if (append_tool_result (&calls[index], tool.status) < 0)
+              if (toolcall_append_result (&calls[index], tool.status) < 0)
                 return -1;
               continue;
             }
@@ -1314,7 +1069,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
 
               sanitize_data_text (safe, sizeof (safe), offender, strlen (offender));
               print_formatted ("Patch blocked: %s resolves outside the workspace scope %s.\n", safe, scope_root);
-              if (append_tool_result (&calls[index],
+              if (toolcall_append_result (&calls[index],
                                       "Error: the patch references a path outside the workspace scope.")
                   < 0)
                 return -1;
@@ -1331,14 +1086,14 @@ process_tool_calls (ToolCall *calls, size_t call_count)
               if (tool_apply_patch (scope_root, calls[index].patch, &tool) < 0 || tool.failed)
                 {
                   print_data_line (tool.status, strlen (tool.status));
-                  if (append_tool_result (&calls[index], tool.status) < 0)
+                  if (toolcall_append_result (&calls[index], tool.status) < 0)
                     return -1;
                   if (run_post_execution_steer (steer, sizeof (steer)) < 0)
                     return -1;
                   continue;
                 }
               print_data_line (tool.status, strlen (tool.status));
-              if (append_tool_result (&calls[index], tool.status) < 0)
+              if (toolcall_append_result (&calls[index], tool.status) < 0)
                 return -1;
               if (run_post_execution_steer (steer, sizeof (steer)) < 0)
                 return -1;
@@ -1348,7 +1103,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
               snprintf (result, sizeof (result), "%s",
                         steer[0] != 0 ? "Patch skipped because the human supplied a new direction."
                                       : "Patch refused by the human.");
-              if (append_tool_result (&calls[index], result) < 0)
+              if (toolcall_append_result (&calls[index], result) < 0)
                 return -1;
             }
           continue;
@@ -1360,13 +1115,13 @@ process_tool_calls (ToolCall *calls, size_t call_count)
           print_labeled_data ("\n[AI starts job]: ", calls[index].command);
           if (no_shell)
             {
-              if (append_tool_result (&calls[index], "Error: background jobs are disabled by --no-shell.") < 0)
+              if (toolcall_append_result (&calls[index], "Error: background jobs are disabled by --no-shell.") < 0)
                 return -1;
               continue;
             }
           if (run_validate_workspace_command (calls[index].command) < 0)
             {
-              if (append_tool_result (&calls[index], "Error: command references a path outside the workspace scope.")
+              if (toolcall_append_result (&calls[index], "Error: command references a path outside the workspace scope.")
                   < 0)
                 return -1;
               continue;
@@ -1388,7 +1143,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
                   snprintf (result, sizeof (result), "%s", spawned == -2
                               ? "Error: too many jobs are running; stop one with stop_job before starting another."
                               : "Execution error: cannot start the job.");
-                  if (append_tool_result (&calls[index], result) < 0)
+                  if (toolcall_append_result (&calls[index], result) < 0)
                     return -1;
                   continue;
                 }
@@ -1398,7 +1153,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
                         "[job %d started] Output appends to the job log; it is exempt from the command timeout. "
                         "Poll with job_status %d and stop it with stop_job %d when done.",
                         job_id, job_id, job_id);
-              if (append_tool_result (&calls[index], result) < 0)
+              if (toolcall_append_result (&calls[index], result) < 0)
                 return -1;
               if (run_post_execution_steer (steer, sizeof (steer)) < 0)
                 return -1;
@@ -1408,7 +1163,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
               snprintf (result, sizeof (result), "%s",
                         steer[0] != 0 ? "Job skipped because the human supplied a new direction."
                                       : "Job refused by the human.");
-              if (append_tool_result (&calls[index], result) < 0)
+              if (toolcall_append_result (&calls[index], result) < 0)
                 return -1;
             }
           continue;
@@ -1423,11 +1178,11 @@ process_tool_calls (ToolCall *calls, size_t call_count)
               if (jobs_list (listing, sizeof (listing)) == 0)
                 {
                   print_formatted ("[job status] no jobs\n");
-                  if (append_tool_result (&calls[index], "No jobs have been started.") < 0)
+                  if (toolcall_append_result (&calls[index], "No jobs have been started.") < 0)
                     return -1;
                   continue;
                 }
-              if (append_tool_result (&calls[index], listing) < 0)
+              if (toolcall_append_result (&calls[index], listing) < 0)
                 return -1;
               continue;
             }
@@ -1439,7 +1194,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
                 snprintf (result, sizeof (result), "Error: no job with id %d; job_status without id lists them.",
                           calls[index].job_id);
                 print_formatted ("%s\n", result);
-                if (append_tool_result (&calls[index], result) < 0)
+                if (toolcall_append_result (&calls[index], result) < 0)
                   return -1;
                 continue;
               }
@@ -1475,7 +1230,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
           print_formatted ("\n[AI stops job]: %d\n", calls[index].job_id);
           if (no_shell)
             {
-              if (append_tool_result (&calls[index], "Error: background jobs are disabled by --no-shell.") < 0)
+              if (toolcall_append_result (&calls[index], "Error: background jobs are disabled by --no-shell.") < 0)
                 return -1;
               continue;
             }
@@ -1490,7 +1245,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
               snprintf (result, sizeof (result), "%s",
                         steer[0] != 0 ? "Stop skipped because the human supplied a new direction."
                                       : "Stop refused by the human.");
-              if (append_tool_result (&calls[index], result) < 0)
+              if (toolcall_append_result (&calls[index], result) < 0)
                 return -1;
               continue;
             }
@@ -1501,7 +1256,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
               snprintf (result, sizeof (result), "Error: no job with id %d; job_status without id lists them.",
                         calls[index].job_id);
               print_formatted ("%s\n", result);
-              if (append_tool_result (&calls[index], result) < 0)
+              if (toolcall_append_result (&calls[index], result) < 0)
                 return -1;
               continue;
             }
@@ -1531,7 +1286,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
           print_data_line (calls[index].command, strlen (calls[index].command));
           if (subagent_depth)
             {
-              if (append_tool_result (&calls[index],
+              if (toolcall_append_result (&calls[index],
                                       "Error: delegation is disabled inside subagents; handle the subtask yourself.")
                   < 0)
                 return -1;
@@ -1553,7 +1308,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
                             &timed_out)
                   < 0)
                 {
-                  if (append_tool_result (&calls[index],
+                  if (toolcall_append_result (&calls[index],
                                           "Error: cannot start the subagent; fork or /proc/self/exe failed.")
                       < 0)
                     return -1;
@@ -1574,7 +1329,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
               snprintf (result, sizeof (result), "%s",
                         steer[0] != 0 ? "Task skipped because the human supplied a new direction."
                                       : "Task refused by the human.");
-              if (append_tool_result (&calls[index], result) < 0)
+              if (toolcall_append_result (&calls[index], result) < 0)
                 return -1;
             }
           continue;
@@ -1584,7 +1339,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
           print_labeled_data ("\n[AI requests command]: ", calls[index].command);
           if (no_shell)
             {
-              if (append_tool_result (&calls[index],
+              if (toolcall_append_result (&calls[index],
                                       "Error: the terminal tool is disabled by --no-shell; use read_file, list_dir, "
                                       "or apply_patch.")
                   < 0)
@@ -1593,7 +1348,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
             }
           if (run_validate_workspace_command (calls[index].command) < 0)
             {
-              if (append_tool_result (&calls[index], "Error: command references a path outside the workspace scope.")
+              if (toolcall_append_result (&calls[index], "Error: command references a path outside the workspace scope.")
                   < 0)
                 return -1;
               continue;
@@ -1612,7 +1367,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
               < 0)
             {
               snprintf (result, sizeof (result), "Execution error: %s", strerror (errno));
-              if (append_tool_result (&calls[index], result) < 0)
+              if (toolcall_append_result (&calls[index], result) < 0)
                 return -1;
               continue;
             }
@@ -1629,12 +1384,12 @@ process_tool_calls (ToolCall *calls, size_t call_count)
       else if (!calls[index].valid)
         {
           print_formatted ("Error: malformed or missing tool arguments.\n");
-          if (append_tool_result (&calls[index], "Error: malformed or missing tool arguments.") < 0)
+          if (toolcall_append_result (&calls[index], "Error: malformed or missing tool arguments.") < 0)
             return -1;
         }
       else if (!calls[index].supported)
         {
-          if (append_tool_result (&calls[index],
+          if (toolcall_append_result (&calls[index],
                                   "Error: unsupported tool; use run_terminal_command, read_file, list_dir, "
                                   "apply_patch, plan, task, start_job, job_status, or stop_job.")
               < 0)
@@ -1645,7 +1400,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
           snprintf (result, sizeof (result), "%s",
                     steer[0] != 0 ? "Execution skipped because the human supplied a new direction."
                                   : "Execution refused by the human.");
-          if (append_tool_result (&calls[index], result) < 0)
+          if (toolcall_append_result (&calls[index], result) < 0)
             return -1;
         }
     }
@@ -1680,156 +1435,6 @@ add_pending_request_steering (void)
     snprintf (user_message, sizeof (user_message), "HUMAN STEERING DURING AI REQUEST: %s", steering);
     return add_text_message ("user", user_message, 0);
   }
-}
-
-static int
-parse_tool_call (const cJSON *tool_call, ToolCall *call)
-{
-  const cJSON *function;
-  const cJSON *id;
-  const cJSON *name;
-  const cJSON *arguments;
-  cJSON *argument_object;
-  const cJSON *command;
-
-  memset (call, 0, sizeof (*call));
-  strcpy (call->id, "tool-0");
-  strcpy (call->name, "unknown");
-  call->valid = 0;
-  if (!cJSON_IsObject (tool_call))
-    return -1;
-
-  id = cJSON_GetObjectItemCaseSensitive (tool_call, "id");
-  if (id != NULL && copy_json_string (id, call->id, sizeof (call->id)) < 0)
-    return -1;
-  function = cJSON_GetObjectItemCaseSensitive (tool_call, "function");
-  if (!cJSON_IsObject (function))
-    return -1;
-
-  name = cJSON_GetObjectItemCaseSensitive (function, "name");
-  if (copy_json_string (name, call->name, sizeof (call->name)) < 0)
-    return -1;
-  if (strcmp (call->name, "plan") == 0)
-    call->kind = TOOL_PLAN;
-  else if (strcmp (call->name, "run_terminal_command") == 0)
-    call->kind = TOOL_TERMINAL;
-  else if (strcmp (call->name, "read_file") == 0)
-    call->kind = TOOL_READ_FILE;
-  else if (strcmp (call->name, "list_dir") == 0)
-    call->kind = TOOL_LIST_DIR;
-  else if (strcmp (call->name, "apply_patch") == 0)
-    call->kind = TOOL_APPLY_PATCH;
-  else if (strcmp (call->name, "start_job") == 0)
-    call->kind = TOOL_START_JOB;
-  else if (strcmp (call->name, "job_status") == 0)
-    call->kind = TOOL_JOB_STATUS;
-  else if (strcmp (call->name, "stop_job") == 0)
-    call->kind = TOOL_STOP_JOB;
-  else if (strcmp (call->name, "task") == 0)
-    call->kind = TOOL_TASK;
-  else
-    call->kind = TOOL_UNKNOWN;
-  call->supported = call->kind != TOOL_UNKNOWN;
-
-  arguments = cJSON_GetObjectItemCaseSensitive (function, "arguments");
-  if (!cJSON_IsString (arguments))
-    return -1;
-  argument_object = cJSON_Parse (cJSON_GetStringValue (arguments));
-  if (argument_object == NULL)
-    return -1;
-
-  if (call->kind == TOOL_PLAN)
-    {
-      const cJSON *checklist = cJSON_GetObjectItemCaseSensitive (argument_object, "checklist");
-
-      /* A missing or oversized checklist stays visible as a rejected plan
-         call instead of being replaced by a shell tool call. */
-      call->valid = copy_json_string (checklist, call->checklist, sizeof (call->checklist)) == 0;
-      cJSON_Delete (argument_object);
-      return 0;
-    }
-
-  if (call->kind == TOOL_READ_FILE || call->kind == TOOL_LIST_DIR)
-    {
-      const cJSON *path = cJSON_GetObjectItemCaseSensitive (argument_object, "path");
-
-      if (copy_json_string (path, call->path, sizeof (call->path)) < 0)
-        {
-          cJSON_Delete (argument_object);
-          return -1;
-        }
-      call->offset = 1;
-      call->limit = 0;
-      if (call->kind == TOOL_READ_FILE)
-        {
-          const cJSON *offset = cJSON_GetObjectItemCaseSensitive (argument_object, "offset");
-          const cJSON *limit = cJSON_GetObjectItemCaseSensitive (argument_object, "limit");
-
-          if (cJSON_IsNumber (offset))
-            call->offset = (long) offset->valuedouble;
-          if (call->offset < 1)
-            call->offset = 1;
-          if (cJSON_IsNumber (limit))
-            call->limit = (long) limit->valuedouble;
-          if (call->limit < 0)
-            call->limit = 0;
-        }
-      cJSON_Delete (argument_object);
-      call->valid = call->path[0] != 0;
-      return 0;
-    }
-
-  if (call->kind == TOOL_APPLY_PATCH)
-    {
-      const cJSON *patch = cJSON_GetObjectItemCaseSensitive (argument_object, "patch");
-
-      if (copy_json_string (patch, call->patch, sizeof (call->patch)) < 0)
-        {
-          cJSON_Delete (argument_object);
-          return -1;
-        }
-      cJSON_Delete (argument_object);
-      call->valid = call->patch[0] != 0;
-      return 0;
-    }
-
-  if (call->kind == TOOL_JOB_STATUS || call->kind == TOOL_STOP_JOB)
-    {
-      const cJSON *id = cJSON_GetObjectItemCaseSensitive (argument_object, "id");
-
-      call->job_id = 0;
-      if (cJSON_IsNumber (id))
-        call->job_id = (int)id->valuedouble;
-      cJSON_Delete (argument_object);
-      /* job_status without an id lists every job; stop_job needs one. */
-      call->valid = call->kind == TOOL_JOB_STATUS || call->job_id >= 1;
-      return 0;
-    }
-
-  if (call->kind == TOOL_TASK)
-    {
-      const cJSON *prompt = cJSON_GetObjectItemCaseSensitive (argument_object, "prompt");
-
-      /* The prompt rides in call->command, bounded like an -exec prompt. */
-      if (copy_json_string (prompt, call->command, sizeof (call->command)) < 0)
-        {
-          cJSON_Delete (argument_object);
-          return -1;
-        }
-      cJSON_Delete (argument_object);
-      call->valid = call->command[0] != 0;
-      return 0;
-    }
-
-  command = cJSON_GetObjectItemCaseSensitive (argument_object, "command");
-  if (copy_json_string (command, call->command, sizeof (call->command)) < 0)
-    {
-      cJSON_Delete (argument_object);
-      return -1;
-    }
-  cJSON_Delete (argument_object);
-  call->valid = call->command[0] != 0;
-  return 0;
 }
 
 static void
@@ -2056,7 +1661,7 @@ process_response (const char *body)
             cJSON_Delete (response);
             return -1;
           }
-        if (parse_tool_call (item, &calls[call_count]) < 0)
+        if (toolcall_parse (item, &calls[call_count]) < 0)
           {
             strcpy (calls[call_count].id, "tool-0");
             strcpy (calls[call_count].name, "run_terminal_command");
@@ -2334,6 +1939,14 @@ shell_message_sink (const char *message)
   return add_text_message ("user", message, 0);
 }
 
+/* The tool-call module records finished tool-role messages through this
+   sink; toolcall.c never touches the message store directly. */
+static int
+tool_message_sink (const char *json, size_t length)
+{
+  return add_message (json, length, ROLE_TOOL);
+}
+
 int
 ai_main (int argc, char **argv)
 {
@@ -2401,10 +2014,11 @@ ai_main (int argc, char **argv)
      runs; both are registered once, here, before the first request. */
   transport_set_request_builder (build_request);
   run_set_message_sink (shell_message_sink);
+  toolcall_set_tool_message_sink (tool_message_sink);
   transport_set_live_input (steering_begin_live_input, live_steering_prompt, steering_poll_live_input,
                             steering_end_live_input,
                             ui_mode || !one_shot);
-  load_skills ();
+  toolcall_load_skills ();
   conversation_reset ();
   /* Transcript persistence is opt-in: -S <name> targets .ai/<name>.jsonl,
      --resume keeps appending to its file, and --continue picks the newest
@@ -2541,10 +2155,10 @@ ai_main (int argc, char **argv)
         {
           int index;
 
-          if (skill_count == 0)
+          if (toolcall_skill_count () == 0)
             print_formatted ("No skills found under " SKILLS_DIR " or ~/.ai/skills.\n");
-          for (index = 0; index < skill_count; index++)
-            print_formatted ("%s: %s\n", skills[index].name, skills[index].description);
+          for (index = 0; index < toolcall_skill_count (); index++)
+            print_formatted ("%s: %s\n", toolcall_skill_at (index)->name, toolcall_skill_at (index)->description);
           continue;
         }
       if (!one_shot && strncmp (prompt, "/skill", 6) == 0)
