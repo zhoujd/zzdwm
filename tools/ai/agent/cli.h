@@ -1,0 +1,39 @@
+#ifndef AI_CLI_H
+#define AI_CLI_H
+
+/* The command-line surface: the usage text, the session-name rule, and
+   the argument parser. Parsing runs once at startup and fills
+   module-private parse-time state; the rest of the agent reads it
+   through the getters below rather than sharing variables. The one
+   exception is the -f attachment flag: the attachment queue also grows
+   at runtime (/file and @ commands) and drains after each prompt, so
+   the array stays with the command loop and the parser appends through
+   the registered collector.
+
+   Parsing exits the process itself for --help, --version, and
+   --init-config, and returns -1 (with the message already printed on
+   stderr) for every usage error; ai_main maps that to exit status 2.
+   full_access, ui_mode, and the session flags go to their own modules
+   (state.h, session.h) as they always did. */
+
+/* Append one -f path to the attachment queue. Returns 0, or -1 when the
+   budget is full (MAX_ATTACHMENTS). Registered once from ai_main before
+   parsing. */
+typedef int (*CliAttachmentCollector) (const char *path);
+void cli_set_attachment_collector (CliAttachmentCollector collector);
+
+/* Parse argv; see above for the exit and error contract. */
+int cli_parse_arguments (int argc, char **argv);
+
+/* The parsed values: NULL or -1 (timeout) means the flag was absent.
+   workspace_directory is the -C directory before resolution; the
+   session helpers below are unset until parsing finished. */
+const char *cli_workspace_directory (void);
+const char *cli_model_override (void);
+const char *cli_exec_prompt (void);
+int cli_timeout_override (void);
+int cli_no_shell (void);
+int cli_session_continue (void);
+const char *cli_session_resume_path (void);
+
+#endif

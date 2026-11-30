@@ -1,0 +1,300 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "version.h"
+
+#include "cli.h"
+#include "config.h"
+#include "def.h"
+#include "session.h"
+#include "state.h"
+#include "transport.h"
+#include "util.h"
+
+static const char *workspace_directory;
+static const char *model_override;
+static const char *exec_prompt;
+static int timeout_override = -1;
+static int no_shell;
+static int session_continue;
+static const char *session_resume_path;
+
+static CliAttachmentCollector attachment_collector;
+
+void
+cli_set_attachment_collector (CliAttachmentCollector collector)
+{
+  attachment_collector = collector;
+}
+
+static void
+usage (FILE *stream)
+{
+  fprintf (stream, "Usage: ai [options]\n"
+                   "       <command> | ai [options] -e <prompt>\n"
+                   "\n"
+                   "Options:\n"
+                   "-C, --cwd <dir>      set the workspace directory\n"
+                   "--full-access        run commands without approval\n"
+                   "--no-shell           file tools and plan only; no terminal or job tools\n"
+                   "-S, --session <name> save the transcript to .ai/<name>.jsonl\n"
+                   "--continue           resume the newest saved session, or -S <name>'s\n"
+                   "--resume <file>      resume a specific session file\n"
+                   "--ui                 use the line-oriented UI protocol\n"
+                   "-f <file>            attach a text file (up to 8 times)\n"
+                   "-m, --model <name>   override AI_MODEL for this run\n"
+                   "-t, --timeout <sec>  per-command timeout; 0 is unlimited\n"
+                   "-e, -exec <prompt>   run one non-empty one-shot prompt\n"
+                   "--init-config        write a commented ~/.ai/config template and exit\n"
+                   "--help               show this help\n"
+                   "--version            show version information\n"
+                   "\n"
+                   "Exit status:\n"
+                   "0                    success\n"
+                   "1                    runtime, API, or file error\n"
+                   "2                    usage error\n"
+                   "124                  API or command timeout\n"
+                   "130                  cancelled by SIGINT\n"
+                   "\n"
+                   "Subcommands:\n"
+                   "tui                  launch the terminal user interface\n"
+                   "editor               launch the standalone multiline editor\n"
+                   "\n"
+                   "Environment configures AI_API_URL, AI_MODEL, AI_API_KEY or\n"
+                   "OPENAI_API_KEY, AI_TIMEOUT_SECONDS and AI_COMMAND_TIMEOUT_SECONDS.\n"
+                   "AI_TOOL_ROUNDS is also supported. Set AI_STREAM=0 to buffer responses\n"
+                   "instead of streaming them, AI_LANDLOCK=0 to drop the OS-level workspace\n"
+                   "sandbox, and NO_COLOR to disable styling.\n");
+}
+
+/* The session name becomes a filename under .ai/, so it must be a plain
+   name: non-empty, within the buffer, and free of separators or the
+   directory aliases. */
+static int
+valid_session_name (const char *name)
+{
+  size_t length = strlen (name);
+
+  if (length == 0 || length >= MAX_NAME)
+    return 0;
+  if (strchr (name, '/') != NULL || strcmp (name, ".") == 0 || strcmp (name, "..") == 0)
+    return 0;
+  return 1;
+}
+
+int
+cli_parse_arguments (int argc, char **argv)
+{
+  int index;
+
+  for (index = 1; index < argc; index++)
+    {
+      if (strcmp (argv[index], "--full-access") == 0)
+        full_access = 1;
+      else if (strcmp (argv[index], "--no-shell") == 0)
+        no_shell = 1;
+      else if (strcmp (argv[index], "-S") == 0 || strcmp (argv[index], "--session") == 0)
+        {
+          if (++index >= argc || argv[index][0] == 0)
+            {
+              fprintf (stderr, "error: -S requires a session name\n");
+              return -1;
+            }
+          if (session_named ())
+            {
+              fprintf (stderr, "error: -S may only be supplied once\n");
+              return -1;
+            }
+          if (session_resume_path != NULL)
+            {
+              fprintf (stderr, "error: -S excludes --resume; the path already names a session\n");
+              return -1;
+            }
+          if (!valid_session_name (argv[index]))
+            {
+              fprintf (stderr, "error: -S session name must be a plain filename part of 1 to %d bytes\n", MAX_NAME);
+              return -1;
+            }
+          session_set_name (argv[index]);
+        }
+      else if (strcmp (argv[index], "--continue") == 0)
+        {
+          if (session_continue || session_resume_path != NULL)
+            {
+              fprintf (stderr, "error: --continue may only be supplied once and excludes --resume\n");
+              return -1;
+            }
+          session_continue = 1;
+        }
+      else if (strcmp (argv[index], "--resume") == 0)
+        {
+          if (++index >= argc || argv[index][0] == 0)
+            {
+              fprintf (stderr, "error: --resume requires a session file\n");
+              return -1;
+            }
+          if (session_resume_path != NULL || session_continue)
+            {
+              fprintf (stderr, "error: --resume may only be supplied once and excludes --continue\n");
+              return -1;
+            }
+          if (session_named ())
+            {
+              fprintf (stderr, "error: --resume excludes -S; the path already names a session\n");
+              return -1;
+            }
+          if (strlen (argv[index]) >= MAX_PATH)
+            {
+              fprintf (stderr, "error: --resume path must be shorter than %zu bytes\n", (size_t)MAX_PATH);
+              return -1;
+            }
+          session_resume_path = argv[index];
+        }
+      else if (strcmp (argv[index], "--ui") == 0)
+        ui_mode = 1;
+      else if (strcmp (argv[index], "-m") == 0 || strcmp (argv[index], "--model") == 0)
+        {
+          if (++index >= argc || argv[index][0] == 0)
+            {
+              fprintf (stderr, "error: -m requires a model name\n");
+              return -1;
+            }
+          if (strlen (argv[index]) >= MAX_MODEL)
+            {
+              fprintf (stderr, "error: -m model name must be shorter than %zu bytes\n", (size_t)MAX_MODEL);
+              return -1;
+            }
+          model_override = argv[index];
+        }
+      else if (strcmp (argv[index], "-t") == 0 || strcmp (argv[index], "--timeout") == 0)
+        {
+          if (++index >= argc || argv[index][0] == 0)
+            {
+              fprintf (stderr, "error: -t requires a timeout in seconds\n");
+              return -1;
+            }
+          if (timeout_override >= 0)
+            {
+              fprintf (stderr, "error: -t may only be supplied once\n");
+              return -1;
+            }
+          timeout_override = transport_parse_timeout_seconds (argv[index], MAX_TIMEOUT);
+          if (timeout_override < 0)
+            {
+              fprintf (stderr, "error: -t must be 0 (unlimited) or at most %d seconds\n", MAX_TIMEOUT);
+              return -1;
+            }
+        }
+      else if (strcmp (argv[index], "-C") == 0 || strcmp (argv[index], "--cwd") == 0)
+        {
+          if (++index >= argc || argv[index][0] == 0)
+            {
+              fprintf (stderr, "error: -C requires a directory\n");
+              return -1;
+            }
+          if (workspace_directory != NULL)
+            {
+              fprintf (stderr, "error: -C may only be supplied once\n");
+              return -1;
+            }
+          workspace_directory = argv[index];
+        }
+      else if (strcmp (argv[index], "-f") == 0)
+        {
+          if (++index >= argc || argv[index][0] == 0)
+            {
+              fprintf (stderr, "error: -f requires a file path\n");
+              return -1;
+            }
+          if (attachment_collector (argv[index]) < 0)
+            {
+              fprintf (stderr, "error: at most %d files may be attached\n", MAX_ATTACHMENTS);
+              return -1;
+            }
+        }
+      else if (strcmp (argv[index], "-exec") == 0 || strcmp (argv[index], "-e") == 0)
+        {
+          if (exec_prompt != NULL)
+            {
+              usage (stderr);
+              return -1;
+            }
+          if (++index >= argc || argv[index][0] == 0)
+            {
+              fprintf (stderr, "error: -exec requires a non-empty prompt\n");
+              return -1;
+            }
+          if (strlen (argv[index]) >= MAX_COMMAND)
+            {
+              fprintf (stderr, "error: -exec prompt must be shorter than %d bytes\n", MAX_COMMAND);
+              return -1;
+            }
+          exec_prompt = argv[index];
+        }
+      else if (strcmp (argv[index], "--help") == 0)
+        {
+          usage (stdout);
+          exit (0);
+        }
+      else if (strcmp (argv[index], "--version") == 0)
+        {
+          print_formatted ("ai %s %s %s\n", VERSION, BUILD_DATE, BUILD_REVISION);
+          exit (0);
+        }
+      else if (strcmp (argv[index], "--init-config") == 0)
+        {
+          if (config_init () < 0)
+            exit (1);
+          exit (0);
+        }
+      else
+        {
+          usage (stderr);
+          return -1;
+        }
+    }
+  return 0;
+}
+
+const char *
+cli_workspace_directory (void)
+{
+  return workspace_directory;
+}
+
+const char *
+cli_model_override (void)
+{
+  return model_override;
+}
+
+const char *
+cli_exec_prompt (void)
+{
+  return exec_prompt;
+}
+
+int
+cli_timeout_override (void)
+{
+  return timeout_override;
+}
+
+int
+cli_no_shell (void)
+{
+  return no_shell;
+}
+
+int
+cli_session_continue (void)
+{
+  return session_continue;
+}
+
+const char *
+cli_session_resume_path (void)
+{
+  return session_resume_path;
+}

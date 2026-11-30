@@ -27,12 +27,12 @@
 #include "steering.h"
 #include "state.h"
 #include "transport.h"
+#include "cli.h"
 
 #include "cJSON.h"
 
 #include "editor.h"
 
-#define VERSION "1.0"
 #define DEFAULT_MODEL "glm-5.3"
 #define MAX_MESSAGES 24
 #define MAX_SUMMARY_REQUEST (192 * 1024)
@@ -76,19 +76,13 @@ static const char summarize_prompt[] =
     "files touched, commands with their outcomes, and open threads; drop settled detail. "
     "Reply with only the updated summary, plain text.";
 static char model[MAX_MODEL] = DEFAULT_MODEL;
-static const char *model_override;
 static int command_timeout = 600;
-static int timeout_override = -1;
-static const char *exec_prompt;
-static const char *workspace_directory;
 static char workspace_root[PATH_MAX];
 static char current_directory[PATH_MAX];
 static long total_prompt_tokens;
 static long total_completion_tokens;
 static long last_prompt_tokens;
 static long response_rounds;
-static int session_continue;
-static const char *session_resume_path;
 static const char *attachment_paths[MAX_ATTACHMENTS];
 /* -f paths point into argv and live for the whole run; /file and @
    paths come from the reused prompt buffer, so they are copied here. */
@@ -100,7 +94,6 @@ static int landlock_enabled = 1;
 /* --no-shell analyst mode: no terminal or job tools, file tools and plan
    only. Also forced onto TUI-mode subagents, whose approvals cannot be
    routed anywhere safe. */
-static int no_shell;
 /* Set in a delegated subagent (AI_SUBAGENT=1 in the environment): the
    task tool is not registered and transcripts stay off, so delegation
    never nests and never writes a second session file. */
@@ -467,10 +460,10 @@ handle_file_command (char *path)
 static int
 add_workspace_message (void)
 {
-  const char *directory = workspace_directory != NULL ? workspace_root : current_directory;
+  const char *directory = cli_workspace_directory () != NULL ? workspace_root : current_directory;
   char content[PATH_MAX + 128];
 
-  if (workspace_directory != NULL)
+  if (cli_workspace_directory () != NULL)
     snprintf (content, sizeof (content),
               "Working directory: %s. The workspace is scoped; commands that reference paths outside it are rejected.\n",
               directory);
@@ -533,7 +526,7 @@ configure_environment (void)
   if (transport_configure_endpoint (value) < 0)
     return -1;
   value = config_value ("AI_MODEL");
-  if (value != NULL && model_override == NULL)
+  if (value != NULL && cli_model_override () == NULL)
     {
       if (value[0] == 0 || strlen (value) >= sizeof (model))
         {
@@ -542,8 +535,8 @@ configure_environment (void)
         }
       strcpy (model, value);
     }
-  if (model_override != NULL)
-    strcpy (model, model_override);
+  if (cli_model_override () != NULL)
+    strcpy (model, cli_model_override ());
   selected_key = config_value ("AI_API_KEY");
   if (selected_key == NULL)
     selected_key = getenv ("OPENAI_API_KEY");
@@ -571,8 +564,8 @@ configure_environment (void)
         }
       command_timeout = timeout;
     }
-  if (timeout_override >= 0)
-    command_timeout = timeout_override;
+  if (cli_timeout_override () >= 0)
+    command_timeout = cli_timeout_override ();
   run_set_timeout (command_timeout);
   value = config_value ("AI_TOOL_ROUNDS");
   if (value != NULL)
@@ -781,7 +774,7 @@ build_request (char *request, size_t capacity, size_t *length)
     return -1;
   /* The shell-touching tools disappear under --no-shell, leaving the
      read-only analyst set. */
-  if (!no_shell
+  if (!cli_no_shell ()
       && buffer_append_string (&buffer, ",{\"type\":\"function\",\"function\":{"
                                         "\"name\":\"run_terminal_command\",\"description\":"
                                         "\"Execute one shell command on the user's host and return bounded live output.\","
@@ -997,7 +990,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
 {
   static char output[CAPTURE_SIZE + 1];
   char steer[MAX_COMMAND];
-  const char *scope_root = workspace_directory != NULL ? workspace_root : current_directory;
+  const char *scope_root = cli_workspace_directory () != NULL ? workspace_root : current_directory;
   size_t index;
 
   steer[0] = 0;
@@ -1113,7 +1106,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
           int job_id = 0;
 
           print_labeled_data ("\n[AI starts job]: ", calls[index].command);
-          if (no_shell)
+          if (cli_no_shell ())
             {
               if (toolcall_append_result (&calls[index], "Error: background jobs are disabled by --no-shell.") < 0)
                 return -1;
@@ -1135,7 +1128,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
           if (execute)
             {
               int spawned = job_spawn (calls[index].command, &job_id, scope_root,
-                                       workspace_directory != NULL && !full_access && !run_shell_direct ()
+                                       cli_workspace_directory () != NULL && !full_access && !run_shell_direct ()
                                            && landlock_enabled);
 
               if (spawned < 0)
@@ -1228,7 +1221,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
           Job *job;
 
           print_formatted ("\n[AI stops job]: %d\n", calls[index].job_id);
-          if (no_shell)
+          if (cli_no_shell ())
             {
               if (toolcall_append_result (&calls[index], "Error: background jobs are disabled by --no-shell.") < 0)
                 return -1;
@@ -1337,7 +1330,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
       if (calls[index].valid && calls[index].supported)
         {
           print_labeled_data ("\n[AI requests command]: ", calls[index].command);
-          if (no_shell)
+          if (cli_no_shell ())
             {
               if (toolcall_append_result (&calls[index],
                                       "Error: the terminal tool is disabled by --no-shell; use read_file, list_dir, "
@@ -1701,236 +1694,6 @@ process_response (const char *body)
   return 1;
 }
 
-static void
-usage (FILE *stream)
-{
-  fprintf (stream, "Usage: ai [options]\n"
-                   "       <command> | ai [options] -e <prompt>\n"
-                   "\n"
-                   "Options:\n"
-                   "-C, --cwd <dir>      set the workspace directory\n"
-                   "--full-access        run commands without approval\n"
-                   "--no-shell           file tools and plan only; no terminal or job tools\n"
-                   "-S, --session <name> save the transcript to .ai/<name>.jsonl\n"
-                   "--continue           resume the newest saved session, or -S <name>'s\n"
-                   "--resume <file>      resume a specific session file\n"
-                   "--ui                 use the line-oriented UI protocol\n"
-                   "-f <file>            attach a text file (up to 8 times)\n"
-                   "-m, --model <name>   override AI_MODEL for this run\n"
-                   "-t, --timeout <sec>  per-command timeout; 0 is unlimited\n"
-                   "-e, -exec <prompt>   run one non-empty one-shot prompt\n"
-                   "--init-config        write a commented ~/.ai/config template and exit\n"
-                   "--help               show this help\n"
-                   "--version            show version information\n"
-                   "\n"
-                   "Exit status:\n"
-                   "0                    success\n"
-                   "1                    runtime, API, or file error\n"
-                   "2                    usage error\n"
-                   "124                  API or command timeout\n"
-                   "130                  cancelled by SIGINT\n"
-                   "\n"
-                   "Subcommands:\n"
-                   "tui                  launch the terminal user interface\n"
-                   "editor               launch the standalone multiline editor\n"
-                   "\n"
-                   "Environment configures AI_API_URL, AI_MODEL, AI_API_KEY or\n"
-                   "OPENAI_API_KEY, AI_TIMEOUT_SECONDS and AI_COMMAND_TIMEOUT_SECONDS.\n"
-                   "AI_TOOL_ROUNDS is also supported. Set AI_STREAM=0 to buffer responses\n"
-                   "instead of streaming them, AI_LANDLOCK=0 to drop the OS-level workspace\n"
-                   "sandbox, and NO_COLOR to disable styling.\n");
-}
-
-/* The session name becomes a filename under .ai/, so it must be a plain
-   name: non-empty, within the buffer, and free of separators or the
-   directory aliases. */
-static int
-valid_session_name (const char *name)
-{
-  size_t length = strlen (name);
-
-  if (length == 0 || length >= MAX_NAME)
-    return 0;
-  if (strchr (name, '/') != NULL || strcmp (name, ".") == 0 || strcmp (name, "..") == 0)
-    return 0;
-  return 1;
-}
-
-static int
-parse_arguments (int argc, char **argv)
-{
-  int index;
-
-  for (index = 1; index < argc; index++)
-    {
-      if (strcmp (argv[index], "--full-access") == 0)
-        full_access = 1;
-      else if (strcmp (argv[index], "--no-shell") == 0)
-        no_shell = 1;
-      else if (strcmp (argv[index], "-S") == 0 || strcmp (argv[index], "--session") == 0)
-        {
-          if (++index >= argc || argv[index][0] == 0)
-            {
-              fprintf (stderr, "error: -S requires a session name\n");
-              return -1;
-            }
-          if (session_named ())
-            {
-              fprintf (stderr, "error: -S may only be supplied once\n");
-              return -1;
-            }
-          if (session_resume_path != NULL)
-            {
-              fprintf (stderr, "error: -S excludes --resume; the path already names a session\n");
-              return -1;
-            }
-          if (!valid_session_name (argv[index]))
-            {
-              fprintf (stderr, "error: -S session name must be a plain filename part of 1 to %d bytes\n", MAX_NAME);
-              return -1;
-            }
-          session_set_name (argv[index]);
-        }
-      else if (strcmp (argv[index], "--continue") == 0)
-        {
-          if (session_continue || session_resume_path != NULL)
-            {
-              fprintf (stderr, "error: --continue may only be supplied once and excludes --resume\n");
-              return -1;
-            }
-          session_continue = 1;
-        }
-      else if (strcmp (argv[index], "--resume") == 0)
-        {
-          if (++index >= argc || argv[index][0] == 0)
-            {
-              fprintf (stderr, "error: --resume requires a session file\n");
-              return -1;
-            }
-          if (session_resume_path != NULL || session_continue)
-            {
-              fprintf (stderr, "error: --resume may only be supplied once and excludes --continue\n");
-              return -1;
-            }
-          if (session_named ())
-            {
-              fprintf (stderr, "error: --resume excludes -S; the path already names a session\n");
-              return -1;
-            }
-          if (strlen (argv[index]) >= MAX_PATH)
-            {
-              fprintf (stderr, "error: --resume path must be shorter than %zu bytes\n", (size_t)MAX_PATH);
-              return -1;
-            }
-          session_resume_path = argv[index];
-        }
-      else if (strcmp (argv[index], "--ui") == 0)
-        ui_mode = 1;
-      else if (strcmp (argv[index], "-m") == 0 || strcmp (argv[index], "--model") == 0)
-        {
-          if (++index >= argc || argv[index][0] == 0)
-            {
-              fprintf (stderr, "error: -m requires a model name\n");
-              return -1;
-            }
-          if (strlen (argv[index]) >= sizeof (model))
-            {
-              fprintf (stderr, "error: -m model name must be shorter than %zu bytes\n", sizeof (model));
-              return -1;
-            }
-          model_override = argv[index];
-        }
-      else if (strcmp (argv[index], "-t") == 0 || strcmp (argv[index], "--timeout") == 0)
-        {
-          if (++index >= argc || argv[index][0] == 0)
-            {
-              fprintf (stderr, "error: -t requires a timeout in seconds\n");
-              return -1;
-            }
-          if (timeout_override >= 0)
-            {
-              fprintf (stderr, "error: -t may only be supplied once\n");
-              return -1;
-            }
-          timeout_override = transport_parse_timeout_seconds (argv[index], MAX_TIMEOUT);
-          if (timeout_override < 0)
-            {
-              fprintf (stderr, "error: -t must be 0 (unlimited) or at most %d seconds\n", MAX_TIMEOUT);
-              return -1;
-            }
-        }
-      else if (strcmp (argv[index], "-C") == 0 || strcmp (argv[index], "--cwd") == 0)
-        {
-          if (++index >= argc || argv[index][0] == 0)
-            {
-              fprintf (stderr, "error: -C requires a directory\n");
-              return -1;
-            }
-          if (workspace_directory != NULL)
-            {
-              fprintf (stderr, "error: -C may only be supplied once\n");
-              return -1;
-            }
-          workspace_directory = argv[index];
-        }
-      else if (strcmp (argv[index], "-f") == 0)
-        {
-          if (++index >= argc || argv[index][0] == 0)
-            {
-              fprintf (stderr, "error: -f requires a file path\n");
-              return -1;
-            }
-          if (attachment_count == MAX_ATTACHMENTS)
-            {
-              fprintf (stderr, "error: at most %d files may be attached\n", MAX_ATTACHMENTS);
-              return -1;
-            }
-          attachment_paths[attachment_count++] = argv[index];
-        }
-      else if (strcmp (argv[index], "-exec") == 0 || strcmp (argv[index], "-e") == 0)
-        {
-          if (exec_prompt != NULL)
-            {
-              usage (stderr);
-              return -1;
-            }
-          if (++index >= argc || argv[index][0] == 0)
-            {
-              fprintf (stderr, "error: -exec requires a non-empty prompt\n");
-              return -1;
-            }
-          if (strlen (argv[index]) >= MAX_COMMAND)
-            {
-              fprintf (stderr, "error: -exec prompt must be shorter than %d bytes\n", MAX_COMMAND);
-              return -1;
-            }
-          exec_prompt = argv[index];
-        }
-      else if (strcmp (argv[index], "--help") == 0)
-        {
-          usage (stdout);
-          exit (0);
-        }
-      else if (strcmp (argv[index], "--version") == 0)
-        {
-          print_formatted ("ai %s %s %s\n", VERSION, BUILD_DATE, BUILD_REVISION);
-          exit (0);
-        }
-      else if (strcmp (argv[index], "--init-config") == 0)
-        {
-          if (config_init () < 0)
-            exit (1);
-          exit (0);
-        }
-      else
-        {
-          usage (stderr);
-          return -1;
-        }
-    }
-  return 0;
-}
-
 /* The shell-mode `!` runner records its conversation messages through
    this sink; run.c never touches the message store directly. */
 static int
@@ -1947,6 +1710,18 @@ tool_message_sink (const char *json, size_t length)
   return add_message (json, length, ROLE_TOOL);
 }
 
+/* The -f flag records its attachments through this collector; the array
+   stays here because the /file and @ commands append to the same queue
+   at runtime and the queue drains after each prompt. */
+static int
+collect_attachment (const char *path)
+{
+  if (attachment_count == MAX_ATTACHMENTS)
+    return -1;
+  attachment_paths[attachment_count++] = path;
+  return 0;
+}
+
 int
 ai_main (int argc, char **argv)
 {
@@ -1955,7 +1730,8 @@ ai_main (int argc, char **argv)
   const char *response_start = NULL;
   struct sigaction action;
 
-  if (parse_arguments (argc, argv) < 0)
+  cli_set_attachment_collector (collect_attachment);
+  if (cli_parse_arguments (argc, argv) < 0)
     return 2;
   {
     const char *term = getenv ("TERM");
@@ -1975,25 +1751,25 @@ ai_main (int argc, char **argv)
   if (configure_environment () < 0)
     return 2;
   session_subagent_set (subagent_depth);
-  if (workspace_directory != NULL && realpath (workspace_directory, workspace_root) == NULL)
+  if (cli_workspace_directory () != NULL && realpath (cli_workspace_directory (), workspace_root) == NULL)
     {
       fprintf (stderr, "error: cannot resolve workspace directory: %s\n", strerror (errno));
       return 2;
     }
-  if (workspace_directory != NULL && chdir (workspace_root) < 0)
+  if (cli_workspace_directory () != NULL && chdir (workspace_root) < 0)
     {
-      fprintf (stderr, "error: cannot enter %s: %s\n", workspace_directory, strerror (errno));
+      fprintf (stderr, "error: cannot enter %s: %s\n", cli_workspace_directory (), strerror (errno));
       return 2;
     }
-  run_set_workspace (workspace_directory, workspace_root);
+  run_set_workspace (cli_workspace_directory (), workspace_root);
   if (getcwd (current_directory, sizeof (current_directory)) == NULL)
     snprintf (current_directory, sizeof (current_directory), ".");
-  one_shot = exec_prompt != NULL;
+  one_shot = cli_exec_prompt () != NULL;
   if (one_shot)
     {
       Buffer initial_prompt = { prompt, sizeof (prompt), 0 };
 
-      if (prompt_build_one_shot (exec_prompt, &initial_prompt, attachment_paths, attachment_count,
+      if (prompt_build_one_shot (cli_exec_prompt (), &initial_prompt, attachment_paths, attachment_count,
                                 one_shot)
             < 0)
         return 1;
@@ -2038,9 +1814,9 @@ ai_main (int argc, char **argv)
                          transport_api_timeout (),
                          command_timeout > 0 ? timeout_text : "none", max_tool_rounds);
       }
-      print_formatted ("Workspace: %s (%s)\n", workspace_directory != NULL ? workspace_root : current_directory,
-                       workspace_directory != NULL ? "scoped" : "unrestricted");
-      if (workspace_directory != NULL && !full_access)
+      print_formatted ("Workspace: %s (%s)\n", cli_workspace_directory () != NULL ? workspace_root : current_directory,
+                       cli_workspace_directory () != NULL ? "scoped" : "unrestricted");
+      if (cli_workspace_directory () != NULL && !full_access)
         {
           if (!landlock_enabled)
             print_formatted ("Sandbox: lexical path filter (landlock disabled)\n");
@@ -2060,7 +1836,7 @@ ai_main (int argc, char **argv)
       /* One line, and no taller: the TUI thoughts pane shows only the tail
          of this banner, so an extra line here scrolls the model/timeout
          line out of view. */
-      if (no_shell)
+      if (cli_no_shell ())
         print_formatted ("Shell tools disabled by --no-shell: file tools and plan only; @ <path> still attaches.\n");
       else
         print_formatted ("Shell mode: ! <command> runs it here; @ <path> attaches a file to the next prompt.\n");
@@ -2069,16 +1845,16 @@ ai_main (int argc, char **argv)
       else
         print_formatted ("Every command is shown for allow/edit/steer/force/refuse before execution.\n");
     }
-  if (session_resume_path != NULL)
+  if (cli_session_resume_path () != NULL)
     {
-      session_target_set (session_resume_path);
+      session_target_set (cli_session_resume_path ());
       if (resume_session (session_target ()) < 0)
         {
-          fprintf (stderr, "error: cannot read session %s: %s\n", session_resume_path, strerror (errno));
+          fprintf (stderr, "error: cannot read session %s: %s\n", cli_session_resume_path (), strerror (errno));
           return 2;
         }
     }
-  else if (session_continue)
+  else if (cli_session_continue ())
     {
       if (!session_named ())
         find_newest_session ();
@@ -2107,7 +1883,7 @@ ai_main (int argc, char **argv)
         continue;
       if (!one_shot && prompt[0] == '!')
         {
-          if (no_shell)
+          if (cli_no_shell ())
             print_formatted ("error: shell commands are disabled by --no-shell\n");
           else
             run_shell_prompt (prompt + 1);

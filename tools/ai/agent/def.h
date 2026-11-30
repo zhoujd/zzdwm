@@ -51,6 +51,7 @@ typedef unsigned long ulong;
 #define MODEL_OUTPUT_SIZE 3072
 #define MESSAGE_SIZE (512 * 1024)
 #define DEFAULT_ENDPOINT "http://127.0.0.1:8090/v1/chat/completions"
+#define VERSION "1.0"
 #define EXIT_TIMEOUT 124
 #define EXIT_CANCELLED 130
 
