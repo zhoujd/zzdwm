@@ -1824,58 +1824,66 @@ collect_attachment (const char *path)
   return 0;
 }
 
-int
-ai_main (int argc, char **argv)
+/* tty state and --ui pick plain output versus styled, and the charset heal
+   runs before the first output byte. */
+static void
+setup_terminal (void)
 {
-  static char response_storage[MAX_RESPONSE];
-  static char prompt[MAX_INITIAL_PROMPT];
-  const char *response_start = NULL;
-  struct sigaction action;
+  const char *term = getenv ("TERM");
 
-  cli_set_attachment_collector (collect_attachment);
-  if (cli_parse_arguments (argc, argv) < 0)
-    return 2;
-  {
-    const char *term = getenv ("TERM");
+  terminal_styling_set (!ui_mode && isatty (STDOUT_FILENO) && getenv ("NO_COLOR") == NULL && term != NULL && term[0] != 0
+                        && strcmp (term, "dumb") != 0);
+  /* A previously run program can leave the terminal with the DEC graphics
+     charset selected, and this run's own output would render as line
+     drawing. Restore the default state before the first byte: G0 back to
+     ASCII (ESC ( B) and selected (SI). Healthy terminals ignore this;
+     a garbled one recovers. */
+  if (!ui_mode && isatty (STDOUT_FILENO))
+    write_all (STDOUT_FILENO, "\033(B\017", 4);
+}
 
-    terminal_styling_set (!ui_mode && isatty (STDOUT_FILENO) && getenv ("NO_COLOR") == NULL && term != NULL && term[0] != 0
-                          && strcmp (term, "dumb") != 0);
-    /* A previously run program can leave the terminal with the DEC graphics
-       charset selected, and this run's own output would render as line
-       drawing. Restore the default state before the first byte: G0 back to
-       ASCII (ESC ( B) and selected (SI). Healthy terminals ignore this;
-       a garbled one recovers. */
-    if (!ui_mode && isatty (STDOUT_FILENO))
-      write_all (STDOUT_FILENO, "\033(B\017", 4);
-  }
-  editor_set_prompt_printer (print_editor_prompt);
-  editor_set_interrupt_checker (interrupt_is_pending);
-  if (configure_environment () < 0)
-    return 2;
-  session_subagent_set (subagent_depth);
+/* -C/--cwd: resolve the workspace, enter it, and tell the execution
+   module the scope every later check uses. */
+static int
+enter_workspace (void)
+{
   if (cli_workspace_directory () != NULL && realpath (cli_workspace_directory (), workspace_root) == NULL)
     {
       fprintf (stderr, "error: cannot resolve workspace directory: %s\n", strerror (errno));
-      return 2;
+      return -1;
     }
   if (cli_workspace_directory () != NULL && chdir (workspace_root) < 0)
     {
       fprintf (stderr, "error: cannot enter %s: %s\n", cli_workspace_directory (), strerror (errno));
-      return 2;
+      return -1;
     }
   run_set_workspace (cli_workspace_directory (), workspace_root);
   if (getcwd (current_directory, sizeof (current_directory)) == NULL)
     snprintf (current_directory, sizeof (current_directory), ".");
-  one_shot = cli_exec_prompt () != NULL;
-  if (one_shot)
-    {
-      Buffer initial_prompt = { prompt, sizeof (prompt), 0 };
+  return 0;
+}
 
-      if (prompt_build_one_shot (cli_exec_prompt (), &initial_prompt, attachment_paths, attachment_count,
-                                one_shot)
-            < 0)
-        return 1;
-    }
+/* -e builds its prompt before any interactive input could add to it; the
+   -f attachments parsed at startup join it here. */
+static int
+build_one_shot_prompt (char *prompt, size_t capacity)
+{
+  Buffer initial_prompt = { prompt, capacity, 0 };
+
+  if (prompt_build_one_shot (cli_exec_prompt (), &initial_prompt, attachment_paths, attachment_count,
+                            one_shot)
+      < 0)
+    return -1;
+  return 0;
+}
+
+/* Signal handling, the atexit job stop, and the cross-module callback
+   registrations: all set once, before the first request. */
+static void
+setup_runtime (void)
+{
+  struct sigaction action;
+
   hide_control_characters ();
   /* Registered after hide_control_characters, so atexit's LIFO order stops
      jobs before the terminal state is restored. */
@@ -1887,7 +1895,7 @@ ai_main (int argc, char **argv)
   sigaction (SIGINT, &action, NULL);
   sigaction (SIGTERM, &action, NULL);
   signal (SIGPIPE, SIG_IGN);
-/* The transport builds each request (and each retry) through ai.c's
+  /* The transport builds each request (and each retry) through ai.c's
      build_request and drives the terminal's live input while the request
      runs; both are registered once, here, before the first request. */
   transport_set_request_builder (build_request);
@@ -1898,62 +1906,68 @@ ai_main (int argc, char **argv)
                             ui_mode || !one_shot);
   toolcall_load_skills ();
   conversation_reset ();
-  /* Transcript persistence is opt-in: -S <name> targets .ai/<name>.jsonl,
-     --resume keeps appending to its file, and --continue picks the newest
-     saved .jsonl under .ai (the -S one when a name is given). With none of
-     them the run is ephemeral and .ai/ is never created. The target was
-     chosen by -S at parse time; --resume and --continue set it below. */
-  if (!one_shot)
-    {
-      print_formatted ("ai %s %s %s interactive AI agent\n", VERSION, BUILD_DATE, BUILD_REVISION);
-      print_formatted ("Endpoint: http://%s:%d%s\n", transport_api_host (), transport_api_port (),
-                       transport_api_path ());
-      {
-        char timeout_text[16];
+}
 
-        snprintf (timeout_text, sizeof (timeout_text), "%ds", command_timeout);
-        print_formatted ("Model: %s; API timeout: %ds; command timeout: %s; tool rounds: %d\n", model,
-                         transport_api_timeout (),
-                         command_timeout > 0 ? timeout_text : "none", max_tool_rounds);
-      }
-      print_formatted ("Workspace: %s (%s)\n", cli_workspace_directory () != NULL ? workspace_root : current_directory,
-                       cli_workspace_directory () != NULL ? "scoped" : "unrestricted");
-      if (cli_workspace_directory () != NULL && !full_access)
-        {
-          if (!landlock_enabled)
-            print_formatted ("Sandbox: lexical path filter (landlock disabled)\n");
-          else if (landlock_supported () > 0)
-            print_formatted ("Sandbox: landlock rules + lexical path filter\n");
-          else
-            print_formatted ("Sandbox: lexical path filter (landlock unavailable on this kernel)\n");
-        }
-      print_formatted ("Session: %s\n", session_target ()[0] != 0 ? session_target () : "ephemeral (-S <name> saves it)");
-    }
-  if (!one_shot)
+/* The interactive banner: identity, endpoint, sandbox, and steering
+   lines, all suppressed for -e. */
+static void
+print_startup_banner (void)
+{
+  print_formatted ("ai %s %s %s interactive AI agent\n", VERSION, BUILD_DATE, BUILD_REVISION);
+  print_formatted ("Endpoint: http://%s:%d%s\n", transport_api_host (), transport_api_port (),
+                   transport_api_path ());
+  {
+    char timeout_text[16];
+
+    snprintf (timeout_text, sizeof (timeout_text), "%ds", command_timeout);
+    print_formatted ("Model: %s; API timeout: %ds; command timeout: %s; tool rounds: %d\n", model,
+                     transport_api_timeout (),
+                     command_timeout > 0 ? timeout_text : "none", max_tool_rounds);
+  }
+  print_formatted ("Workspace: %s (%s)\n", cli_workspace_directory () != NULL ? workspace_root : current_directory,
+                   cli_workspace_directory () != NULL ? "scoped" : "unrestricted");
+  if (cli_workspace_directory () != NULL && !full_access)
     {
-      print_formatted (steering_multiline_keys_active ()
-                          ? "Multiline: C-J newline, Enter submit. /help shows commands.\n"
-                          : "Multiline input ends with an empty line. /help shows commands.\n");
-      print_formatted ("Live steering: type lines while AI requests or commands run.\n");
-      /* One line, and no taller: the TUI thoughts pane shows only the tail
-         of this banner, so an extra line here scrolls the model/timeout
-         line out of view. */
-      if (cli_no_shell ())
-        print_formatted ("Shell tools disabled by --no-shell: file tools and plan only; @ <path> still attaches.\n");
+      if (!landlock_enabled)
+        print_formatted ("Sandbox: lexical path filter (landlock disabled)\n");
+      else if (landlock_supported () > 0)
+        print_formatted ("Sandbox: landlock rules + lexical path filter\n");
       else
-        print_formatted ("Shell mode: ! <command> runs it here; @ <path> attaches a file to the next prompt.\n");
-      if (full_access)
-        print_formatted ("Full access: commands run immediately; steering is offered after each one.\n");
-      else
-        print_formatted ("Every command is shown for allow/edit/steer/force/refuse before execution.\n");
+        print_formatted ("Sandbox: lexical path filter (landlock unavailable on this kernel)\n");
     }
+  print_formatted ("Session: %s\n", session_target ()[0] != 0 ? session_target () : "ephemeral (-S <name> saves it)");
+  print_formatted (steering_multiline_keys_active ()
+                      ? "Multiline: C-J newline, Enter submit. /help shows commands.\n"
+                      : "Multiline input ends with an empty line. /help shows commands.\n");
+  print_formatted ("Live steering: type lines while AI requests or commands run.\n");
+  /* One line, and no taller: the TUI thoughts pane shows only the tail
+     of this banner, so an extra line here scrolls the model/timeout
+     line out of view. */
+  if (cli_no_shell ())
+    print_formatted ("Shell tools disabled by --no-shell: file tools and plan only; @ <path> still attaches.\n");
+  else
+    print_formatted ("Shell mode: ! <command> runs it here; @ <path> attaches a file to the next prompt.\n");
+  if (full_access)
+    print_formatted ("Full access: commands run immediately; steering is offered after each one.\n");
+  else
+    print_formatted ("Every command is shown for allow/edit/steer/force/refuse before execution.\n");
+}
+
+/* Transcript persistence is opt-in: -S <name> targets .ai/<name>.jsonl,
+   --resume keeps appending to its file, and --continue picks the newest
+   saved .jsonl under .ai (the -S one when a name is given). With none of
+   them the run is ephemeral and .ai/ is never created. The target was
+   chosen by -S at parse time; --resume and --continue set it below. */
+static int
+open_session (void)
+{
   if (cli_session_resume_path () != NULL)
     {
       session_target_set (cli_session_resume_path ());
       if (resume_session (session_target ()) < 0)
         {
           fprintf (stderr, "error: cannot read session %s: %s\n", cli_session_resume_path (), strerror (errno));
-          return 2;
+          return -1;
         }
     }
   else if (cli_session_continue ())
@@ -1971,6 +1985,35 @@ ai_main (int argc, char **argv)
                            session_named () ? session_target () : ".ai");
         }
     }
+  return 0;
+}
+
+int
+ai_main (int argc, char **argv)
+{
+  static char response_storage[MAX_RESPONSE];
+  static char prompt[MAX_INITIAL_PROMPT];
+  const char *response_start = NULL;
+
+  cli_set_attachment_collector (collect_attachment);
+  if (cli_parse_arguments (argc, argv) < 0)
+    return 2;
+  setup_terminal ();
+  editor_set_prompt_printer (print_editor_prompt);
+  editor_set_interrupt_checker (interrupt_is_pending);
+  if (configure_environment () < 0)
+    return 2;
+  session_subagent_set (subagent_depth);
+  if (enter_workspace () < 0)
+    return 2;
+  one_shot = cli_exec_prompt () != NULL;
+  if (one_shot && build_one_shot_prompt (prompt, sizeof (prompt)) < 0)
+    return 1;
+  setup_runtime ();
+  if (!one_shot)
+    print_startup_banner ();
+  if (open_session () < 0)
+    return 2;
   for (;;)
     {
       /* A signal that lands between the prompt draw and the blocking read
