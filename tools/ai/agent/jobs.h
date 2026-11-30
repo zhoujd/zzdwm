@@ -22,7 +22,11 @@
 typedef enum
 {
   JOB_RUNNING,
+  /* Stopped by job control (SIGTTIN/SIGTSTP/SIGSTOP) and still live:
+     resumable by SIGCONT, terminable by job_terminate. */
+  JOB_PAUSED,
   JOB_EXITED,
+  /* Terminal: job_terminate already escalated this one. */
   JOB_STOPPED
 } JobState;
 
@@ -45,7 +49,7 @@ typedef struct
 Job *job_by_id (int id);
 
 /* The state name exactly as the job_status and stop_job messages print
-   it: "running", "exited", or "stopped". */
+   it: "running", "paused", "exited", or "stopped". */
 const char *job_state_name (const Job *job);
 
 /* The job_status listing for a call without an id: one line per job for
@@ -61,20 +65,26 @@ int jobs_list (char *listing, size_t capacity);
 void print_jobs_status (void);
 
 /* Harvest finished job children without blocking; statuses are fresh
-   whenever the model can ask, which is whenever a round begins. */
+   whenever the model can ask, which is whenever a round begins.
+   Job-control stops and resumes are tracked too: SIGTTIN/SIGTSTP moves
+   a job to JOB_PAUSED and SIGCONT back to JOB_RUNNING, so a stopped
+   job is never invisible. */
 void reap_jobs (void);
 
-/* Terminate one job with the same escalation as command-timeout expiry:
-   SIGTERM to the process group, a grace second, then SIGKILL. Updates
-   the entry's state, exit status, and finish time. */
+/* Terminate one job: SIGCONT first so a job-control-stopped child runs
+   the SIGTERM instead of holding it pending, then SIGTERM to the process
+   group, a grace second, and SIGKILL. Updates the entry's state, exit
+   status, and finish time. */
 void job_terminate (Job *job);
 
 /* Jobs never outlive the agent silently: normal exit paths register this
    via atexit, it terminates every live job, and says how many. */
 void jobs_shutdown (void);
 
-/* Fork a run_command-style child with two changes: stdout and stderr
-   append to <log_root>/.ai/jobs/<id>.log and nobody waits. The caller
+/* Fork a run_command-style child with three changes: stdin comes from
+   /dev/null, stdout and stderr append to <log_root>/.ai/jobs/<id>.log,
+   and the child gets its own session so it never touches the agent's
+   controlling terminal; nobody waits. The caller
    owns the workspace-scope decision: log_root is the workspace root when
    scoped and the current directory otherwise, and confine is nonzero
    only when the child must be landlock-confined to log_root before exec

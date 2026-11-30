@@ -452,9 +452,11 @@ build_request (char *request, size_t capacity, size_t *length)
                                         "{\"type\":\"function\",\"function\":{"
                                         "\"name\":\"start_job\",\"description\":"
                                         "\"Start one long-running command (test suite, build) as a background job "
-                                        "and return immediately as job:N started. Output appends to the job log; "
-                                        "poll with job_status. Jobs are exempt from the command timeout and keep "
-                                        "the same approval and workspace rules as foreground commands.\","
+                                        "and return immediately as job:N started. The job runs in its own session "
+                                        "with stdin at EOF, so it never reads the agent's terminal; output "
+                                        "appends to the job log; poll with job_status. Jobs are exempt from the "
+                                        "command timeout and keep the same approval and workspace rules as "
+                                        "foreground commands.\","
                                         "\"parameters\":{\"type\":\"object\",\"properties\":{"
                                         "\"command\":{\"type\":\"string\",\"description\":"
                                         "\"The complete shell command to run in the background.\"}},"
@@ -462,15 +464,16 @@ build_request (char *request, size_t capacity, size_t *length)
                                         "{\"type\":\"function\",\"function\":{"
                                         "\"name\":\"job_status\",\"description\":"
                                         "\"Report background jobs: with no id a one-line-per-job summary, with id "
-                                        "the state, elapsed time, and the bounded tail of its log. Read-only, no "
-                                        "approval needed.\","
+                                        "the state (running, paused, exited, or stopped), elapsed time, and the "
+                                        "bounded tail of its log. Read-only, no approval needed.\","
                                         "\"parameters\":{\"type\":\"object\",\"properties\":{"
                                         "\"id\":{\"type\":\"integer\",\"description\":"
                                         "\"Job id returned by start_job; omit to list all jobs.\"}}}}},"
                                         "{\"type\":\"function\",\"function\":{"
                                         "\"name\":\"stop_job\",\"description\":"
-                                        "\"Stop one background job: SIGTERM to its process group, SIGKILL after a "
-                                        "grace second. Needs approval, like running a command.\","
+                                        "\"Stop one background job: SIGCONT first so a job-control-stopped child "
+                                        "receives the SIGTERM, then SIGTERM to its process group and SIGKILL "
+                                        "after a grace second. Needs approval, like running a command.\","
                                         "\"parameters\":{\"type\":\"object\",\"properties\":{"
                                         "\"id\":{\"type\":\"integer\",\"description\":"
                                         "\"Job id returned by start_job.\"}},"
@@ -862,6 +865,9 @@ handle_job_status (ToolCall *call, const char *scope_root, char *steer)
       print_labeled_data (label, job->command);
       if (job->state == JOB_RUNNING)
         snprintf (result, sizeof (result), "job %d: running, %lds elapsed. Log tail:", job->id, elapsed);
+      else if (job->state == JOB_PAUSED)
+        snprintf (result, sizeof (result), "job %d: paused by a job-control signal, %lds elapsed. Log tail:",
+                  job->id, elapsed);
       else
         snprintf (result, sizeof (result), "job %d: %s after %lds, exit status %d. Log tail:", job->id, state,
                   (long)(job->finished - job->started), job->exit_status);
@@ -923,7 +929,7 @@ handle_stop_job (ToolCall *call, const char *scope_root, char *steer)
         return -1;
       return 0;
     }
-  if (job->state == JOB_RUNNING)
+  if (job->state == JOB_RUNNING || job->state == JOB_PAUSED)
     {
       job_terminate (job);
       print_formatted ("[job %d stopped] status %d\n", job->id, job->exit_status);

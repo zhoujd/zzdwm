@@ -612,6 +612,58 @@ class AgentTests(unittest.TestCase):
         stop_reply = self.tool_replies(endpoint, 2)[-1]["content"]
         self.assertIn("[job 1 stopped] exit status 137", stop_reply)
 
+    def test_start_job_stdin_is_eof_not_agent_input(self):
+        # The job child reads /dev/null, not the agent's stdin: a read
+        # returns EOF at once, and the agent's own input is never stolen.
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("start_job", {"command": 'read -r v; echo "read:[$v]"'}),
+                named_tool_response("job_status", {"id": 1}),
+                text_response("done"),
+            ],
+            "go\n\n/exit\n\n",
+            full_access=True,
+            delay=0.5,
+        )
+        status_reply = self.tool_replies(endpoint, 2)[-1]["content"]
+        self.assertIn("read:[]", status_reply)
+        self.assertIn("exit status 0", status_reply)
+        self.assertIn("[bye]", result.stdout)
+
+    def test_job_status_reports_job_control_stop_as_paused(self):
+        # A job that stops itself with SIGSTOP surfaces as paused, and
+        # agent exit still cleans it up.
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("start_job", {"command": "kill -STOP $$; sleep 30"}),
+                named_tool_response("job_status", {"id": 1}),
+                text_response("done"),
+            ],
+            "go\n\n/exit\n\n",
+            full_access=True,
+            delay=0.5,
+        )
+        status_reply = self.tool_replies(endpoint, 2)[-1]["content"]
+        self.assertIn("paused by a job-control signal", status_reply)
+        self.assertIn("[job 1 paused] by signal", result.stdout)
+        self.assertIn("[1 job stopped]", result.stdout)
+
+    def test_stop_job_resumes_then_terminates_paused_job(self):
+        # stop_job SIGCONTs a job-control-stopped child before SIGTERM so
+        # it dies with 143 instead of lingering for the SIGKILL.
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("start_job", {"command": "kill -STOP $$; sleep 30"}),
+                named_tool_response("stop_job", {"id": 1}),
+                text_response("done"),
+            ],
+            "go\n\n/exit\n\n",
+            full_access=True,
+            delay=0.5,
+        )
+        stop_reply = self.tool_replies(endpoint, 2)[-1]["content"]
+        self.assertIn("[job 1 stopped] exit status 143", stop_reply)
+
     def test_agent_exit_stops_running_jobs(self):
         result, endpoint = self.run_agent(
             [
@@ -1249,6 +1301,82 @@ class AgentTests(unittest.TestCase):
         # "[live steering queued]" notice. A tty-driver echo or a
         # whole-buffer redraw would add a third copy.
         self.assertEqual(output.count(b"single echo please"), 2)
+
+    def test_start_job_detaches_from_controlling_terminal(self):
+        # The job child calls setsid(), so even when the agent itself runs
+        # on a tty, a job cannot open /dev/tty and steal the terminal.
+        endpoint = Endpoint(
+            [
+                named_tool_response(
+                    "start_job",
+                    {
+                        "command": (
+                            "if head -c 1 /dev/tty >/dev/null 2>&1; "
+                            "then echo attached-tty; else echo detached-no-tty; fi"
+                        )
+                    },
+                ),
+                named_tool_response("job_status", {"id": 1}),
+                text_response("all finished"),
+            ],
+            delay=0.5,
+        )
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE, "--full-access"],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "8",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "NO_COLOR": "1",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        os.close(slave)
+
+        def cleanup():
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=5)
+            os.close(master)
+
+        self.addCleanup(cleanup)
+
+        def read_until(marker, timeout):
+            data = b""
+            deadline = time.time() + timeout
+            while time.time() < deadline and marker not in data:
+                ready, _, _ = select.select([master], [], [], 0.05)
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                data += chunk
+            return data
+
+        output = b""
+        output += read_until(b"[You]: ", 10)
+        os.write(master, b"go\r")
+        output += read_until(b"detached-no-tty", 15)
+        output += read_until(b"all finished", 15)
+        os.write(master, b"/exit\r")
+        output += read_until(b"[bye]", 5)
+        # The command text echoes both markers, so the tool result (log
+        # tail only) is where the /dev/tty open failure shows up.
+        status_reply = self.tool_replies(endpoint, 2)[-1]["content"]
+        self.assertIn("detached-no-tty", status_reply)
+        self.assertNotIn("attached-tty", status_reply)
+        self.assertIn("exit status 0", status_reply)
+        self.assertIn(b"[bye]", output)
 
     def test_tty_multiline_cj_newline_enter_submit(self):
         endpoint = Endpoint([text_response("done")])
