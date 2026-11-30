@@ -1,0 +1,102 @@
+#ifndef AI_MSG_H
+#define AI_MSG_H
+
+#include <stddef.h>
+
+#include "def.h"
+#include "util.h"
+#include "cJSON.h"
+
+/* Roles decide what the drop window may remove: system messages stay,
+   the last user message stays (the endpoint rejects a conversation
+   without any user turn), an assistant tool call is dropped together
+   with its tool replies so no reply is left orphaned. */
+typedef enum
+{
+  ROLE_SYSTEM,
+  ROLE_USER,
+  ROLE_ASSISTANT,
+  ROLE_ASSISTANT_TOOLS,
+  ROLE_TOOL
+} MsgRole;
+
+/* One stored conversation message: the exact JSON object the endpoint
+   receives, its byte length, and the role that decides what pruning and
+   compaction may drop. */
+typedef struct
+{
+  char json[MESSAGE_SIZE];
+  size_t length;
+  MsgRole role;
+} Message;
+
+/* Append one stored message (the exact JSON object and its role). The
+   window applies its drop-oldest rule when full, and the compaction
+   trigger folds the oldest turn into the pinned summary first; a
+   message that still cannot fit returns -1. Non-system messages are
+   written to the session transcript unless a replay is running. */
+int msg_add (const char *json, size_t length, MsgRole role);
+
+/* Append a message built from role and plain-text content (the JSON
+   object is formed here with the shared encoder). system selects the
+   system role; 0 gives the user role. Returns msg_add's result. */
+int msg_add_text (const char *role, const char *content, int system);
+
+/* Window size and read access (entries stay owned by the module). */
+size_t msg_count (void);
+const Message *msg_at (size_t index);
+
+/* Drop the oldest prunable unit (system stays, the last user stays, an
+   assistant tool call drags its tool replies); a status line is printed
+   when something is dropped. */
+void msg_drop_oldest (void);
+
+/* Forget the unsent last message after a failed request: a failed
+   endpoint call leaves the prompt stored, and when nothing older can be
+   pruned the prompt is removed so the conversation stays sendable for
+   the next turn. No-op when the last message is not a user message. */
+void msg_shed_last_user (void);
+
+/* Record or clear the pinned plan (the plan tool's checklist); the
+   cleared form prints [Plan cleared], the recorded form prints
+   [Plan updated] and the checklist. */
+void msg_set_plan (const char *checklist);
+
+/* The pinned plan state, for the plan tool's result text. */
+int msg_plan_active (void);
+
+/* Record usage numbers from an endpoint response and print the final
+   [usage] summary line. */
+void msg_record_usage (const cJSON *response);
+void msg_print_usage_summary (void);
+
+/* Fold messages[start..end) into the pinned summary with one buffered
+   summarize request; a failure returns -1 and the caller falls back to
+   plain pruning, success returns the number of messages removed. */
+int msg_compact (size_t start, size_t end);
+
+/* Rate-limit bookkeeping after a successful compaction: the next
+   automatic compaction attempt waits for the usual quiet rounds. */
+void msg_note_compaction (void);
+
+/* Append the pinned summary and plan as trailing system messages to a
+   request's message array being built into `buffer` (a comma must
+   already separate them from the stored messages when the window is
+   non-empty; when it is empty no comma precedes them). Returns -1 on a
+   buffer error. */
+int msg_append_context (Buffer *buffer);
+
+/* Clear the window and the plan/summary state (a fresh conversation);
+   transcript rewrite of a compacted conversation is handled inside. */
+void msg_clear (void);
+
+/* Replay a saved session transcript into the window (skips system
+   lines, quotes undecodable bytes, applies the drop window as usual).
+   Returns 0 on success, -1 when the file cannot be read. */
+int msg_resume (const char *path);
+
+/* The model name for the internal summarize request; ai.c keeps this
+   in sync whenever the configured or switched model changes. */
+void msg_set_model (const char *name);
+
+#endif

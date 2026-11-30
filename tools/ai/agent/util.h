@@ -48,8 +48,8 @@ int buffer_append_string (Buffer *buffer, const char *data);
 
 /* Append printf-formatted text, bounded by MAX_LINE, to the buffer.
    Returns 0, or -1 on a formatting or capacity failure. */
-__attribute__ ((format (printf, 2, 3))) int
-buffer_append_formatted (Buffer *buffer, const char *format, ...);
+__attribute__ ((format (printf, 2, 3)))
+int buffer_append_formatted (Buffer *buffer, const char *format, ...);
 
 /* Byte length of the UTF-8 sequence starting at data[0], bounded by the
    remaining length: 1 for ASCII, 2 to 4 for a well-formed sequence, and 0
@@ -109,39 +109,32 @@ void print_partial_line_reset (void);
    styled by terminal_style (), and tracked in the partial-line
    flag. */
 __attribute__ ((format (printf, 1, 2)))
-void
-print_formatted (const char *format, ...);
+void print_formatted (const char *format, ...);
 
 /* Echo data text of any size with sanitize_data_text's escapes, in
    bounded pieces so a stream stays O(n). */
-int
-write_sanitized (const char *data, size_t length);
+int write_sanitized (const char *data, size_t length);
 
 /* One line of data text with the same escapes, printed through
    print_formatted so its length cap and prefix styling match the raw
    text it replaces. */
-void
-print_data_line (const char *text, size_t length);
+void print_data_line (const char *text, size_t length);
 
 /* A constant label with one data string appended on the same line: the
    combined text keeps the label's styling, and the data keeps its
    escapes. */
-void
-print_labeled_data (const char *label, const char *text);
+void print_labeled_data (const char *label, const char *text);
 
 /* Status markers must start on their own line; streamed deltas or command
    output can leave the cursor mid-line, so step below that first. */
-void
-print_line_break (void);
+void print_line_break (void);
 
 /* Print the two-line banner shown while a request runs with
    live steering active. */
-void
-live_steering_prompt (void);
+void live_steering_prompt (void);
 
 /* The terminal editor prints its prompts through this so labels keep
    their colors on redraws. */
-void
-print_editor_prompt (const char *text);
+void print_editor_prompt (const char *text);
 
 #endif

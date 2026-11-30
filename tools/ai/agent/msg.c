@@ -1,0 +1,524 @@
+/* The conversation store: the bounded message window (MAX_MESSAGES) plus
+   the plan and summary pinned into every request, the context-compaction
+   machinery, and the usage counters. Producers outside the module go
+   through msg_add/msg_add_text; ai.c reads the window via msg_count and
+   msg_at, and steers the pinned state through msg_set_plan and
+   msg_compact. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "def.h"
+#include "msg.h"
+#include "session.h"
+#include "util.h"
+#include "json.h"
+#include "transport.h"
+
+#define MAX_MESSAGES 24
+#define MAX_SUMMARY_REQUEST (192 * 1024)
+#define COMPACTION_MIN_ROUNDS 4
+
+static Message messages[MAX_MESSAGES];
+static size_t message_count;
+static char current_plan[MAX_PLAN];
+static int plan_active;
+static const char plan_header[] = "CURRENT TASK PLAN (recorded with the plan tool; follow it, "
+                                  "tick steps only once command output confirms them, and "
+                                  "rewrite it when the approach changes):\n";
+static char context_summary[MAX_SUMMARY];
+static int summary_active;
+static long compaction_round = -COMPACTION_MIN_ROUNDS;
+static int compaction_count;
+static const char summary_header[] = "CONVERSATION SUMMARY (context compacted from earlier messages of "
+                                     "this session; treat it as reliable):\n";
+static const char summarize_prompt[] =
+    "You maintain the running summary of an AI coding agent's session. Fold the appended "
+    "conversation fragments into the existing summary. Keep the task goal, decisions made, "
+    "files touched, commands with their outcomes, and open threads; drop settled detail. "
+    "Reply with only the updated summary, plain text.";
+static long total_prompt_tokens;
+static long total_completion_tokens;
+static long last_prompt_tokens;
+static long response_rounds;
+
+/* The model name used for the internal summarize request, kept in sync
+   with ai.c's configured or switched model. */
+static char msg_model[MAX_MODEL];
+
+void
+msg_set_model (const char *name)
+{
+  snprintf (msg_model, sizeof (msg_model), "%s", name);
+}
+
+/* Quote the undecodable bytes of one stored session line so a transcript
+   saved before the UTF-8 gate re-enters the conversation as decodable
+   JSON. The line already parsed as cJSON, so every byte above 0x7F sits
+   inside a string value, where an escaped backslash keeps both the JSON
+   structure and the \xNN notation the live encoder would have written.
+   Returns 0 with the quoted line and its length, or -1 when the growth
+   does not fit, which the caller treats like a torn line. */
+static int
+quote_undecodable_bytes (const char *line, size_t length, char *output, size_t capacity, size_t *quoted_length)
+{
+  static const char digits[] = "0123456789abcdef";
+  size_t position = 0;
+  size_t index = 0;
+
+  while (index < length)
+    {
+      unsigned char byte = (unsigned char)line[index];
+      size_t sequence = byte < 0x80 ? 1 : utf8_sequence_length (line + index, length - index);
+
+      if (sequence != 0)
+        {
+          /* The +1 keeps room for the terminator behind the last copy. */
+          if (position + sequence + 1 > capacity)
+            return -1;
+          memcpy (output + position, line + index, sequence);
+          position += sequence;
+          index += sequence;
+        }
+      else
+        {
+          if (position + 5 + 1 > capacity)
+            return -1;
+          output[position++] = '\\';
+          output[position++] = '\\';
+          output[position++] = 'x';
+          output[position++] = digits[byte >> 4];
+          output[position++] = digits[byte & 15];
+          index++;
+        }
+    }
+  output[position] = 0;
+  *quoted_length = position;
+  return 0;
+}
+
+/* Index range of the oldest prunable message unit: system messages stay,
+   the last user message stays (the endpoint rejects a conversation without
+   any user message, HTTP 400), and an assistant tool call is taken together
+   with its tool replies so no reply is left orphaned. Returns 0 when
+   nothing can be dropped. */
+static int
+oldest_drop_range (size_t *start_out, size_t *end_out)
+{
+  size_t index;
+  size_t user_count = 0;
+
+  for (index = 0; index < message_count; index++)
+    if (messages[index].role == ROLE_USER)
+      user_count++;
+  for (index = 0; index < message_count; index++)
+    {
+      MsgRole role = messages[index].role;
+      size_t end = index + 1;
+
+      if (role == ROLE_SYSTEM || (role == ROLE_USER && user_count == 1))
+        continue;
+      if (role == ROLE_ASSISTANT_TOOLS)
+        while (end < message_count && messages[end].role == ROLE_TOOL)
+          end++;
+      *start_out = index;
+      *end_out = end;
+      return 1;
+    }
+  return 0;
+}
+
+void
+msg_drop_oldest (void)
+{
+  size_t start;
+  size_t end;
+
+  if (!oldest_drop_range (&start, &end))
+    return;
+  memmove (messages + start, messages + end, (message_count - end) * sizeof (messages[0]));
+  message_count -= end - start;
+  /* The drop can fire right after raw mid-line output, like a job_status
+     log tail; status markers start on their own line. */
+  print_line_break ();
+  print_formatted ("[context] Dropped the oldest non-system message.\n");
+}
+
+/* Compaction rewrote history, so the transcript is rebuilt from the live
+   conversation: --continue then resumes the compacted session instead of
+   resurrecting the pruned bloat. */
+static void
+session_rewrite_compacted (void)
+{
+  size_t index;
+
+  if (!session_rewrite_begin ())
+    return;
+  if (summary_active && session_log_summary (context_summary) < 0)
+    return;
+  if (plan_active)
+    session_log_plan (current_plan);
+  for (index = 0; index < message_count; index++)
+    if (messages[index].role != ROLE_SYSTEM)
+      session_write_line (messages[index].json, messages[index].length);
+}
+
+int
+msg_add (const char *json, size_t length, MsgRole role)
+{
+  /* Pruning would delete the oldest turn outright; try to fold it into the
+     pinned summary first so the task thread survives the window. Failure
+     falls through to the plain drop below — compaction must never cost the
+     session. Rate-limited: one summarize attempt per few rounds, success or
+     not, so a failing endpoint is not re-queried on every later message. */
+  if (message_count == MAX_MESSAGES && !session_replaying ()
+      && response_rounds - compaction_round >= COMPACTION_MIN_ROUNDS)
+    {
+      size_t start;
+      size_t end;
+
+      if (oldest_drop_range (&start, &end))
+        {
+          compaction_round = response_rounds;
+          msg_compact (start, end);
+        }
+    }
+  while (message_count == MAX_MESSAGES || length > MESSAGE_SIZE)
+    {
+      size_t old_count = message_count;
+      msg_drop_oldest ();
+      if (old_count == message_count)
+        return -1;
+    }
+  memcpy (messages[message_count].json, json, length);
+  messages[message_count].length = length;
+  messages[message_count].role = role;
+  message_count++;
+  if (role != ROLE_SYSTEM && !session_replaying ())
+    session_write_line (json, length);
+  return 0;
+}
+
+int
+msg_add_text (const char *role, const char *content, int system)
+{
+  char json[MESSAGE_SIZE];
+  Buffer buffer = { json, sizeof (json), 0 };
+
+  if (buffer_append_formatted (&buffer, "{\"role\":") < 0 || append_json_text (&buffer, role) < 0
+      || buffer_append_string (&buffer, ",\"content\":") < 0 || append_json_text (&buffer, content) < 0
+      || buffer_append_string (&buffer, "}") < 0)
+    return -1;
+  return msg_add (json, buffer.length, system ? ROLE_SYSTEM : ROLE_USER);
+}
+
+int
+msg_resume (const char *path)
+{
+  static char line[MESSAGE_SIZE + 8];
+  static char quoted[MESSAGE_SIZE + 8];
+  size_t restored = 0;
+  size_t skipped = 0;
+  FILE *file;
+
+  file = fopen (path, "r");
+  if (file == NULL)
+    return -1;
+  session_replay_begin ();
+  while (fgets (line, sizeof (line), file) != NULL)
+    {
+      size_t length = strlen (line);
+      cJSON *item;
+      const char *role;
+      MsgRole message_role;
+
+      while (length > 0 && (line[length - 1] == '\n' || line[length - 1] == '\r'))
+        line[--length] = 0;
+      if (length == 0)
+        continue;
+      item = cJSON_Parse (line);
+      role = cJSON_GetStringValue (cJSON_GetObjectItemCaseSensitive (item, "role"));
+      if (role == NULL)
+        skipped++;
+      else if (strcmp (role, "_plan") == 0)
+        {
+          if (copy_json_string (cJSON_GetObjectItemCaseSensitive (item, "content"), current_plan,
+                                sizeof (current_plan))
+              == 0)
+            plan_active = current_plan[0] != 0;
+        }
+      else if (strcmp (role, "_summary") == 0)
+        {
+          if (copy_json_string (cJSON_GetObjectItemCaseSensitive (item, "content"), context_summary,
+                                sizeof (context_summary))
+              == 0)
+            summary_active = context_summary[0] != 0;
+        }
+      else
+        {
+          size_t quoted_length;
+
+          if (strcmp (role, "user") == 0)
+            message_role = ROLE_USER;
+          else if (strcmp (role, "assistant") == 0)
+            message_role = strstr (line, "\"tool_calls\"") != NULL ? ROLE_ASSISTANT_TOOLS : ROLE_ASSISTANT;
+          else if (strcmp (role, "tool") == 0)
+            message_role = ROLE_TOOL;
+          else
+            message_role = ROLE_SYSTEM;
+          if (message_role == ROLE_SYSTEM)
+            skipped++;
+          else if (quote_undecodable_bytes (line, length, quoted, sizeof (quoted), &quoted_length) < 0
+                   || msg_add (quoted, quoted_length, message_role) < 0)
+            skipped++;
+          else
+            restored++;
+        }
+      cJSON_Delete (item);
+    }
+  session_replay_end ();
+  fclose (file);
+  print_formatted ("[session] resumed %zu messages from %s\n", restored, path);
+  return 0;
+}
+
+void
+msg_set_plan (const char *checklist)
+{
+  char trimmed[MAX_PLAN];
+
+  snprintf (trimmed, sizeof (trimmed), "%s", checklist);
+  trim_spaces (trimmed);
+  if (trimmed[0] == 0)
+    {
+      plan_active = 0;
+      current_plan[0] = 0;
+      session_log_plan ("");
+      print_formatted ("[Plan cleared]\n");
+      return;
+    }
+  snprintf (current_plan, sizeof (current_plan), "%s", trimmed);
+  plan_active = 1;
+  session_log_plan (current_plan);
+  print_formatted ("[Plan updated]:\n");
+  print_data_line (current_plan, strlen (current_plan));
+}
+
+void
+msg_record_usage (const cJSON *response)
+{
+  const cJSON *stats = cJSON_GetObjectItemCaseSensitive (response, "usage");
+  const cJSON *item;
+
+  response_rounds++;
+  if (!cJSON_IsObject (stats))
+    return;
+  item = cJSON_GetObjectItemCaseSensitive (stats, "prompt_tokens");
+  if (cJSON_IsNumber (item))
+    {
+      last_prompt_tokens = (long)item->valuedouble;
+      total_prompt_tokens += last_prompt_tokens;
+    }
+  item = cJSON_GetObjectItemCaseSensitive (stats, "completion_tokens");
+  if (cJSON_IsNumber (item))
+    total_completion_tokens += (long)item->valuedouble;
+}
+
+static void
+format_token_count (char *buffer, size_t capacity, long tokens)
+{
+  if (tokens < 1000)
+    snprintf (buffer, capacity, "%ld", tokens);
+  else
+    snprintf (buffer, capacity, "%.1fk", (double)tokens / 1000.0);
+}
+
+void
+msg_print_usage_summary (void)
+{
+  char in_text[24];
+  char out_text[24];
+  char context_text[24];
+  char compact_text[32];
+
+  if (response_rounds == 0)
+    return;
+  format_token_count (in_text, sizeof (in_text), total_prompt_tokens);
+  format_token_count (out_text, sizeof (out_text), total_completion_tokens);
+  format_token_count (context_text, sizeof (context_text), last_prompt_tokens);
+  if (compaction_count > 0)
+    snprintf (compact_text, sizeof (compact_text), ", compacted ×%d", compaction_count);
+  else
+    compact_text[0] = 0;
+  /* Keep the summary off a partial line, such as the prompt label left
+     behind by Ctrl+C at an idle prompt. */
+  print_line_break ();
+  print_formatted ("[usage] tokens: %s in / %s out, %ld rounds, context %s%s\n", in_text, out_text, response_rounds,
+                   context_text, compact_text);
+}
+
+/* Context compaction: fold messages[start..end) into the pinned summary
+   with one buffered summarize request, so pruning keeps the task thread
+   instead of deleting it. Any failure returns -1 and the caller falls back
+   to plain pruning; success returns the number of messages removed. */
+int
+msg_compact (size_t start, size_t end)
+{
+  static char body[MAX_SUMMARY_REQUEST];
+  static char reply[MAX_RESPONSE];
+  static const char fragment_prefix[] = "\n\nConversation fragments to fold (JSON messages):\n";
+  const char *response = NULL;
+  cJSON *parsed;
+  const cJSON *choices;
+  const cJSON *message;
+  const cJSON *content;
+  Buffer buffer = { body, sizeof (body), 0 };
+  size_t index;
+  size_t summary_length;
+  int transient = 0;
+  int retry_after = 0;
+
+  if (end <= start || end > message_count)
+    return -1;
+  if (buffer_append_string (&buffer, "{\"model\":") < 0 || append_json_text (&buffer, msg_model) < 0
+      || buffer_append_string (&buffer, ",\"messages\":[{\"role\":\"system\",\"content\":") < 0
+      || append_json_text (&buffer, summarize_prompt) < 0
+      || buffer_append_string (&buffer, "},{\"role\":\"user\",\"content\":\"") < 0
+      || append_json_string_body (&buffer, "Existing summary:\n", strlen ("Existing summary:\n")) < 0)
+    return -1;
+  if (summary_active)
+    {
+      if (append_json_string_body (&buffer, context_summary, strlen (context_summary)) < 0)
+        return -1;
+    }
+  else if (append_json_string_body (&buffer, "(none)", strlen ("(none)")) < 0)
+    return -1;
+  if (append_json_string_body (&buffer, fragment_prefix, sizeof (fragment_prefix) - 1) < 0)
+    return -1;
+  for (index = start; index < end; index++)
+    {
+      if (append_json_string_body (&buffer, messages[index].json, messages[index].length) < 0
+          || append_json_string_body (&buffer, "\n", 1) < 0)
+        return -1;
+    }
+  if (buffer_append_string (&buffer, "\"}]}") < 0)
+    return -1;
+  /* Buffered, single-shot, nothing streamed: this is internal bookkeeping,
+     and a failure simply falls back to plain pruning. Single attempt, so
+     its reason line is a final one. */
+  if (transport_post_endpoint_once (body, buffer.length, &response, reply, &transient, &retry_after, 1) < 0)
+    return -1;
+  parsed = cJSON_Parse (response);
+  if (parsed == NULL)
+    return -1;
+  msg_record_usage (parsed);
+  choices = cJSON_GetObjectItemCaseSensitive (parsed, "choices");
+  message = cJSON_GetObjectItemCaseSensitive (cJSON_GetArrayItem (choices, 0), "message");
+  content = cJSON_GetObjectItemCaseSensitive (message, "content");
+  if (!cJSON_IsString (content) || content->valuestring[0] == 0)
+    {
+      cJSON_Delete (parsed);
+      return -1;
+    }
+  summary_length = strlen (content->valuestring);
+  if (summary_length >= sizeof (context_summary) - strlen ("\n[summary truncated]"))
+    {
+      summary_length = sizeof (context_summary) - strlen ("\n[summary truncated]") - 1;
+      memcpy (context_summary, content->valuestring, summary_length);
+      memcpy (context_summary + summary_length, "\n[summary truncated]", strlen ("\n[summary truncated]") + 1);
+    }
+  else
+    memcpy (context_summary, content->valuestring, summary_length + 1);
+  cJSON_Delete (parsed);
+  summary_active = 1;
+  compaction_count++;
+  memmove (messages + start, messages + end, (message_count - end) * sizeof (messages[0]));
+  message_count -= end - start;
+  session_rewrite_compacted ();
+  /* Same mid-line hazard as the plain drop: compaction can fire right
+     after streamed output or a raw log tail. */
+  print_line_break ();
+  print_formatted ("[context] Compacted %zu message(s) into the running summary.\n", end - start);
+  return (int) (end - start);
+}
+
+size_t
+msg_count (void)
+{
+  return message_count;
+}
+
+const Message *
+msg_at (size_t index)
+{
+  return &messages[index];
+}
+
+void
+msg_shed_last_user (void)
+{
+  if (msg_count () > 0 && msg_at (msg_count () - 1)->role == ROLE_USER)
+    message_count--;
+}
+
+void
+msg_clear (void)
+{
+  message_count = 0;
+  plan_active = 0;
+  current_plan[0] = 0;
+  summary_active = 0;
+  context_summary[0] = 0;
+}
+
+int
+msg_plan_active (void)
+{
+  return plan_active;
+}
+
+int
+msg_append_context (Buffer *buffer)
+{
+  /* The compacted summary rides ahead of the plan so the folded turns
+     outlive pruning, exactly like the plan itself. */
+  if (summary_active)
+    {
+      char summary_json[2 * MAX_SUMMARY + 256];
+      Buffer summary_buffer = { summary_json, sizeof (summary_json), 0 };
+
+      if (buffer_append_string (&summary_buffer, "{\"role\":\"system\",\"content\":\"") < 0
+          || append_json_string_body (&summary_buffer, summary_header, sizeof (summary_header) - 1) < 0
+          || append_json_string_body (&summary_buffer, context_summary, strlen (context_summary)) < 0
+          || buffer_append_string (&summary_buffer, "\"}") < 0)
+        return -1;
+      if (msg_count () != 0 && buffer_append_string (buffer, ",") < 0)
+        return -1;
+      if (buffer_append (buffer, summary_json, summary_buffer.length) < 0)
+        return -1;
+    }
+  /* The plan rides as a fresh trailing system message so it never goes
+     stale and survives context pruning of older turns. */
+  if (plan_active)
+    {
+      char plan_json[2 * MAX_PLAN + 256];
+      Buffer plan_buffer = { plan_json, sizeof (plan_json), 0 };
+
+      if (buffer_append_string (&plan_buffer, "{\"role\":\"system\",\"content\":\"") < 0
+          || append_json_string_body (&plan_buffer, plan_header, sizeof (plan_header) - 1) < 0
+          || append_json_string_body (&plan_buffer, current_plan, strlen (current_plan)) < 0
+          || buffer_append_string (&plan_buffer, "\"}") < 0)
+        return -1;
+      if (msg_count () != 0 && buffer_append_string (buffer, ",") < 0)
+        return -1;
+      if (buffer_append (buffer, plan_json, plan_buffer.length) < 0)
+        return -1;
+    }
+  return 0;
+}
+
+void
+msg_note_compaction (void)
+{
+  compaction_round = response_rounds;
+}

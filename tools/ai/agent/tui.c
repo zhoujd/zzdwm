@@ -11,7 +11,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <wchar.h>
-
 #include <ncurses.h>
 
 #include "def.h"

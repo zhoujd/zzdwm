@@ -441,6 +441,32 @@ verbatim — stripped-line sequence check against the parent commit: OK,
 the only deltas are the four renames and the new doc comments. ai.c
 renamed its 12 call sites; everything else is untouched.
 
+Second follow-up, also requested as a feature module: the message store
+moved out of ai.c into msg.c. The store has no direct cross-module users
+(everything outside ai.c already goes through registered sinks), so the
+cut takes the whole entangled cluster: messages/message_count, the
+Message struct and MsgRole enum (moved tool-side typedefs to msg.h),
+MAX_MESSAGES/MAX_SUMMARY_REQUEST/COMPACTION_MIN_ROUNDS (now msg-private;
+ai.c kept no copies), the pinned plan/summary statics, the usage
+counters, and quote_undecodable_bytes, oldest_drop_range,
+drop_oldest_message → msg_drop_oldest, session_rewrite_compacted,
+add_message → msg_add, add_text_message → msg_add_text, resume_session →
+msg_resume, record_plan → msg_set_plan, record_usage →
+msg_record_usage, print_usage_summary → msg_print_usage_summary,
+compact_messages → msg_compact. New seams: msg_count/msg_at read access,
+msg_clear (conversation_reset's state reset), msg_shed_last_user (the
+failed-request prompt shedding), msg_note_compaction (the /compact
+rate-limit stamp), msg_append_context (build_request's trailing
+summary/plan injection — the blocks moved whole), msg_set_model (msg.c
+keeps its own copy of the model name for the internal summarize
+request; ai.c syncs it in configure_environment and /model), and
+msg_plan_active (handle_plan's result text). ai.c keeps
+conversation_reset (it calls prompt_*/skills), build_request (model +
+tools JSON), add_skills_message, add_workspace_message, and the sinks.
+Moved verbatim — per-function stripped comparison against the parent
+commit: OK for all 13 functions, the only delta is msg_compact's
+`model` → msg_model read. ai.c shrank 2239 → 1766 lines.
+
 ### Phase 10 - final gates and publish
 
 - `make clean && make test` and `make test-ai` (full suite).
