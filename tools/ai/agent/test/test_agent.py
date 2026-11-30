@@ -5285,6 +5285,21 @@ class AgentTests(unittest.TestCase):
         self.assertIn("quick", result.stdout)
         self.assertEqual(len(endpoint.requests), 1)
 
+    def test_waiting_heartbeat_is_silent_under_ui_mode(self):
+        # The TUI draws its own working counter in the pane border; the
+        # backend must not interleave plain-terminal heartbeat lines into
+        # the pipe the TUI renders from.
+        result, endpoint = self.run_agent(
+            [SlowResponse(["late\n"], interval=4.5), text_response("done")],
+            "go\n\n/exit\n\n",
+            flags=["--ui"],
+            extra_env={"AI_TIMEOUT_SECONDS": "10"},
+            timeout=30,
+        )
+        self.assertNotIn("waiting for the model", result.stdout)
+        self.assertIn("late", result.stdout)
+        self.assertEqual(len(endpoint.requests), 1)
+
     def test_ai_stream_zero_sends_no_stream_flag(self):
         result, endpoint = self.run_agent(
             [text_response("plain")],

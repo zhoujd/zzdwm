@@ -1395,7 +1395,7 @@ transport_call_endpoint_threaded (const char **response_body, char *response_sto
         live_input_poll ();
         if (stream_active)
           stream_flush_output (0);
-        if (!stream_printed_content)
+        if (!stream_printed_content && !ui_mode)
           {
             long waited = (long)(time (NULL) - heartbeat_start);
 
@@ -1412,7 +1412,7 @@ transport_call_endpoint_threaded (const char **response_body, char *response_sto
           }
         usleep (100 * 1000);
       }
-    if (heartbeat_shown != 0 && !stream_printed_content)
+    if (heartbeat_shown != 0 && !stream_printed_content && !ui_mode)
       print_formatted ("\r%*s\r", (int)strlen ("[waiting for the model... 999999s] "), "");
   }
   live_input_poll ();
