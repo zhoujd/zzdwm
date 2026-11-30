@@ -32,8 +32,8 @@ OBJ := \
 	steering.o \
 	transport.o
 
-HEADERS = def.h cli.h editor.h tool.h toolcall.h skill.h msg.h landlock.h config.h util.h json.h jobs.h prompt.h run.h session.h \
-	state.h steering.h transport.h
+HEADERS = def.h cli.h editor.h tool.h toolcall.h skill.h msg.h landlock.h config.h \
+	util.h json.h jobs.h prompt.h run.h session.h state.h steering.h transport.h
 
 # Compiler, linker, and their flags. DEBUG keeps the static link and
 # the hardening flags but swaps -Os for -g -O0 and drops the link-time
