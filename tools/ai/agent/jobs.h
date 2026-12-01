@@ -82,6 +82,12 @@ void job_terminate (Job *job);
    via atexit, it terminates every live job, and says how many. */
 void jobs_shutdown (void);
 
+/* --clean: unlink every job log past runs left in either location —
+   ~/.ai/jobs and /tmp/ai-jobs-<user> — print the count, and return it.
+   Only *.log files go, so anything else kept there survives; the
+   directories stay, since the next job recreates them as needed. */
+int jobs_clean_logs (void);
+
 /* Fork a run_command-style child with three changes: stdin comes from
    /dev/null, stdout and stderr append to a job log —
    ~/.ai/jobs/<session>-<pid>.log when session names one, otherwise

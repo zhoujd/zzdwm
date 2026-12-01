@@ -7,6 +7,7 @@
 #include "cli.h"
 #include "config.h"
 #include "def.h"
+#include "jobs.h"
 #include "session.h"
 #include "state.h"
 #include "transport.h"
@@ -47,6 +48,7 @@ usage (FILE *stream)
                    "-t, --timeout <sec>  per-command timeout; 0 is unlimited\n"
                    "-e, -exec <prompt>   run one non-empty one-shot prompt\n"
                    "--init-config        write a commented ~/.ai/config template and exit\n"
+                   "--clean              remove stored job logs and exit\n"
                    "--help               show this help\n"
                    "--version            show version information\n"
                    "\n"
@@ -311,6 +313,11 @@ cli_parse_arguments (int argc, char **argv)
         {
           if (config_init () < 0)
             exit (1);
+          exit (0);
+        }
+      else if (strcmp (argv[index], "--clean") == 0)
+        {
+          jobs_clean_logs ();
           exit (0);
         }
       else

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -275,22 +276,36 @@ job_relocate_fd (int fd)
   return moved;
 }
 
+/* The /tmp job-log directory: one per user — the uid when USER is
+   unset, which splits /tmp the same way. Private to that user, since
+   /tmp is world-listable and job output is command output. */
+static void
+job_tmp_directory (char *directory, size_t capacity)
+{
+  char fallback[32];
+  const char *user = getenv ("USER");
+
+  if (user == NULL || user[0] == 0)
+    {
+      snprintf (fallback, sizeof (fallback), "%u", (unsigned) getuid ());
+      user = fallback;
+    }
+  snprintf (directory, capacity, "/tmp/ai-jobs-%s", user);
+}
+
 /* The log file for one job: a named session keeps its job logs beside
    its transcript history in ~/.ai/jobs/<name>-<pid>.log, and an unnamed
    run shares /tmp/ai-jobs-<user>/<pid>.log. The child's pid is the
    unique id — the number the paused and resume messages already print —
    so jobs of concurrent agents never collide on a name. A named session
-   without HOME lands in the /tmp form but keeps the session prefix; a
-   missing USER falls back to the uid, which splits /tmp the same way.
-   The session name is a plain filename part by the valid_session_name
-   rule, so it is used as-is. */
+   without HOME lands in the /tmp form but keeps the session prefix. The
+   session name is a plain filename part by the valid_session_name rule,
+   so it is used as-is. */
 static void
 job_log_path (char *path, size_t capacity, const char *session, pid_t worker)
 {
   char directory[PATH_MAX + 16];
-  char fallback[32];
   const char *home = getenv ("HOME");
-  const char *user = getenv ("USER");
   int named = session != NULL && session[0] != 0;
 
   if (named && home != NULL && home[0] != 0)
@@ -302,14 +317,7 @@ job_log_path (char *path, size_t capacity, const char *session, pid_t worker)
       snprintf (path, capacity, "%s/%s-%d.log", directory, session, (int) worker);
       return;
     }
-  /* Private to one user: /tmp is world-listable and job output is
-     command output, so the directory is not. */
-  if (user == NULL || user[0] == 0)
-    {
-      snprintf (fallback, sizeof (fallback), "%u", (unsigned) getuid ());
-      user = fallback;
-    }
-  snprintf (directory, sizeof (directory), "/tmp/ai-jobs-%s", user);
+  job_tmp_directory (directory, sizeof (directory));
   mkdir (directory, 0700);
   if (named)
     snprintf (path, capacity, "%s/%s-%d.log", directory, session, (int) worker);
@@ -416,4 +424,42 @@ job_spawn (const char *command, int *id_result, const char *confine_root, int co
   slot->state = JOB_RUNNING;
   *id_result = id;
   return 0;
+}
+
+int
+jobs_clean_logs (void)
+{
+  char directories[2][PATH_MAX + 16];
+  const char *home = getenv ("HOME");
+  int removed = 0;
+  int root;
+
+  directories[0][0] = 0;
+  if (home != NULL && home[0] != 0)
+    snprintf (directories[0], sizeof (directories[0]), "%s/.ai/jobs", home);
+  job_tmp_directory (directories[1], sizeof (directories[1]));
+  for (root = 0; root < 2; root++)
+    {
+      DIR *directory = opendir (directories[root]);
+      struct dirent *entry;
+
+      if (directory == NULL)
+        continue;
+      while ((entry = readdir (directory)) != NULL)
+        {
+          char path[PATH_MAX + 32];
+          size_t length = strlen (entry->d_name);
+
+          if (length < 5 || strcmp (entry->d_name + length - 4, ".log") != 0)
+            continue;
+          if (snprintf (path, sizeof (path), "%s/%s", directories[root], entry->d_name)
+              >= (int)sizeof (path))
+            continue;
+          if (unlink (path) == 0)
+            removed++;
+        }
+      closedir (directory);
+    }
+  print_formatted ("[%d job log%s cleaned]\n", removed, removed == 1 ? "" : "s");
+  return removed;
 }

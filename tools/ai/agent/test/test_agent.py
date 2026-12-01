@@ -869,6 +869,74 @@ class AgentTests(unittest.TestCase):
         with open(log_path, encoding="utf-8") as handle:
             self.assertIn("nohome-job-output", handle.read())
 
+    def run_clean(self, args, home):
+        # --clean never reaches the endpoint, so the invocation is a bare
+        # subprocess: only PATH and the optional HOME go in, matching the
+        # stripped environment job-log fallbacks are built for.
+        env = {"PATH": os.environ["PATH"]}
+        if home is not None:
+            env["HOME"] = home
+        return subprocess.run(
+            [EXECUTABLE, *args],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10,
+        )
+
+    def make_job_log_dirs(self, home):
+        # The /tmp directory is shared by every run of this uid, so sweep
+        # it first: the cleaned count the binary prints must be exactly
+        # what this test planted.
+        tmp_jobs = f"/tmp/ai-jobs-{os.getuid()}"
+        os.makedirs(tmp_jobs, exist_ok=True, mode=0o700)
+        for name in os.listdir(tmp_jobs):
+            if name.endswith(".log"):
+                os.unlink(os.path.join(tmp_jobs, name))
+        home_jobs = os.path.join(home, ".ai", "jobs")
+        os.makedirs(home_jobs)
+        return home_jobs, tmp_jobs
+
+    def test_clean_removes_job_logs_in_both_locations(self):
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        home_jobs, tmp_jobs = self.make_job_log_dirs(home)
+        for name in ("session-a-1.log", "session-b-2.log"):
+            open(os.path.join(home_jobs, name), "w").close()
+        open(os.path.join(home_jobs, "notes.txt"), "w").close()
+        open(os.path.join(tmp_jobs, "3.log"), "w").close()
+        result = self.run_clean(["--clean"], home)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stderr, "")
+        self.assertIn("[3 job logs cleaned]", result.stdout)
+        self.assertEqual(os.listdir(home_jobs), ["notes.txt"])
+        self.assertEqual(os.listdir(tmp_jobs), [])
+
+    def test_tui_clean_removes_job_logs(self):
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        home_jobs, tmp_jobs = self.make_job_log_dirs(home)
+        open(os.path.join(home_jobs, "session-a-1.log"), "w").close()
+        open(os.path.join(tmp_jobs, "2.log"), "w").close()
+        result = self.run_clean(["tui", "--clean"], home)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stderr, "")
+        self.assertIn("[2 job logs cleaned]", result.stdout)
+        self.assertEqual(os.listdir(home_jobs), [])
+        self.assertEqual(os.listdir(tmp_jobs), [])
+
+    def test_clean_without_home_sweeps_tmp_only(self):
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        home_jobs, tmp_jobs = self.make_job_log_dirs(home)
+        # No HOME in the environment, so the ~/.ai/jobs sweep is skipped
+        # entirely and the singular report covers one planted log.
+        open(os.path.join(tmp_jobs, "1.log"), "w").close()
+        result = self.run_clean(["--clean"], None)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("[1 job log cleaned]", result.stdout)
+        self.assertEqual(os.listdir(tmp_jobs), [])
+
     def test_one_shot_sends_prompt_and_exits(self):
         result, endpoint = self.run_agent(
             [tool_response("printf 'one-shot\\n'"), text_response("done")],

@@ -18,9 +18,12 @@
 #include "utf.h"
 #include "config.h"
 #include "editor.h"
+#include "jobs.h"
 #include "version.h"
 
-#define MAX_INPUT 8192
+/* Not MAX_INPUT: linux/limits.h (through jobs.h's limits.h) already
+   names the kernel type-ahead buffer that way. */
+#define MAX_INPUT_TEXT 8192
 #define MAX_LINE 4096
 #define MAX_PANE_LINES 2048
 #define MAX_SESSION_NAME 128
@@ -210,6 +213,7 @@ usage (FILE *stream)
                    "-m, --model <name>   override AI_MODEL for this run\n"
                    "-t, --timeout <sec>  per-command timeout; 0 is unlimited\n"
                    "--init-config        write a commented ~/.ai/config template and exit\n"
+                   "--clean              remove stored job logs and exit\n"
                    "--help               show this help\n"
                    "--version            show version information\n"
                    "\n"
@@ -378,6 +382,11 @@ parse_arguments (int argc, char **argv)
         {
           if (config_init () < 0)
             exit (1);
+          exit (0);
+        }
+      else if (strcmp (argv[index], "--clean") == 0)
+        {
+          jobs_clean_logs ();
           exit (0);
         }
       else
@@ -1260,7 +1269,7 @@ int
 tui_main (int argc, char **argv)
 {
   char executable_path[4096];
-  static char input_text[MAX_INPUT];
+  static char input_text[MAX_INPUT_TEXT];
   InputBuffer input = { { NULL, 0, 0, 0 }, { 0 }, 0 };
   struct sigaction action;
   const char *agent_path;
