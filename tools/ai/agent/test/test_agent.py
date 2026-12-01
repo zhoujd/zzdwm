@@ -3637,6 +3637,128 @@ class AgentTests(unittest.TestCase):
             time.sleep(0.2)
         self.assertTrue(found, f"timeout banner not shown in TUI:\n{output}")
 
+    def launch_tui(self, server):
+        # Shared TUI-in-tmux scaffold: one unused response keeps the
+        # endpoint up; every Ctrl+C test drives keys through the pane.
+        endpoint = Endpoint([text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "2",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        # -s names the session (the other TUI tests use -n, a window name,
+        # which has-session cannot match); liveness checks need the session.
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-s", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+
+        def pane_text():
+            return subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout
+
+        def session_alive():
+            return (
+                subprocess.run(
+                    ["tmux", "has-session", "-t", server],
+                    capture_output=True,
+                    timeout=5,
+                ).returncode
+                == 0
+            )
+
+        # The banner's last line is the sync point for "the TUI is up and
+        # the agent's output is flowing"; it stays visible at 24 rows.
+        deadline = time.monotonic() + 5
+        output = ""
+        while time.monotonic() < deadline:
+            output = pane_text()
+            if "Every command is shown" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("Every command is shown", output)
+        return pane_text, session_alive
+
+    def test_tui_double_ctrl_c_quits(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the double Ctrl+C quit")
+        server = f"ai-tui-ctrl-c-quit-{os.getpid()}"
+        _, session_alive = self.launch_tui(server)
+        # Back-to-back presses stay well inside the two-second window;
+        # buffered input keeps them from racing the interface.
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-c"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-c"], check=True)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and session_alive():
+            time.sleep(0.2)
+        self.assertFalse(session_alive(), "double Ctrl+C did not quit the TUI")
+
+    def test_tui_ctrl_c_pair_expires(self):
+        # Seconds apart, the presses are two firsts: the hint returns with
+        # the second press and the session lives until F1.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the Ctrl+C pair expiry")
+        server = f"ai-tui-ctrl-c-expire-{os.getpid()}"
+        pane_text, session_alive = self.launch_tui(server)
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-c"], check=True)
+        deadline = time.monotonic() + 5
+        output = ""
+        while time.monotonic() < deadline:
+            output = pane_text()
+            if "Ctrl+C again" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("Ctrl+C again", output)
+        # Three seconds exceeds the window at time() granularity; the
+        # title returns to its key hints on its own, with no key pressed.
+        # "RET submit" names the title; the banner says "Enter submit".
+        time.sleep(3)
+        deadline = time.monotonic() + 5
+        restored = ""
+        while time.monotonic() < deadline:
+            restored = pane_text()
+            if "Ctrl+C again" not in restored and "RET submit" in restored:
+                break
+            time.sleep(0.2)
+        self.assertNotIn("Ctrl+C again", restored, f"hint did not expire:\n{restored}")
+        self.assertIn("RET submit", restored, f"key hints not restored:\n{restored}")
+        # The next press is a fresh first: it hints again instead of
+        # quitting, and the session lives until F1.
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-c"], check=True)
+        deadline = time.monotonic() + 5
+        again = ""
+        while time.monotonic() < deadline:
+            again = pane_text()
+            if "Ctrl+C again" in again:
+                break
+            time.sleep(0.2)
+        self.assertIn("Ctrl+C again", again, f"second press did not hint again:\n{again}")
+        self.assertTrue(session_alive(), "an expired Ctrl+C pair quit the TUI")
+        subprocess.run(["tmux", "send-keys", "-t", server, "F1"], check=True)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and session_alive():
+            time.sleep(0.2)
+        self.assertFalse(session_alive(), "F1 did not quit the TUI")
+
     def test_tui_plan_updates_replace_previous_block(self):
         if shutil.which("tmux") is None:
             self.skipTest("tmux is required for TUI plan rendering")
@@ -3990,7 +4112,7 @@ class AgentTests(unittest.TestCase):
             text=True,
             timeout=5,
         ).stdout
-        self.assertIn("Prompt (C-J newline, RET submit)", output)
+        self.assertIn("Prompt (C-J newline, RET submit; Ctrl+C twice quits)", output)
 
     def test_tui_patch_approval_routes_and_applies(self):
         if shutil.which("tmux") is None:

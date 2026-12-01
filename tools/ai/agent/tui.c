@@ -74,6 +74,9 @@ static WINDOW *input_window;
 static int live_steering_active;
 static int ai_request_active;
 static time_t ai_request_started;
+/* The second of the first Ctrl+C; 0 while no pair is pending. It drives
+   both the quit window and the hint the input title shows meanwhile. */
+static time_t quit_press_time;
 static char jobs_status[80];
 static int terminal_height;
 static int terminal_width;
@@ -227,7 +230,7 @@ usage (FILE *stream)
                    "arrows, Home/End     move like C-P/N, C-B/F, C-A/E\n"
                    "C-J                  newline\n"
                    "Enter                submit\n"
-                   "Ctrl+C               cancel\n"
+                   "Ctrl+C               quit when pressed twice\n"
                    "\n"
                    "Environment configures AI_API_URL, AI_MODEL, AI_API_KEY or\n"
                    "OPENAI_API_KEY, AI_TIMEOUT_SECONDS and AI_COMMAND_TIMEOUT_SECONDS.\n"
@@ -457,7 +460,11 @@ draw_pane_status (PaneId pane_id, WINDOW *border, int height, int width)
 static const char *
 input_title (void)
 {
-  return input_mode == INPUT_MULTILINE ? " Prompt (C-J newline, RET submit) " : " Decision (RET submit) ";
+  if (quit_press_time != 0)
+    return input_mode == INPUT_MULTILINE ? " Prompt (Ctrl+C again within 2s quits) "
+                                         : " Decision (Ctrl+C again within 2s quits) ";
+  return input_mode == INPUT_MULTILINE ? " Prompt (C-J newline, RET submit; Ctrl+C twice quits) "
+                                       : " Decision (RET submit) ";
 }
 
 static void
@@ -1325,10 +1332,38 @@ tui_main (int argc, char **argv)
           status_second = time (NULL);
           redraw_pane_border (PANE_COMMANDS);
         }
+      /* The Ctrl+C hint outlives its two seconds: once the window closes
+         with no second press, the input title returns to the key hints
+         without waiting for the next key. */
+      if (quit_press_time != 0 && time (NULL) - quit_press_time > 2)
+        {
+          quit_press_time = 0;
+          redraw_input_title ();
+        }
       if (key == ERR)
         continue;
       if (key == KEY_F (1) || key == 17)
         break;
+      if (key == 3)
+        {
+          /* raw() delivers Ctrl+C as a key, not a signal, and SIGINT
+             would make the backend exit outright — so one press cannot
+             cancel anything. The first press announces the gesture in
+             the input title, where the hands already are; a second
+             press inside two seconds leaves the way F1 does. */
+          if (quit_press_time != 0 && time (NULL) - quit_press_time <= 2)
+            break;
+          quit_press_time = time (NULL);
+          redraw_input_title ();
+          continue;
+        }
+      /* Any other key starts the pair over: typing between two presses
+         is usage, not a quit. */
+      if (quit_press_time != 0)
+        {
+          quit_press_time = 0;
+          redraw_input_title ();
+        }
       if (key == KEY_RESIZE)
         {
           getmaxyx (stdscr, terminal_height, terminal_width);
