@@ -40,18 +40,38 @@ def read_until(fd, marker, timeout):
     return data
 
 
+def stop_and_reap(process, grace=5):
+    # Terminate and reap a spawned agent, killing it if it ignores the
+    # term, so its Popen never still claims a running child.
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
 def register_pty_cleanup(test, process, master):
     # Shared pty teardown: stop the agent, reap it, then close the
     # master. The close is best-effort because some tests close it
     # themselves before cleanup runs.
     def cleanup():
-        if process.poll() is None:
-            process.terminate()
-            process.wait(timeout=5)
+        stop_and_reap(process)
         try:
             os.close(master)
         except OSError:
             pass
+
+    test.addCleanup(cleanup)
+
+
+def register_reap_cleanup(test, process):
+    # Belt and braces for spawns the test reaps itself on the happy
+    # path: if a timeout or a failed assertion errors the test first,
+    # stop and reap here too.
+    def cleanup():
+        stop_and_reap(process)
 
     test.addCleanup(cleanup)
 
@@ -484,6 +504,7 @@ class AgentTests(unittest.TestCase):
             env=settings,
             cwd=scratch.name,
         )
+        register_reap_cleanup(self, process)
         process.stdin.write("diagnose\n\n")
         process.stdin.flush()
         time.sleep(kwargs.pop("live_delay", 0.5))
@@ -843,6 +864,7 @@ class AgentTests(unittest.TestCase):
                 "PATH": os.environ["PATH"],
             },
         )
+        register_reap_cleanup(self, process)
         process.stdin.write(b"approval collision\n")
         process.stdin.flush()
         output, _ = process.communicate(timeout=10)
@@ -2588,7 +2610,7 @@ class AgentTests(unittest.TestCase):
                     "PATH": os.environ["PATH"],
                 },
             )
-            self.addCleanup(process.kill)
+            register_reap_cleanup(self, process)
             deadline = time.monotonic() + 5
             while client is None and time.monotonic() < deadline:
                 time.sleep(0.01)
@@ -2670,6 +2692,7 @@ class AgentTests(unittest.TestCase):
                 "PATH": os.environ["PATH"],
             },
         )
+        register_reap_cleanup(self, process)
         output, _ = process.communicate(timeout=5)
         thread.join(timeout=2)
         # glibc says "Connection timed out", musl "Operation timed out".
@@ -2693,6 +2716,7 @@ class AgentTests(unittest.TestCase):
                 "PATH": os.environ["PATH"],
             },
         )
+        register_reap_cleanup(self, process)
         output, _ = process.communicate(timeout=5)
         self.assertIn("command timed out after 1 seconds", output)
         self.assertEqual(process.returncode, 124)
