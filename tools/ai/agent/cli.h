@@ -33,6 +33,7 @@ const char *cli_model_override (void);
 const char *cli_exec_prompt (void);
 int cli_timeout_override (void);
 int cli_no_shell (void);
+int cli_quiet (void);
 int cli_session_continue (void);
 const char *cli_session_resume_path (void);
 

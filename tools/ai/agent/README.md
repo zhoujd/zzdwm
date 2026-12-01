@@ -318,6 +318,14 @@ live, control bytes visible as `\xNN`; the agent keeps the last 64 KiB
 (earlier bytes are dropped and noted in
 the tool result) and returns a bounded tail to the model, so a huge `cat`
 cannot blow the context window.
+`/quiet` folds that live output on screen instead — a plain-terminal clean
+layout: while folded, each AI-run command, task, and job tail prints one
+marker line with the total bytes and exit state plus the last 512 bytes,
+realigned to a line boundary, and `/quiet` again restores the full stream.
+The fold is display-only (the model's bounded tail is unchanged), `!`
+commands you typed never fold, and `--quiet` starts the session folded —
+handy for one-shot `-e` runs whose logs should stay readable. In the TUI
+the command just names `F2`, which owns that layout.
 `/force` toggles full access while the agent is running; the startup mode
 remains the safer approval-based default. `/model <name>` switches models
 from the next request on — the conversation history stays, only the request

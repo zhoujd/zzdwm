@@ -70,14 +70,17 @@ run_shell_direct (void)
 
 /* Echo one chunk to the terminal (with control bytes visible) and keep
    its tail in the capture buffer, sliding earlier bytes out once it
-   fills. */
+   fills. Under /quiet the echo is the part that folds away: the capture
+   records every byte either way — the model's tail and the end-of-run
+   peek both come from it — but the screen skips the stream. Shell-mode
+   commands the human typed always print in full. */
 static int
 capture_chunk (const char *chunk, ssize_t received, char *output, size_t capacity, size_t *captured,
                size_t *dropped)
 {
   size_t amount = (size_t)received;
 
-  if (write_sanitized (chunk, (size_t)received) < 0)
+  if ((!print_quiet () || shell_direct) && write_sanitized (chunk, (size_t)received) < 0)
     return -1;
   /* Keep the tail: once the buffer fills, slide it so the model sees the
      end of the output, where errors usually are. A single read never
@@ -181,7 +184,7 @@ run_command (const char *command, char *output, size_t capacity, size_t *output_
   descriptor.events = POLLIN;
   steering_begin_live_input ();
   print_formatted ("[live steering active]\n");
-  print_formatted ("[command output]\n");
+  print_formatted (!print_quiet () || shell_direct ? "[command output]\n" : "[command output folded]\n");
   for (;;)
     {
       char chunk[2048];
@@ -265,6 +268,13 @@ run_command (const char *command, char *output, size_t capacity, size_t *output_
   *output_length = captured;
   *dropped_length = dropped;
   output[captured] = 0;
+  if (print_quiet () && !shell_direct)
+    {
+      char state[48];
+
+      snprintf (state, sizeof (state), "exit status %d", *exit_status);
+      print_folded_output (output, captured, dropped, state);
+    }
   return 0;
 }
 
@@ -379,7 +389,7 @@ run_task (const char *prompt, char *output, size_t capacity, size_t *output_leng
   close (pipe_fds[1]);
   descriptor.fd = pipe_fds[0];
   descriptor.events = POLLIN;
-  print_formatted ("[task output]\n");
+  print_formatted (print_quiet () ? "[task output folded]\n" : "[task output]\n");
   for (;;)
     {
       char chunk[2048];
@@ -454,6 +464,13 @@ run_task (const char *prompt, char *output, size_t capacity, size_t *output_leng
   *output_length = captured;
   *dropped_length = dropped;
   output[captured] = 0;
+  if (print_quiet ())
+    {
+      char state[48];
+
+      snprintf (state, sizeof (state), "exit status %d", *exit_status);
+      print_folded_output (output, captured, dropped, state);
+    }
   return 0;
 }
 

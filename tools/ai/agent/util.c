@@ -278,6 +278,10 @@ strip_quotes (char *text)
 static int terminal_styling;
 /* True when the last byte written to stdout left the cursor mid-line. */
 static int output_partial_line;
+/* /quiet: fold AI-run command output on screen to a tail peek plus totals.
+   Display only — the model's bounded tail is built by append_bounded_output,
+   so the conversation never sees this fold. */
+static int quiet_output;
 
 void
 terminal_styling_set (int enabled)
@@ -291,6 +295,18 @@ print_partial_line_reset (void)
   output_partial_line = 0;
 }
 
+void
+print_set_quiet (int enabled)
+{
+  quiet_output = enabled;
+}
+
+int
+print_quiet (void)
+{
+  return quiet_output;
+}
+
 static const char *
 terminal_style (const char *text)
 {
@@ -301,7 +317,8 @@ terminal_style (const char *text)
   if (strncmp (text, "error:", 6) == 0 || strncmp (text, "Error:", 6) == 0)
     return "\033[1;31m";
   if (strncmp (text, "[AI request", 12) == 0 || strncmp (text, "[live steering", 14) == 0
-      || strncmp (text, "[command", 8) == 0 || strncmp (text, "[context", 8) == 0 || strncmp (text, "[skill]", 7) == 0
+      || strncmp (text, "[command", 8) == 0 || strncmp (text, "[output folded", 14) == 0
+      || strncmp (text, "[context", 8) == 0 || strncmp (text, "[skill]", 7) == 0
       || strncmp (text, "[shell", 6) == 0
       || strncmp (text, "[job", 4) == 0
       || strncmp (text, "[Plan", 5) == 0 || strncmp (text, "[force mode", 11) == 0
@@ -379,6 +396,32 @@ print_data_line (const char *text, size_t length)
 
   sanitize_data_text (escaped, sizeof (escaped), text, length);
   print_formatted ("%s\n", escaped);
+}
+
+/* The folded peek keeps as many bytes as it keeps lines honest: big enough
+   to carry the tail of a build log, small enough that a quiet screen stays
+   a conversation. */
+#define FOLD_TAIL_BYTES 512
+
+void
+print_folded_output (const char *output, size_t length, size_t dropped, const char *state)
+{
+  size_t start = length > FOLD_TAIL_BYTES ? length - FOLD_TAIL_BYTES : 0;
+
+  /* A byte-aligned window can start mid-line and mid-character; step to
+     the next line boundary when the window holds one, so the peek reads
+     as whole lines. A single line longer than the window keeps its byte
+     cut — sanitize_data_text renders any broken lead as \xNN. */
+  if (start > 0)
+    {
+      const char *newline = memchr (output + start, '\n', length - start);
+
+      if (newline != NULL)
+        start = (size_t)(newline - output) + 1;
+    }
+  print_formatted ("[output folded: %zu bytes, %s; last bytes follow; /quiet shows all output]\n",
+                   dropped + length, state);
+  write_sanitized (output + start, length - start);
 }
 
 void

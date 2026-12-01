@@ -115,6 +115,17 @@ void print_formatted (const char *format, ...);
    bounded pieces so a stream stays O(n). */
 int write_sanitized (const char *data, size_t length);
 
+/* /quiet state: when set, AI-run command output folds on screen instead
+   of streaming (print_folded_output below). The fold is display-only —
+   the model still receives the full bounded output tail. */
+void print_set_quiet (int enabled);
+int print_quiet (void);
+
+/* Print the folded view of one command capture: a marker line with the
+   total bytes and a short caller-supplied state text (an exit status, a
+   running note), then the last captured bytes realigned to a line. */
+void print_folded_output (const char *output, size_t length, size_t dropped, const char *state);
+
 /* One line of data text with the same escapes, printed through
    print_formatted so its length cap and prefix styling match the raw
    text it replaces. */

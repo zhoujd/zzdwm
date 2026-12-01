@@ -526,6 +526,52 @@ class AgentTests(unittest.TestCase):
         self.assertIn("final answer", result.stdout)
         self.assertEqual(len(endpoint.requests), 2)
 
+    def test_quiet_folds_command_output_on_screen(self):
+        # seq 1 200 writes 692 bytes; the fold keeps the tail on screen and
+        # the full output in the model's tool result — display-only. Each
+        # slash command submits with its own empty line, like every prompt.
+        result, endpoint = self.run_agent(
+            [tool_response("seq 1 200"), text_response("done")],
+            "/quiet\n\ndiagnose\n\na\n\n\n/exit\n\n",
+        )
+        self.assertIn("[command output folded to a tail peek", result.stdout)
+        self.assertIn("[output folded: 692 bytes, exit status 0", result.stdout)
+        self.assertIn("199\n200", result.stdout)
+        self.assertNotIn("\n7\n8\n9\n", result.stdout)
+        model_content = endpoint.requests[-1]["messages"][-1]["content"]
+        self.assertIn("\n7\n8\n9\n", model_content, "the fold reached the model's tool result")
+
+    def test_quiet_flag_folds_from_the_banner_on(self):
+        result, endpoint = self.run_agent(
+            [tool_response("seq 1 200"), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            flags=["--quiet"],
+        )
+        self.assertIn("Command output folds on screen (--quiet)", result.stdout)
+        self.assertIn("[command output folded]\n", result.stdout)
+        self.assertIn("[output folded: 692 bytes, exit status 0", result.stdout)
+        self.assertNotIn("\n7\n8\n9\n", result.stdout)
+        self.assertIn("\n7\n8\n9\n", endpoint.requests[-1]["messages"][-1]["content"])
+
+    def test_quiet_toggle_restores_full_output(self):
+        result, _ = self.run_agent(
+            [tool_response("seq 1 30"), text_response("done")],
+            "/quiet\n\n/quiet\n\ndiagnose\n\na\n\n\n/exit\n\n",
+        )
+        self.assertIn("[command output shown in full]", result.stdout)
+        self.assertNotIn("[output folded", result.stdout)
+        self.assertIn("\n7\n8\n9\n", result.stdout)
+
+    def test_quiet_never_folds_shell_mode_commands(self):
+        result, _ = self.run_agent(
+            [text_response("unused")],
+            "/quiet\n\n!seq 1 30\n\n/exit\n\n",
+        )
+        self.assertIn("[command output folded to a tail peek", result.stdout)
+        self.assertIn("[shell command]: seq 1 30", result.stdout)
+        self.assertIn("\n7\n8\n9\n", result.stdout)
+        self.assertNotIn("[output folded", result.stdout)
+
     def test_force_choice_enables_full_access_at_runtime(self):
         result, endpoint = self.run_agent(
             [
@@ -3785,6 +3831,25 @@ class AgentTests(unittest.TestCase):
         while time.monotonic() < deadline and session_alive():
             time.sleep(0.2)
         self.assertFalse(session_alive(), "the second press of the pair did not quit the TUI")
+
+    def test_tui_quiet_names_the_layout_key(self):
+        # The TUI pane feed must keep streaming, so /quiet declines there
+        # and points at F2, which owns the layout.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the TUI /quiet reply")
+        server = f"ai-tui-quiet-{os.getpid()}"
+        pane_text, _ = self.launch_tui(server)
+        subprocess.run(["tmux", "send-keys", "-t", server, "/quiet"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 5
+        output = ""
+        while time.monotonic() < deadline:
+            output = pane_text()
+            if "plain-terminal feature" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("quiet is a plain-terminal feature", output, f"TUI /quiet reply missing:\n{output}")
+        self.assertIn("F2", output, f"the reply should name F2:\n{output}")
 
     def test_tui_plan_updates_replace_previous_block(self):
         if shutil.which("tmux") is None:
