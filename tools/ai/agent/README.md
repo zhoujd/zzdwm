@@ -391,7 +391,8 @@ hint.
 
 Background jobs run the long parts out of band. `start_job` launches a
 command through `/bin/sh -c` with no command timeout and appends its output
-to `<workspace>/.ai/jobs/<id>.log` (the current directory without `-C`); it
+to a log file named after the job's process id: `~/.ai/jobs/<session>-<pid>.log`
+with `-S <session>`, `/tmp/ai-jobs-$USER/<pid>.log` without one; it
 passes the same approval prompt, workspace scoping, and Landlock confinement
 as a regular command. `job_status` with an id reports how long the job has
 run — or its exit status once reaped — with a bounded tail of its log, and

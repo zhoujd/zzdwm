@@ -14,7 +14,7 @@
 
 /* -S <name>: the transcript persists to .ai/<name>.jsonl. Empty means the
    run is ephemeral — no transcript and no .ai/ directory created. */
-static char session_name[MAX_NAME];
+static char named_session[MAX_NAME];
 static char session_path[MAX_PATH];
 static FILE *session_file;
 static int session_save_failed;
@@ -24,14 +24,20 @@ static int session_subagent;
 void
 session_set_name (const char *name)
 {
-  snprintf (session_name, sizeof (session_name), "%s", name);
-  snprintf (session_path, sizeof (session_path), ".ai/%s.jsonl", session_name);
+  snprintf (named_session, sizeof (named_session), "%s", name);
+  snprintf (session_path, sizeof (session_path), ".ai/%s.jsonl", named_session);
 }
 
 int
 session_named (void)
 {
-  return session_name[0] != 0;
+  return named_session[0] != 0;
+}
+
+const char *
+session_name (void)
+{
+  return named_session;
 }
 
 void

@@ -83,15 +83,18 @@ void job_terminate (Job *job);
 void jobs_shutdown (void);
 
 /* Fork a run_command-style child with three changes: stdin comes from
-   /dev/null, stdout and stderr append to <log_root>/.ai/jobs/<id>.log,
-   and the child gets its own session so it never touches the agent's
-   controlling terminal; nobody waits. The caller
-   owns the workspace-scope decision: log_root is the workspace root when
-   scoped and the current directory otherwise, and confine is nonzero
-   only when the child must be landlock-confined to log_root before exec
-   — a scoped workspace stays the boundary even though the human approved
-   the start. Returns 0 with *id_result set, -1 on a system error, -2
-   when no slot is free. */
-int job_spawn (const char *command, int *id_result, const char *log_root, int confine);
+   /dev/null, stdout and stderr append to a job log —
+   ~/.ai/jobs/<session>-<pid>.log when session names one, otherwise
+   /tmp/ai-jobs-<user>/<pid>.log, the pid being the child's — and the
+   child gets its own session so it never touches the agent's controlling
+   terminal; nobody waits. The caller owns the workspace-scope decision:
+   confine_root is the workspace root when scoped and the current
+   directory otherwise, and confine is nonzero only when the child must
+   be landlock-confined to confine_root before exec — a scoped workspace
+   stays the boundary even though the human approved the start. session
+   is the -S name, "" when the run is unnamed. Returns 0 with *id_result
+   set, -1 on a system error, -2 when no slot is free. */
+int job_spawn (const char *command, int *id_result, const char *confine_root, int confine,
+               const char *session);
 
 #endif

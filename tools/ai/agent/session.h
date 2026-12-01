@@ -21,6 +21,10 @@ void session_set_name (const char *name);
    ephemeral. */
 int session_named (void);
 
+/* The -S name, "" when the run is unnamed. The pointer stays valid for
+   the run; the name only changes through session_set_name. */
+const char *session_name (void);
+
 /* --resume <path>: append to that explicit file instead of a .ai/ path.
    The path must be shorter than MAX_PATH (the target buffer's size) and
    is responsible for its own parent directory. */

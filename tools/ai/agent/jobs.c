@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -274,12 +275,52 @@ job_relocate_fd (int fd)
   return moved;
 }
 
-int
-job_spawn (const char *command, int *id_result, const char *log_root, int confine)
+/* The log file for one job: a named session keeps its job logs beside
+   its transcript history in ~/.ai/jobs/<name>-<pid>.log, and an unnamed
+   run shares /tmp/ai-jobs-<user>/<pid>.log. The child's pid is the
+   unique id — the number the paused and resume messages already print —
+   so jobs of concurrent agents never collide on a name. A named session
+   without HOME lands in the /tmp form but keeps the session prefix; a
+   missing USER falls back to the uid, which splits /tmp the same way.
+   The session name is a plain filename part by the valid_session_name
+   rule, so it is used as-is. */
+static void
+job_log_path (char *path, size_t capacity, const char *session, pid_t worker)
 {
-  char log_directory[PATH_MAX + 16];
-  char log_path[PATH_MAX + 32];
-  int log_fd;
+  char directory[PATH_MAX + 16];
+  char fallback[32];
+  const char *home = getenv ("HOME");
+  const char *user = getenv ("USER");
+  int named = session != NULL && session[0] != 0;
+
+  if (named && home != NULL && home[0] != 0)
+    {
+      snprintf (directory, sizeof (directory), "%s/.ai", home);
+      mkdir (directory, 0777);
+      snprintf (directory, sizeof (directory), "%s/.ai/jobs", home);
+      mkdir (directory, 0777);
+      snprintf (path, capacity, "%s/%s-%d.log", directory, session, (int) worker);
+      return;
+    }
+  /* Private to one user: /tmp is world-listable and job output is
+     command output, so the directory is not. */
+  if (user == NULL || user[0] == 0)
+    {
+      snprintf (fallback, sizeof (fallback), "%u", (unsigned) getuid ());
+      user = fallback;
+    }
+  snprintf (directory, sizeof (directory), "/tmp/ai-jobs-%s", user);
+  mkdir (directory, 0700);
+  if (named)
+    snprintf (path, capacity, "%s/%s-%d.log", directory, session, (int) worker);
+  else
+    snprintf (path, capacity, "%s/%d.log", directory, (int) worker);
+}
+
+int
+job_spawn (const char *command, int *id_result, const char *confine_root, int confine,
+           const char *session)
+{
   int null_fd;
   pid_t child;
   int id;
@@ -304,34 +345,23 @@ job_spawn (const char *command, int *id_result, const char *log_root, int confin
         return -2;
       slot = oldest_finished;
     }
-  snprintf (log_directory, sizeof (log_directory), "%s/.ai/jobs", log_root);
-  mkdir (log_root, 0777);
-  snprintf (log_path, sizeof (log_path), "%s/.ai", log_root);
-  mkdir (log_path, 0777);
-  mkdir (log_directory, 0777);
   id = ++job_sequence;
-  snprintf (log_path, sizeof (log_path), "%s/%d.log", log_directory, id);
-  log_fd = open (log_path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
-  if (log_fd < 0)
-    return -1;
   /* Opened before the landlock sandbox so the confine cannot deny it:
      the child's stdin is EOF, not the agent's input. */
   null_fd = open ("/dev/null", O_RDONLY);
   if (null_fd < 0)
-    {
-      close (log_fd);
-      return -1;
-    }
+    return -1;
   child = fork ();
   if (child < 0)
     {
-      close (log_fd);
       close (null_fd);
       return -1;
     }
   if (child == 0)
     {
       struct sigaction action;
+      char log_path[PATH_MAX + 32];
+      int log_fd;
 
       memset (&action, 0, sizeof (action));
       action.sa_handler = SIG_DFL;
@@ -342,6 +372,21 @@ job_spawn (const char *command, int *id_result, const char *log_root, int confin
          and a fresh fork is never a session or group leader, so this
          cannot fail. */
       setsid ();
+      /* The log's name is this child's pid, which exists only after the
+         fork, so the child opens the file itself — still before the
+         landlock sandbox below, so a scoped workspace cannot deny it. */
+      job_log_path (log_path, sizeof (log_path), session, getpid ());
+      log_fd = open (log_path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
+      if (log_fd < 0)
+        {
+          /* The job outlives any one log destination: the output falls
+             back to /dev/null and the human is told on the agent's
+             stderr, which this child still holds. */
+          dprintf (STDERR_FILENO, "[job] cannot open log %s: %s\n", log_path, strerror (errno));
+          log_fd = open ("/dev/null", O_WRONLY);
+          if (log_fd < 0)
+            _exit (126);
+        }
       null_fd = job_relocate_fd (null_fd);
       log_fd = job_relocate_fd (log_fd);
       dup2 (null_fd, STDIN_FILENO);
@@ -354,18 +399,19 @@ job_spawn (const char *command, int *id_result, const char *log_root, int confin
       /* Same rule as run_command children: scoped workspaces confine the
          executed tree; the human-approved start does not lift it. */
       if (confine)
-        landlock_apply (log_root);
+        landlock_apply (confine_root);
       execl ("/bin/sh", "sh", "-c", command, (char *)NULL);
       _exit (127);
     }
-  close (log_fd);
   close (null_fd);
   memset (slot, 0, sizeof (*slot));
   slot->used = 1;
   slot->id = id;
   slot->pid = child;
   snprintf (slot->command, sizeof (slot->command), "%s", command);
-  snprintf (slot->log_path, sizeof (slot->log_path), "%s", log_path);
+  /* The same computation the child ran with getpid(), so the recorded
+     path names the file the child is appending to. */
+  job_log_path (slot->log_path, sizeof (slot->log_path), session, child);
   slot->started = time (NULL);
   slot->state = JOB_RUNNING;
   *id_result = id;

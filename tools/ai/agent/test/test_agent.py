@@ -795,6 +795,80 @@ class AgentTests(unittest.TestCase):
         self.assertIn("Permission denied", status_reply)
         self.assertFalse(os.path.exists(probe), "job wrote outside the workspace despite Landlock")
 
+    def job_log_path(self, stdout):
+        for line in stdout.splitlines():
+            if line.startswith("[job 1 started] log: "):
+                return line.split("log: ", 1)[1]
+        self.fail("no job log path in agent output")
+
+    def test_start_job_log_goes_to_tmp_without_session(self):
+        # Unnamed runs keep their job logs out of the workspace entirely:
+        # /tmp/ai-jobs-<user>/, one file per job named for its pid. The
+        # test environment passes no USER, so the uid names the directory.
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("start_job", {"command": "echo tmp-job-output; sleep 30"}),
+                named_tool_response("job_status", {"id": 1}),
+                named_tool_response("stop_job", {"id": 1}),
+                text_response("done"),
+            ],
+            "watch\n\n/exit\n\n",
+            full_access=True,
+            delay=0.3,
+        )
+        self.assertIn("[job 1 started] log: /tmp/ai-jobs-", result.stdout)
+        self.assertNotIn(".ai/jobs", result.stdout)
+        log_path = self.job_log_path(result.stdout)
+        self.addCleanup(lambda: os.path.exists(log_path) and os.unlink(log_path))
+        with open(log_path, encoding="utf-8") as handle:
+            self.assertIn("tmp-job-output", handle.read())
+
+    def test_start_job_log_follows_named_session_home(self):
+        # A named session keeps its job logs with its history: under
+        # $HOME/.ai/jobs/, prefixed with the session name.
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("start_job", {"command": "echo home-job-output; sleep 30"}),
+                named_tool_response("job_status", {"id": 1}),
+                named_tool_response("stop_job", {"id": 1}),
+                text_response("done"),
+            ],
+            "watch\n\n/exit\n\n",
+            full_access=True,
+            delay=0.3,
+            extra_env={"HOME": home},
+            flags=("-S", "joblog"),
+        )
+        self.assertIn(f"[job 1 started] log: {home}/.ai/jobs/joblog-", result.stdout)
+        log_path = self.job_log_path(result.stdout)
+        with open(log_path, encoding="utf-8") as handle:
+            self.assertIn("home-job-output", handle.read())
+
+    def test_start_job_log_keeps_session_name_without_home(self):
+        # HOME can be absent (this test environment, stripped servers), so
+        # a named session's log still lands under /tmp and keeps its
+        # session prefix.
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("start_job", {"command": "echo nohome-job-output; sleep 30"}),
+                named_tool_response("job_status", {"id": 1}),
+                named_tool_response("stop_job", {"id": 1}),
+                text_response("done"),
+            ],
+            "watch\n\n/exit\n\n",
+            full_access=True,
+            delay=0.3,
+            flags=("-S", "nohome"),
+        )
+        self.assertIn("[job 1 started] log: /tmp/ai-jobs-", result.stdout)
+        self.assertIn("/nohome-", result.stdout)
+        log_path = self.job_log_path(result.stdout)
+        self.addCleanup(lambda: os.path.exists(log_path) and os.unlink(log_path))
+        with open(log_path, encoding="utf-8") as handle:
+            self.assertIn("nohome-job-output", handle.read())
+
     def test_one_shot_sends_prompt_and_exits(self):
         result, endpoint = self.run_agent(
             [tool_response("printf 'one-shot\\n'"), text_response("done")],

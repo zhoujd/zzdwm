@@ -786,7 +786,8 @@ handle_start_job (ToolCall *call, const char *scope_root, char *steer)
     {
       int spawned = job_spawn (call->command, &job_id, scope_root,
                                cli_workspace_directory () != NULL && !full_access && !run_shell_direct ()
-                                   && landlock_enabled);
+                                   && landlock_enabled,
+                               session_name ());
 
       if (spawned < 0)
         {
