@@ -37,7 +37,8 @@ Implemented behavior:
   steering.
 - Supports automatic tail-following plus `PageUp`/`PageDown` scrolling in the
   selected content pane.
-- Uses `Tab` to switch the selected content pane and `F1` to quit.
+- Uses `Tab` to switch the selected content pane and two `F1` presses within
+  two seconds to quit.
 - Supports terminal resizing with a minimum size of 60 columns by 18 rows.
 - Preserves Ctrl+C cancellation and the existing allow/edit/steer/refuse/quit
   workflow.

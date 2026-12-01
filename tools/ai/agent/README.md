@@ -39,10 +39,11 @@ a keyboard input box. Pass `-C dir` to the TUI to start in a scoped workspace,
 `-f <file>` to preload context into the first prompt, and `-m <name>` to
 override `AI_MODEL`. Streamed response text paints into the thoughts pane as
 the deltas arrive — including the still-incomplete last line — instead of
-waiting for each line to finish. Two `Ctrl+C` presses within two seconds quit
-(`F1` and `C-Q` always do); the prompt box title names the gesture and swaps
-to `Ctrl+C again within 2s quits` while a pair is pending, and any other key
-starts the pair over.
+waiting for each line to finish. Two `F1` or `Ctrl+C` presses within two
+seconds quit (`C-Q` always does, in one press); the prompt box title names
+the gesture and swaps to `F1/C-C again within 2s quits` while a pair is
+pending, and any other key starts the pair over — so a mis-hit `F1` beside
+`F2`/`F3` costs a hint, not the session.
 
 Run the same multiline editor standalone with:
 

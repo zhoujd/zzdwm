@@ -3536,7 +3536,8 @@ class AgentTests(unittest.TestCase):
             content = request["messages"][-1]["content"]
             self.assertIn('<file path="source.txt">\nattached &lt;value&gt;\n</file>', content)
             self.assertTrue(content.endswith("explain"))
-            subprocess.run(["tmux", "send-keys", "-t", server, "F1"], check=True)
+            # C-Q is the one-press exit; F1 needs a pair now.
+            subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
 
     def test_tui_workspace_scope_is_forwarded(self):
         if shutil.which("tmux") is None:
@@ -3714,7 +3715,7 @@ class AgentTests(unittest.TestCase):
 
     def test_tui_ctrl_c_pair_expires(self):
         # Seconds apart, the presses are two firsts: the hint returns with
-        # the second press and the session lives until F1.
+        # the second press and the session lives until C-Q.
         if shutil.which("tmux") is None:
             self.skipTest("tmux is required for the Ctrl+C pair expiry")
         server = f"ai-tui-ctrl-c-expire-{os.getpid()}"
@@ -3724,10 +3725,10 @@ class AgentTests(unittest.TestCase):
         output = ""
         while time.monotonic() < deadline:
             output = pane_text()
-            if "Ctrl+C again" in output:
+            if "F1/C-C again" in output:
                 break
             time.sleep(0.2)
-        self.assertIn("Ctrl+C again", output)
+        self.assertIn("F1/C-C again", output)
         # Three seconds exceeds the window at time() granularity; the
         # title returns to its key hints on its own, with no key pressed.
         # "RET submit" names the title; the banner says "Enter submit".
@@ -3736,28 +3737,54 @@ class AgentTests(unittest.TestCase):
         restored = ""
         while time.monotonic() < deadline:
             restored = pane_text()
-            if "Ctrl+C again" not in restored and "RET submit" in restored:
+            if "F1/C-C again" not in restored and "RET submit" in restored:
                 break
             time.sleep(0.2)
-        self.assertNotIn("Ctrl+C again", restored, f"hint did not expire:\n{restored}")
+        self.assertNotIn("F1/C-C again", restored, f"hint did not expire:\n{restored}")
         self.assertIn("RET submit", restored, f"key hints not restored:\n{restored}")
         # The next press is a fresh first: it hints again instead of
-        # quitting, and the session lives until F1.
+        # quitting, and the session lives until C-Q.
         subprocess.run(["tmux", "send-keys", "-t", server, "C-c"], check=True)
         deadline = time.monotonic() + 5
         again = ""
         while time.monotonic() < deadline:
             again = pane_text()
-            if "Ctrl+C again" in again:
+            if "F1/C-C again" in again:
                 break
             time.sleep(0.2)
-        self.assertIn("Ctrl+C again", again, f"second press did not hint again:\n{again}")
+        self.assertIn("F1/C-C again", again, f"second press did not hint again:\n{again}")
         self.assertTrue(session_alive(), "an expired Ctrl+C pair quit the TUI")
-        subprocess.run(["tmux", "send-keys", "-t", server, "F1"], check=True)
+        # C-Q ends the session in one press, with or without a pair pending.
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline and session_alive():
             time.sleep(0.2)
-        self.assertFalse(session_alive(), "F1 did not quit the TUI")
+        self.assertFalse(session_alive(), "C-Q did not quit the TUI")
+
+    def test_tui_f1_mis_hit_needs_a_pair(self):
+        # F1 sits beside F2/F3 on the keyboard, so one stray press must
+        # cost a hint, not the session; the second press quits.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the F1 pair quit")
+        server = f"ai-tui-f1-pair-{os.getpid()}"
+        pane_text, session_alive = self.launch_tui(server)
+        subprocess.run(["tmux", "send-keys", "-t", server, "F1"], check=True)
+        deadline = time.monotonic() + 5
+        output = ""
+        while time.monotonic() < deadline:
+            output = pane_text()
+            if "F1/C-C again" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("F1/C-C again", output, f"single F1 did not arm the hint:\n{output}")
+        self.assertTrue(session_alive(), "a single F1 quit the TUI")
+        # The hint also names C-C: a Ctrl+C completing an F1's pair quits
+        # just the same, so the pair crosses quit keys.
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-c"], check=True)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and session_alive():
+            time.sleep(0.2)
+        self.assertFalse(session_alive(), "the second press of the pair did not quit the TUI")
 
     def test_tui_plan_updates_replace_previous_block(self):
         if shutil.which("tmux") is None:
@@ -4112,7 +4139,7 @@ class AgentTests(unittest.TestCase):
             text=True,
             timeout=5,
         ).stdout
-        self.assertIn("Prompt (C-J newline, RET submit; Ctrl+C twice quits)", output)
+        self.assertIn("Prompt (C-J newline, RET submit)", output)
 
     def test_tui_patch_approval_routes_and_applies(self):
         if shutil.which("tmux") is None:
