@@ -97,6 +97,19 @@ capture_chunk (const char *chunk, ssize_t received, char *output, size_t capacit
   return 0;
 }
 
+/* Escalate a child that outlived its deadline. SIGCONT first, so a
+   job-control-stopped child actually runs the SIGTERM instead of
+   holding it pending for the SIGKILL: that burns the grace second and
+   reports 137 where 143 is the truth. */
+static void
+terminate_timed_out_child (pid_t child)
+{
+  kill (-child, SIGCONT);
+  kill (-child, SIGTERM);
+  sleep (1);
+  kill (-child, SIGKILL);
+}
+
 /* The forked child for a shell command: default signals, its own
    process group, the pipe wired to stdout and stderr, the landlock
    bounds, and then the shell itself. Never returns. */
@@ -198,7 +211,11 @@ run_command (const char *command, char *output, size_t capacity, size_t *output_
           else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
             break;
         }
-      if (waitpid (child, &status, WNOHANG) == child)
+      /* WUNTRACED and WCONTINUED make job-control stops and resumes
+         visible too; a stop or resume is not an exit, so those keep
+         waiting exactly like a live child. */
+      if (waitpid (child, &status, WNOHANG | WUNTRACED | WCONTINUED) == child
+          && !WIFSTOPPED (status) && !WIFCONTINUED (status))
         {
           /* The child is gone, but its last writes can still be buffered
              in the pipe; drain them so the captured tail keeps the true
@@ -223,9 +240,7 @@ run_command (const char *command, char *output, size_t capacity, size_t *output_
         }
       if (command_timeout > 0 && time (NULL) >= deadline)
         {
-          kill (-child, SIGTERM);
-          sleep (1);
-          kill (-child, SIGKILL);
+          terminate_timed_out_child (child);
           waitpid (child, &status, 0);
           have_status = 1;
           *timed_out = 1;
@@ -393,7 +408,11 @@ run_task (const char *prompt, char *output, size_t capacity, size_t *output_leng
           else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
             break;
         }
-      if (waitpid (child, &status, WNOHANG) == child)
+      /* WUNTRACED and WCONTINUED make job-control stops and resumes
+         visible too; a stop or resume is not an exit, so those keep
+         waiting exactly like a live child. */
+      if (waitpid (child, &status, WNOHANG | WUNTRACED | WCONTINUED) == child
+          && !WIFSTOPPED (status) && !WIFCONTINUED (status))
         {
           /* Drain buffered last writes, like run_command's reaped pipe. */
           int rounds = 256;
@@ -413,9 +432,7 @@ run_task (const char *prompt, char *output, size_t capacity, size_t *output_leng
         }
       if (command_timeout > 0 && time (NULL) >= deadline)
         {
-          kill (-child, SIGTERM);
-          sleep (1);
-          kill (-child, SIGKILL);
+          terminate_timed_out_child (child);
           waitpid (child, &status, 0);
           have_status = 1;
           *timed_out = 1;

@@ -68,9 +68,9 @@ jobs_list (char *listing, size_t capacity)
           }
         else if (jobs[index].state == JOB_PAUSED)
           {
-            if (buffer_append_formatted (&summary, "%sjob %d: paused after %lds: %s",
+            if (buffer_append_formatted (&summary, "%sjob %d: paused after %lds, pid %d: %s",
                                          printed == 1 ? "" : "\n", jobs[index].id, elapsed,
-                                         jobs[index].command)
+                                         jobs[index].pid, jobs[index].command)
                 < 0)
               break;
           }
@@ -116,6 +116,39 @@ print_jobs_status (void)
     print_formatted ("[jobs] none\n");
 }
 
+/* Decode a wait status into the job's exit-status convention — the
+   child's exit code, 128+signal for a signal death — and stamp the
+   finish time; 1 covers a status that reported neither, so a stale
+   value never survives. The caller picks the resulting state. */
+static void
+job_record_exit (Job *job, int status)
+{
+  if (WIFEXITED (status))
+    job->exit_status = WEXITSTATUS (status);
+  else if (WIFSIGNALED (status))
+    job->exit_status = 128 + WTERMSIG (status);
+  else
+    job->exit_status = 1;
+  job->finished = time (NULL);
+}
+
+/* Every job event prints one labeled-data line the same way: the event
+   in brackets, its detail (when there is one), the elapsed seconds,
+   then the command. */
+static void
+job_announce (const Job *job, const char *event, const char *detail)
+{
+  char label[80];
+
+  if (detail != NULL)
+    snprintf (label, sizeof (label), "[job %d %s] %s after %lds: ", job->id, event, detail,
+              (long)(time (NULL) - job->started));
+  else
+    snprintf (label, sizeof (label), "[job %d %s] after %lds: ", job->id, event,
+              (long)(time (NULL) - job->started));
+  print_labeled_data (label, job->command);
+}
+
 void
 reap_jobs (void)
 {
@@ -137,52 +170,43 @@ reap_jobs (void)
         continue;
       if (WIFSTOPPED (status))
         {
-          jobs[index].state = JOB_PAUSED;
-          {
-            char label[80];
+          char detail[24];
 
-            snprintf (label, sizeof (label), "[job %d paused] by signal %d after %lds: ",
-                      jobs[index].id, WSTOPSIG (status),
-                      (long)(time (NULL) - jobs[index].started));
-            print_labeled_data (label, jobs[index].command);
-          }
+          jobs[index].state = JOB_PAUSED;
+          snprintf (detail, sizeof (detail), "by signal %d", WSTOPSIG (status));
+          job_announce (&jobs[index], "paused", detail);
           changed = 1;
         }
       else if (WIFCONTINUED (status))
         {
           jobs[index].state = JOB_RUNNING;
-          {
-            char label[80];
-
-            snprintf (label, sizeof (label), "[job %d resumed] after %lds: ", jobs[index].id,
-                      (long)(time (NULL) - jobs[index].started));
-            print_labeled_data (label, jobs[index].command);
-          }
+          job_announce (&jobs[index], "resumed", NULL);
           changed = 1;
         }
       else
         {
-          if (WIFEXITED (status))
-            jobs[index].exit_status = WEXITSTATUS (status);
-          else if (WIFSIGNALED (status))
-            jobs[index].exit_status = 128 + WTERMSIG (status);
-          else
-            jobs[index].exit_status = 1;
-          jobs[index].finished = time (NULL);
-          jobs[index].state = JOB_EXITED;
-          {
-            char label[80];
+          char detail[24];
 
-            snprintf (label, sizeof (label), "[job %d exited] status %d after %lds: ",
-                      jobs[index].id, jobs[index].exit_status,
-                      (long)(jobs[index].finished - jobs[index].started));
-            print_labeled_data (label, jobs[index].command);
-          }
+          job_record_exit (&jobs[index], status);
+          jobs[index].state = JOB_EXITED;
+          snprintf (detail, sizeof (detail), "status %d", jobs[index].exit_status);
+          job_announce (&jobs[index], "exited", detail);
           changed = 1;
         }
     }
   if (changed)
     print_jobs_status ();
+}
+
+/* Signal a job's process group, which every member sees; the direct
+   fallback covers only the instant before the child's setsid() gives it
+   a group of its own, so a group-holding child is never signaled
+   twice. */
+static void
+job_signal (pid_t pid, int number)
+{
+  if (kill (-pid, number) < 0 && errno == ESRCH)
+    kill (pid, number);
 }
 
 void
@@ -194,12 +218,9 @@ job_terminate (Job *job)
   /* SIGCONT first so a job-control-stopped child actually runs the
      SIGTERM: a stopped process holds SIGTERM pending and only SIGKILL
      gets through, which burns the grace second and reports 137 instead
-     of 143. The direct kill alongside the group kill covers the instant
-     before the child's setsid() gives it a group of its own. */
-  kill (-job->pid, SIGCONT);
-  kill (job->pid, SIGCONT);
-  kill (-job->pid, SIGTERM);
-  kill (job->pid, SIGTERM);
+     of 143. */
+  job_signal (job->pid, SIGCONT);
+  job_signal (job->pid, SIGTERM);
   while (time (NULL) < deadline)
     {
       if (waitpid (job->pid, &status, WNOHANG | WUNTRACED | WCONTINUED) == job->pid)
@@ -210,16 +231,11 @@ job_terminate (Job *job)
         }
       usleep (50000);
     }
-  kill (-job->pid, SIGKILL);
-  kill (job->pid, SIGKILL);
+  job_signal (job->pid, SIGKILL);
   while (waitpid (job->pid, &status, 0) < 0 && errno == EINTR)
     ;
 finished:
-  if (WIFEXITED (status))
-    job->exit_status = WEXITSTATUS (status);
-  else if (WIFSIGNALED (status))
-    job->exit_status = 128 + WTERMSIG (status);
-  job->finished = time (NULL);
+  job_record_exit (job, status);
   job->state = JOB_STOPPED;
 }
 
@@ -238,6 +254,24 @@ jobs_shutdown (void)
       }
   if (stopped > 0)
     print_formatted ("[%d job%s stopped]\n", stopped, stopped == 1 ? "" : "s");
+}
+
+/* Lift a descriptor past 0-2 before the wiring dup2s: an agent started
+   with its standard descriptors closed gets low open() results, and
+   then one dup2's target is another's source, leaving the job with
+   /dev/null where its log belonged. */
+static int
+job_relocate_fd (int fd)
+{
+  int moved;
+
+  if (fd > STDERR_FILENO)
+    return fd;
+  moved = fcntl (fd, F_DUPFD, STDERR_FILENO + 1);
+  if (moved < 0)
+    return fd;
+  close (fd);
+  return moved;
 }
 
 int
@@ -308,6 +342,8 @@ job_spawn (const char *command, int *id_result, const char *log_root, int confin
          and a fresh fork is never a session or group leader, so this
          cannot fail. */
       setsid ();
+      null_fd = job_relocate_fd (null_fd);
+      log_fd = job_relocate_fd (log_fd);
       dup2 (null_fd, STDIN_FILENO);
       dup2 (log_fd, STDOUT_FILENO);
       dup2 (log_fd, STDERR_FILENO);

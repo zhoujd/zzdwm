@@ -866,8 +866,10 @@ handle_job_status (ToolCall *call, const char *scope_root, char *steer)
       if (job->state == JOB_RUNNING)
         snprintf (result, sizeof (result), "job %d: running, %lds elapsed. Log tail:", job->id, elapsed);
       else if (job->state == JOB_PAUSED)
-        snprintf (result, sizeof (result), "job %d: paused by a job-control signal, %lds elapsed. Log tail:",
-                  job->id, elapsed);
+        snprintf (result, sizeof (result),
+                  "job %d: paused by a job-control signal, %lds elapsed, pid %d. "
+                  "Resume with kill -CONT %d, or stop_job %d ends it. Log tail:",
+                  job->id, elapsed, job->pid, job->pid, job->id);
       else
         snprintf (result, sizeof (result), "job %d: %s after %lds, exit status %d. Log tail:", job->id, state,
                   (long)(job->finished - job->started), job->exit_status);

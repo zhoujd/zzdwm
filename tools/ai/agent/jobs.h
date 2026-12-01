@@ -23,7 +23,8 @@ typedef enum
 {
   JOB_RUNNING,
   /* Stopped by job control (SIGTTIN/SIGTSTP/SIGSTOP) and still live:
-     resumable by SIGCONT, terminable by job_terminate. */
+     resumable by SIGCONT — job_status names the pid so the model can
+     run kill -CONT itself — and terminable by job_terminate. */
   JOB_PAUSED,
   JOB_EXITED,
   /* Terminal: job_terminate already escalated this one. */

@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 import pty
@@ -8,6 +9,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 import unittest
@@ -16,6 +18,50 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXECUTABLE = os.path.join(ROOT, "ai")
 TUI_EXECUTABLE = EXECUTABLE
+
+
+def read_until(fd, marker, timeout):
+    # Shared pty poller: accumulate output from the master side until
+    # the marker shows up or the deadline passes; an OSError or EOF (the
+    # agent exited) ends the wait early.
+    data = b""
+    deadline = time.time() + timeout
+    while time.time() < deadline and marker not in data:
+        ready, _, _ = select.select([fd], [], [], 0.05)
+        if not ready:
+            continue
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        data += chunk
+    return data
+
+
+def register_pty_cleanup(test, process, master):
+    # Shared pty teardown: stop the agent, reap it, then close the
+    # master. The close is best-effort because some tests close it
+    # themselves before cleanup runs.
+    def cleanup():
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+        try:
+            os.close(master)
+        except OSError:
+            pass
+
+    test.addCleanup(cleanup)
+
+
+def claim_pty_controlling_terminal():
+    # Run the agent with the pty as its real controlling terminal:
+    # setsid first (TIOCSCTTY only works in a session without one), then
+    # claim fd 0, which Popen has already dup2'd the slave onto.
+    os.setsid()
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
 
 class ProgressTestResult(unittest.TextTestResult):
@@ -125,26 +171,33 @@ class Endpoint:
             except (ValueError, IndexError):
                 return
             time.sleep(self.delay)
-            if isinstance(response, bytes):
-                client.sendall(response)
-                return
-            if isinstance(response, SlowResponse):
-                response.send(client)
-                return
-            payload = json.dumps(response, separators=(",", ":")).encode()
-            client.sendall(
-                b"HTTP/1.1 200 OK\r\n"
-                b"Content-Type: application/json\r\n"
-                b"Transfer-Encoding: chunked\r\n"
-                b"Connection: close\r\n\r\n"
-            )
-            client.sendall(
-                f"{len(payload):x}".encode()
-                + b"\r\n"
-                + payload
-                + b"\r\n0\r\n\r\n"
-            )
-            client.shutdown(socket.SHUT_WR)
+            try:
+                if isinstance(response, bytes):
+                    client.sendall(response)
+                    return
+                if isinstance(response, SlowResponse):
+                    response.send(client)
+                    return
+                payload = json.dumps(response, separators=(",", ":")).encode()
+                client.sendall(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Transfer-Encoding: chunked\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                client.sendall(
+                    f"{len(payload):x}".encode()
+                    + b"\r\n"
+                    + payload
+                    + b"\r\n0\r\n\r\n"
+                )
+                client.shutdown(socket.SHUT_WR)
+            except (BrokenPipeError, ConnectionResetError):
+                # A slow reply can outlive the agent's patience: the
+                # timeout and heartbeat tests make the client hang up
+                # mid-trickle on purpose, so a dead-socket send is an
+                # expected way for the reply to end, not an error.
+                pass
 
 
 def tool_response(command, call_id="call-1", name="run_terminal_command"):
@@ -1261,40 +1314,18 @@ class AgentTests(unittest.TestCase):
         )
         os.close(slave)
 
-        def cleanup():
-            if process.poll() is None:
-                process.terminate()
-                process.wait(timeout=5)
-            os.close(master)
-
-        self.addCleanup(cleanup)
-
-        def read_until(marker, timeout):
-            data = b""
-            deadline = time.time() + timeout
-            while time.time() < deadline and marker not in data:
-                ready, _, _ = select.select([master], [], [], 0.05)
-                if not ready:
-                    continue
-                try:
-                    chunk = os.read(master, 4096)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                data += chunk
-            return data
+        register_pty_cleanup(self, process, master)
 
         output = b""
-        output += read_until(b"[You]: ", 10)
+        output += read_until(master, b"[You]: ", 10)
         os.write(master, b"diagnose\r")
-        output += read_until(b"[live steering active]", 10)
+        output += read_until(master, b"[live steering active]", 10)
         os.write(master, b"single echo please\n")
-        output += read_until(b"single echo please", 5)
+        output += read_until(master, b"single echo please", 5)
         os.write(master, b"\n")
-        output += read_until(b"[live steering queued]", 10)
+        output += read_until(master, b"[live steering queued]", 10)
         os.write(master, b"/exit\r")
-        output += read_until(b"[bye]", 5)
+        output += read_until(master, b"[bye]", 5)
         self.assertIn(b"[AI Response]", output)
         self.assertIn(b"done", output)
         # Exactly two renderings: the agent's own character echo and the
@@ -1303,8 +1334,12 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(output.count(b"single echo please"), 2)
 
     def test_start_job_detaches_from_controlling_terminal(self):
-        # The job child calls setsid(), so even when the agent itself runs
-        # on a tty, a job cannot open /dev/tty and steal the terminal.
+        # The job child calls setsid(), so even when the agent itself owns
+        # a controlling terminal, a job cannot open /dev/tty and steal it.
+        # The preexec_fn hands the agent the pty as a real controlling
+        # terminal; without that, a headless run has no ctty anywhere and
+        # /dev/tty fails for every child, so the test could not tell a
+        # detached job from an agent that never had a tty.
         endpoint = Endpoint(
             [
                 named_tool_response(
@@ -1336,40 +1371,19 @@ class AgentTests(unittest.TestCase):
                 "NO_COLOR": "1",
                 "PATH": os.environ["PATH"],
             },
+            preexec_fn=claim_pty_controlling_terminal,
         )
         os.close(slave)
 
-        def cleanup():
-            if process.poll() is None:
-                process.terminate()
-                process.wait(timeout=5)
-            os.close(master)
-
-        self.addCleanup(cleanup)
-
-        def read_until(marker, timeout):
-            data = b""
-            deadline = time.time() + timeout
-            while time.time() < deadline and marker not in data:
-                ready, _, _ = select.select([master], [], [], 0.05)
-                if not ready:
-                    continue
-                try:
-                    chunk = os.read(master, 4096)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                data += chunk
-            return data
+        register_pty_cleanup(self, process, master)
 
         output = b""
-        output += read_until(b"[You]: ", 10)
+        output += read_until(master, b"[You]: ", 10)
         os.write(master, b"go\r")
-        output += read_until(b"detached-no-tty", 15)
-        output += read_until(b"all finished", 15)
+        output += read_until(master, b"detached-no-tty", 15)
+        output += read_until(master, b"all finished", 15)
         os.write(master, b"/exit\r")
-        output += read_until(b"[bye]", 5)
+        output += read_until(master, b"[bye]", 5)
         # The command text echoes both markers, so the tool result (log
         # tail only) is where the /dev/tty open failure shows up.
         status_reply = self.tool_replies(endpoint, 2)[-1]["content"]
@@ -1398,41 +1412,19 @@ class AgentTests(unittest.TestCase):
         )
         os.close(slave)
 
-        def cleanup():
-            if process.poll() is None:
-                process.terminate()
-                process.wait(timeout=5)
-            os.close(master)
+        register_pty_cleanup(self, process, master)
 
-        self.addCleanup(cleanup)
-
-        def read_until(marker, timeout):
-            data = b""
-            deadline = time.time() + timeout
-            while time.time() < deadline and marker not in data:
-                ready, _, _ = select.select([master], [], [], 0.05)
-                if not ready:
-                    continue
-                try:
-                    chunk = os.read(master, 4096)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                data += chunk
-            return data
-
-        output = read_until(b"[You]: ", 10)
+        output = read_until(master, b"[You]: ", 10)
         self.assertIn(b"Multiline: C-J newline, Enter submit", output)
         self.assertNotIn(b"Multiline input ends with an empty line", output)
         os.write(master, b"first line")
         os.write(master, b"\n")
-        output += read_until(b"[...]: ", 5)
+        output += read_until(master, b"[...]: ", 5)
         os.write(master, b"second line")
         os.write(master, b"\r")
-        output += read_until(b"[AI Response]", 10)
+        output += read_until(master, b"[AI Response]", 10)
         os.write(master, b"/exit\r")
-        output += read_until(b"[bye]", 5)
+        output += read_until(master, b"[bye]", 5)
         self.assertIn(b"second line", output)
         messages = endpoint.requests[0]["messages"]
         user = next(m for m in messages if m["role"] == "user")
@@ -1458,38 +1450,16 @@ class AgentTests(unittest.TestCase):
         )
         os.close(slave)
 
-        def cleanup():
-            if process.poll() is None:
-                process.terminate()
-                process.wait(timeout=5)
-            os.close(master)
+        register_pty_cleanup(self, process, master)
 
-        self.addCleanup(cleanup)
-
-        def read_until(marker, timeout):
-            data = b""
-            deadline = time.time() + timeout
-            while time.time() < deadline and marker not in data:
-                ready, _, _ = select.select([master], [], [], 0.05)
-                if not ready:
-                    continue
-                try:
-                    chunk = os.read(master, 4096)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                data += chunk
-            return data
-
-        output = read_until(b"[You]: ", 10)
+        output = read_until(master, b"[You]: ", 10)
         os.write(master, "你好".encode())
-        output += read_until("你好".encode(), 5)
+        output += read_until(master, "你好".encode(), 5)
         os.write(master, b"\x7f")
         os.write(master, b"\r")
-        output += read_until(b"[AI Response]", 10)
+        output += read_until(master, b"[AI Response]", 10)
         os.write(master, b"/exit\r")
-        read_until(b"[bye]", 5)
+        read_until(master, b"[bye]", 5)
         messages = endpoint.requests[0]["messages"]
         user = next(m for m in messages if m["role"] == "user")
         self.assertEqual(user["content"], "你")
@@ -1505,41 +1475,16 @@ class AgentTests(unittest.TestCase):
         )
         os.close(slave)
 
-        def cleanup():
-            if process.poll() is None:
-                process.terminate()
-                process.wait(timeout=5)
-            try:
-                os.close(master)
-            except OSError:
-                pass
+        register_pty_cleanup(self, process, master)
 
-        self.addCleanup(cleanup)
-
-        def read_until(marker, timeout):
-            data = b""
-            deadline = time.time() + timeout
-            while time.time() < deadline and marker not in data:
-                ready, _, _ = select.select([master], [], [], 0.05)
-                if not ready:
-                    continue
-                try:
-                    chunk = os.read(master, 4096)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                data += chunk
-            return data
-
-        output = read_until(b"[Edit]: ", 10)
+        output = read_until(master, b"[Edit]: ", 10)
         os.write(master, "你好".encode())
-        output += read_until("你好".encode(), 5)
+        output += read_until(master, "你好".encode(), 5)
         os.write(master, b"\x7f")
         os.write(master, b"\r")
         deadline = time.time() + 5
         while time.time() < deadline:
-            chunk = read_until(b"\n", 0.2)
+            chunk = read_until(master, b"\n", 0.2)
             output += chunk
             if process.poll() is not None and not chunk:
                 break
@@ -1558,36 +1503,11 @@ class AgentTests(unittest.TestCase):
         )
         os.close(slave)
 
-        def cleanup():
-            if process.poll() is None:
-                process.terminate()
-                process.wait(timeout=5)
-            try:
-                os.close(master)
-            except OSError:
-                pass
+        register_pty_cleanup(self, process, master)
 
-        self.addCleanup(cleanup)
-
-        def read_until(marker, timeout):
-            data = b""
-            deadline = time.time() + timeout
-            while time.time() < deadline and marker not in data:
-                ready, _, _ = select.select([master], [], [], 0.05)
-                if not ready:
-                    continue
-                try:
-                    chunk = os.read(master, 4096)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                data += chunk
-            return data
-
-        output = read_until(b"[Edit]: ", 10)
+        output = read_until(master, b"[Edit]: ", 10)
         os.write(master, b"ab")
-        output += read_until(b"ab", 5)
+        output += read_until(master, b"ab", 5)
         os.write(master, b"\x1b[D")   # Left: cursor between "a" and "b"
         os.write(master, b"X")        # "aXb"
         os.write(master, b"\x1b[H")   # Home: cursor at line start
@@ -1600,7 +1520,7 @@ class AgentTests(unittest.TestCase):
         os.write(master, b"\r")
         deadline = time.time() + 5
         while time.time() < deadline:
-            chunk = read_until(b"\n", 0.2)
+            chunk = read_until(master, b"\n", 0.2)
             output += chunk
             if process.poll() is not None and not chunk:
                 break
@@ -1618,47 +1538,22 @@ class AgentTests(unittest.TestCase):
         )
         os.close(slave)
 
-        def cleanup():
-            if process.poll() is None:
-                process.terminate()
-                process.wait(timeout=5)
-            try:
-                os.close(master)
-            except OSError:
-                pass
+        register_pty_cleanup(self, process, master)
 
-        self.addCleanup(cleanup)
-
-        def read_until(marker, timeout):
-            data = b""
-            deadline = time.time() + timeout
-            while time.time() < deadline and marker not in data:
-                ready, _, _ = select.select([master], [], [], 0.05)
-                if not ready:
-                    continue
-                try:
-                    chunk = os.read(master, 4096)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                data += chunk
-            return data
-
-        output = read_until(b"[Edit]: ", 10)
+        output = read_until(master, b"[Edit]: ", 10)
         os.write(master, b"one")
-        output += read_until(b"one", 5)
+        output += read_until(master, b"one", 5)
         os.write(master, b"\n")
-        output += read_until(b"[....]: ", 5)
+        output += read_until(master, b"[....]: ", 5)
         os.write(master, b"two")
-        output += read_until(b"two", 5)
+        output += read_until(master, b"two", 5)
         os.write(master, b"\x1b[A")  # Up: cursor to the end of "one"
         os.write(master, b"\x1bOD")  # Left (SS3 form): cursor after "on"
         os.write(master, b"!")
         os.write(master, b"\r")
         deadline = time.time() + 5
         while time.time() < deadline:
-            chunk = read_until(b"\n", 0.2)
+            chunk = read_until(master, b"\n", 0.2)
             output += chunk
             if process.poll() is not None and not chunk:
                 break
@@ -1679,23 +1574,7 @@ class AgentTests(unittest.TestCase):
         os.close(slave)
         self.addCleanup(process.wait, timeout=5)
 
-        def read_until(marker, timeout):
-            data = b""
-            deadline = time.time() + timeout
-            while time.time() < deadline and marker not in data:
-                ready, _, _ = select.select([master], [], [], 0.05)
-                if not ready:
-                    continue
-                try:
-                    chunk = os.read(master, 4096)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                data += chunk
-            return data
-
-        read_until(b"[Edit]: ", 10)
+        read_until(master, b"[Edit]: ", 10)
         os.close(master)
         self.assertEqual(process.wait(timeout=5), 130)
 
@@ -1742,37 +1621,15 @@ class AgentTests(unittest.TestCase):
         )
         os.close(slave)
 
-        def cleanup():
-            if process.poll() is None:
-                process.terminate()
-                process.wait(timeout=5)
-            os.close(master)
+        register_pty_cleanup(self, process, master)
 
-        self.addCleanup(cleanup)
-
-        def read_until(marker, timeout):
-            data = b""
-            deadline = time.time() + timeout
-            while time.time() < deadline and marker not in data:
-                ready, _, _ = select.select([master], [], [], 0.05)
-                if not ready:
-                    continue
-                try:
-                    chunk = os.read(master, 4096)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                data += chunk
-            return data
-
-        output = read_until(b"[You]: ", 10)
+        output = read_until(master, b"[You]: ", 10)
         self.assertIn(b"\x1b[1;32m", output)
         os.write(master, b"hi\r")
-        output += read_until(b"[AI Response]", 10)
+        output += read_until(master, b"[AI Response]", 10)
         self.assertIn(b"\x1b[1;36m", output)
         os.write(master, b"/exit\r")
-        read_until(b"[bye]", 5)
+        read_until(master, b"[bye]", 5)
 
     def test_tty_decision_prompts_take_answers_on_the_prompt_line(self):
         endpoint = Endpoint([tool_response("true"), text_response("done")])
@@ -1794,37 +1651,15 @@ class AgentTests(unittest.TestCase):
         )
         os.close(slave)
 
-        def cleanup():
-            if process.poll() is None:
-                process.terminate()
-                process.wait(timeout=5)
-            os.close(master)
+        register_pty_cleanup(self, process, master)
 
-        self.addCleanup(cleanup)
-
-        def read_until(marker, timeout):
-            data = b""
-            deadline = time.time() + timeout
-            while time.time() < deadline and marker not in data:
-                ready, _, _ = select.select([master], [], [], 0.05)
-                if not ready:
-                    continue
-                try:
-                    chunk = os.read(master, 4096)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                data += chunk
-            return data
-
-        output = read_until(b"[You]: ", 10)
+        output = read_until(master, b"[You]: ", 10)
         os.write(master, b"run command\r")
-        output += read_until(b"[q]uit: ", 10)
+        output += read_until(master, b"[q]uit: ", 10)
         os.write(master, b"n\r")
-        output += read_until(b"[AI Response]", 10)
+        output += read_until(master, b"[AI Response]", 10)
         os.write(master, b"/exit\r")
-        output += read_until(b"[bye]", 5)
+        output += read_until(master, b"[bye]", 5)
         self.assertIn(b"[You]: run command", output)
         self.assertIn(b"[q]uit: n", output)
         self.assertNotIn(b"[q]uit: \r\n", output)
@@ -1851,51 +1686,29 @@ class AgentTests(unittest.TestCase):
         )
         os.close(slave)
 
-        def cleanup():
-            if process.poll() is None:
-                process.terminate()
-                process.wait(timeout=5)
-            os.close(master)
+        register_pty_cleanup(self, process, master)
 
-        self.addCleanup(cleanup)
-
-        def read_until(marker, timeout):
-            data = b""
-            deadline = time.time() + timeout
-            while time.time() < deadline and marker not in data:
-                ready, _, _ = select.select([master], [], [], 0.05)
-                if not ready:
-                    continue
-                try:
-                    chunk = os.read(master, 4096)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                data += chunk
-            return data
-
-        output = read_until(b"[You]: ", 10)
+        output = read_until(master, b"[You]: ", 10)
         os.write(master, b"world")           # "world"
         os.write(master, b"\x01")            # C-A to the start
         os.write(master, b"hello ")          # insert mid-line -> "hello world"
         os.write(master, b"\x05")            # C-E to the end
         os.write(master, b"!")
         os.write(master, b"\r")
-        output += read_until(b"[You]: ", 10)
+        output += read_until(master, b"[You]: ", 10)
         os.write(master, b"abc")
         os.write(master, b"\x02")            # C-B onto 'c'
         os.write(master, b"\x04")            # C-D deletes 'c' -> "ab"
         os.write(master, b"\r")
-        output += read_until(b"[You]: ", 10)
+        output += read_until(master, b"[You]: ", 10)
         os.write(master, b"nope")
         os.write(master, b"\x01")            # C-A
         os.write(master, b"\x0b")            # C-K kills to the end -> ""
         os.write(master, b"ok")
         os.write(master, b"\r")
-        output += read_until(b"[You]: ", 10)
+        output += read_until(master, b"[You]: ", 10)
         os.write(master, b"/exit\r")
-        output += read_until(b"[bye]", 5)
+        output += read_until(master, b"[bye]", 5)
         contents = [
             next(
                 m["content"] for m in reversed(endpoint.requests[index]["messages"])
@@ -1927,40 +1740,18 @@ class AgentTests(unittest.TestCase):
         )
         os.close(slave)
 
-        def cleanup():
-            if process.poll() is None:
-                process.terminate()
-                process.wait(timeout=5)
-            os.close(master)
+        register_pty_cleanup(self, process, master)
 
-        self.addCleanup(cleanup)
-
-        def read_until(marker, timeout):
-            data = b""
-            deadline = time.time() + timeout
-            while time.time() < deadline and marker not in data:
-                ready, _, _ = select.select([master], [], [], 0.05)
-                if not ready:
-                    continue
-                try:
-                    chunk = os.read(master, 4096)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                data += chunk
-            return data
-
-        output = read_until(b"[You]: ", 10)
+        output = read_until(master, b"[You]: ", 10)
         os.write(master, b"first")
         os.write(master, b"\n")            # C-J starts a second line
         os.write(master, b"second")
         os.write(master, b"\x15")          # C-U clears every line like the TUI
         os.write(master, b"fresh")
         os.write(master, b"\r")
-        output += read_until(b"[You]: ", 10)
+        output += read_until(master, b"[You]: ", 10)
         os.write(master, b"/exit\r")
-        output += read_until(b"[bye]", 5)
+        output += read_until(master, b"[bye]", 5)
         self.assertIn(b"\x1b[A", output)   # continuation lines erased via cursor-up
         content = next(
             m["content"] for m in reversed(endpoint.requests[0]["messages"])
@@ -1988,31 +1779,9 @@ class AgentTests(unittest.TestCase):
         )
         os.close(slave)
 
-        def cleanup():
-            if process.poll() is None:
-                process.terminate()
-                process.wait(timeout=5)
-            os.close(master)
+        register_pty_cleanup(self, process, master)
 
-        self.addCleanup(cleanup)
-
-        def read_until(marker, timeout):
-            data = b""
-            deadline = time.time() + timeout
-            while time.time() < deadline and marker not in data:
-                ready, _, _ = select.select([master], [], [], 0.05)
-                if not ready:
-                    continue
-                try:
-                    chunk = os.read(master, 4096)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                data += chunk
-            return data
-
-        output = read_until(b"[You]: ", 10)
+        output = read_until(master, b"[You]: ", 10)
         os.write(master, b"one two")
         os.write(master, b"\n")            # C-J starts a second line
         os.write(master, b"three four")
@@ -2023,8 +1792,8 @@ class AgentTests(unittest.TestCase):
         os.write(master, b"!")
         os.write(master, b"\r")
         # C-P reprints the "[You]: " prompt, so wait for the response marker.
-        output += read_until(b"[AI Response]", 10)
-        output += read_until(b"[You]: ", 10)
+        output += read_until(master, b"[AI Response]", 10)
+        output += read_until(master, b"[You]: ", 10)
         os.write(master, b"aa")
         os.write(master, b"\n")            # C-J
         os.write(master, b"bb")
@@ -2032,10 +1801,10 @@ class AgentTests(unittest.TestCase):
         os.write(master, b"\n")
         os.write(master, b"cc")
         os.write(master, b"\r")
-        output += read_until(b"[AI Response]", 10)
-        output += read_until(b"[You]: ", 10)
+        output += read_until(master, b"[AI Response]", 10)
+        output += read_until(master, b"[You]: ", 10)
         os.write(master, b"/exit\r")
-        output += read_until(b"[bye]", 5)
+        output += read_until(master, b"[bye]", 5)
         self.assertIn(b"\x1b[A", output)   # C-P stepped up a row
         self.assertIn(b"\x1b[B", output)   # C-N / C-J stepped down a row
         contents = [
@@ -3072,35 +2841,13 @@ class AgentTests(unittest.TestCase):
         )
         os.close(slave)
 
-        def cleanup():
-            if process.poll() is None:
-                process.terminate()
-                process.wait(timeout=5)
-            os.close(master)
+        register_pty_cleanup(self, process, master)
 
-        self.addCleanup(cleanup)
-
-        def read_until(marker, timeout):
-            data = b""
-            deadline = time.time() + timeout
-            while time.time() < deadline and marker not in data:
-                ready, _, _ = select.select([master], [], [], 0.05)
-                if not ready:
-                    continue
-                try:
-                    chunk = os.read(master, 4096)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                data += chunk
-            return data
-
-        output = read_until(b"[You]: ", 10)
+        output = read_until(master, b"[You]: ", 10)
         os.write(master, b"hi\r")
-        output += read_until(b"[You]: ", 10)
+        output += read_until(master, b"[You]: ", 10)
         process.send_signal(signal.SIGINT)
-        output += read_until(b"[bye]", 5)
+        output += read_until(master, b"[bye]", 5)
         self.assertIn(b"[usage] tokens: 100 in / 10 out, 1 rounds, context 100", output)
         self.assertNotIn(b"[You]: [usage]", output)
 
@@ -4893,42 +4640,20 @@ class AgentTests(unittest.TestCase):
         )
         os.close(slave)
 
-        def cleanup():
-            if process.poll() is None:
-                process.terminate()
-                process.wait(timeout=5)
-            os.close(master)
+        register_pty_cleanup(self, process, master)
 
-        self.addCleanup(cleanup)
-
-        def read_until(marker, timeout):
-            data = b""
-            deadline = time.time() + timeout
-            while time.time() < deadline and marker not in data:
-                ready, _, _ = select.select([master], [], [], 0.05)
-                if not ready:
-                    continue
-                try:
-                    chunk = os.read(master, 4096)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                data += chunk
-            return data
-
-        read_until(b"[You]: ", 10)
+        read_until(master, b"[You]: ", 10)
         os.write(master, b"hello\r")
-        read_until(b"first reply", 10)
-        read_until(b"[You]: ", 10)
+        read_until(master, b"first reply", 10)
+        read_until(master, b"[You]: ", 10)
         os.write(master, b"/new\r")
-        read_until(b"[context reset]", 5)
-        read_until(b"[You]: ", 10)
+        read_until(master, b"[context reset]", 5)
+        read_until(master, b"[You]: ", 10)
         os.write(master, b"after\r")
-        read_until(b"second reply", 10)
-        read_until(b"[You]: ", 10)
+        read_until(master, b"second reply", 10)
+        read_until(master, b"[You]: ", 10)
         os.write(master, b"/exit\r")
-        read_until(b"[bye]", 5)
+        read_until(master, b"[bye]", 5)
         lines = self.read_session(workspace.name)
         self.assertEqual([line["role"] for line in lines], ["user", "assistant"])
         self.assertEqual(lines[0]["content"], "after")
