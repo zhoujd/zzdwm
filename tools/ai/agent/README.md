@@ -418,9 +418,11 @@ no approval. `stop_job` terminates a job with SIGTERM and escalates to
 SIGKILL after a one-second grace period. Exited jobs are reaped between tool
 rounds and before each model request, and leaving the agent stops every live
 job. In the TUI the command pane border shows `jobs: N running (longest Xs)`
-while any are live. `ai --clean` — `ai tui --clean` does the same before the
-interface starts — unlinks every stored job log in both locations and exits;
-only `*.log` files go, so anything else kept there survives.
+while any are live, counts the elapsed up on its own, and reports job exits
+at the idle prompt instead of holding them for the next submit. `ai --clean`
+— `ai tui --clean` does the same before the interface starts — unlinks every
+stored job log in both locations and exits; only `*.log` files go, so
+anything else kept there survives.
 
 The `task` tool delegates a self-contained subtask to a fresh nested agent:
 the parent re-execs its own binary as `ai -C <workspace> -exec <prompt>` with

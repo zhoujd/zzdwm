@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 
+#include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
@@ -270,6 +272,16 @@ steering_clear (void)
   pthread_mutex_unlock (&steering_mutex);
 }
 
+/* The idle activity read_line runs while no input is pending; see
+   steering_set_idle_hook. */
+static void (*idle_hook) (void);
+
+void
+steering_set_idle_hook (void (*hook) (void))
+{
+  idle_hook = hook;
+}
+
 static int
 read_line (const char *prompt, char *buffer, size_t capacity)
 {
@@ -278,6 +290,25 @@ read_line (const char *prompt, char *buffer, size_t capacity)
 
   if (prompt != NULL && prompt[0] != 0)
     print_formatted ("%s\n", prompt);
+  if (idle_hook != NULL)
+    {
+      /* Sleeping in fgets holds every event hostage until the next line
+         arrives: a job that exits while the piped prompt idles would
+         stay unreported until the human types. Poll the pipe instead and
+         give the registered hook each timeout — the reap it does prints
+         the exit and the fresh [jobs] line while the prompt stays open. */
+      for (;;)
+        {
+          struct pollfd descriptor = { STDIN_FILENO, POLLIN, 0 };
+          int ready = poll (&descriptor, 1, 500);
+
+          if (ready > 0)
+            break;
+          if (ready < 0 && errno != EINTR)
+            return -1;
+          idle_hook ();
+        }
+    }
   if (fgets (buffer, (int)capacity, stdin) == NULL)
     return -1;
   length = strlen (buffer);

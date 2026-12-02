@@ -5569,6 +5569,59 @@ class AgentTests(unittest.TestCase):
             time.sleep(0.2)
         self.assertIn("AI is working (2s)", output)
 
+    def test_tui_jobs_border_counts_while_idle(self):
+        # The [jobs] line names the elapsed only as of its printing, and
+        # the backend prints it on events alone; the border keeps counting
+        # on its own so "longest 0s" does not sit frozen while a job runs.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the TUI jobs border")
+        endpoint = Endpoint([tool_response("sleep 6", name="start_job"), text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-jobs-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "5",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-n", server, TUI_EXECUTABLE, "tui", "--full-access",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        time.sleep(0.3)
+        subprocess.run(["tmux", "send-keys", "-t", server, "go", "Enter"], check=True, timeout=5)
+        deadline = time.monotonic() + 10
+        output = ""
+        while time.monotonic() < deadline:
+            output = self.capture_tui(server)
+            if "longest 3s" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("1 running", output, f"jobs border never showed the job:\n{output}")
+        self.assertIn("longest 3s", output, f"jobs border did not count up:\n{output}")
+        self.assertNotIn("ss)", output, f"jobs border double-prints the seconds:\n{output}")
+        # The job ends and the border drops the status again.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            output = self.capture_tui(server)
+            if "1 running" not in output and "[job 1 exited]" in output:
+                break
+            time.sleep(0.2)
+        self.assertNotIn("1 running", output, f"jobs border did not clear:\n{output}")
+        subprocess.run(["tmux", "send-keys", "-t", server, "F1"], check=True, timeout=5)
+
     def test_tui_renders_streamed_text(self):
         if shutil.which("tmux") is None:
             self.skipTest("tmux is required for TUI streaming output")

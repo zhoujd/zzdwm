@@ -77,7 +77,15 @@ static time_t ai_request_started;
 /* The second of the first F1 or Ctrl+C; 0 while no pair is pending. It
    drives both the quit window and the hint the input title shows meanwhile. */
 static time_t quit_press_time;
-static char jobs_status[80];
+/* The backend's [jobs] line names the elapsed only as of its printing;
+   the border keeps counting from the second the line arrived, so
+   "longest 0s" does not sit frozen while a job runs. The line is split
+   around the seconds for that: prefix through "longest ", the tail from
+   "s) " on. */
+static char jobs_status_prefix[72];
+static char jobs_status_suffix[8];
+static long jobs_longest_at_line = -1;
+static time_t jobs_line_time;
 static int terminal_height;
 static int terminal_width;
 static volatile sig_atomic_t interrupted;
@@ -450,13 +458,32 @@ working_status (char *buffer, size_t capacity)
   return buffer;
 }
 
+/* The jobs half of the same border: the counts exactly as the backend
+   printed them, with the elapsed extended to now. */
+static const char *
+jobs_status_text (char *buffer, size_t capacity)
+{
+  long elapsed;
+
+  if (jobs_longest_at_line < 0)
+    {
+      snprintf (buffer, capacity, "%s", jobs_status_prefix);
+      return buffer;
+    }
+  elapsed = jobs_longest_at_line + (long)(time (NULL) - jobs_line_time);
+  snprintf (buffer, capacity, "%s%ld%s", jobs_status_prefix, elapsed < 0 ? 0 : elapsed,
+            jobs_status_suffix);
+  return buffer;
+}
+
 static void
 draw_pane_status (PaneId pane_id, WINDOW *border, int height, int width)
 {
   char working[80];
+  char jobs[128];
   const char *status = pane_id == PANE_THOUGHTS && live_steering_active ? " Live steering "
                        : pane_id == PANE_COMMANDS && ai_request_active  ? working_status (working, sizeof (working))
-                       : pane_id == PANE_COMMANDS                        ? jobs_status
+                       : pane_id == PANE_COMMANDS                        ? jobs_status_text (jobs, sizeof (jobs))
                                                                         : "";
   int column = width - (int)strlen (status) - 2;
 
@@ -575,10 +602,23 @@ set_pane_status (PaneId pane_id, int active)
 static void
 update_jobs_status (const char *text)
 {
+  const char *longest = strstr (text, "longest ");
+  long seconds = 0;
+  int consumed = 0;
+
+  jobs_line_time = time (NULL);
+  jobs_longest_at_line = -1;
   if (strcmp (text, "none") == 0)
-    jobs_status[0] = 0;
+    jobs_status_prefix[0] = 0;
+  else if (longest != NULL && sscanf (longest, "longest %ld%n", &seconds, &consumed) == 1)
+    {
+      jobs_longest_at_line = seconds;
+      snprintf (jobs_status_prefix, sizeof (jobs_status_prefix), " jobs: %.*slongest ",
+                (int)(longest - text), text);
+      snprintf (jobs_status_suffix, sizeof (jobs_status_suffix), "%s", longest + consumed);
+    }
   else
-    snprintf (jobs_status, sizeof (jobs_status), " jobs: %.60s ", text);
+    snprintf (jobs_status_prefix, sizeof (jobs_status_prefix), " jobs: %.60s ", text);
   redraw_pane_border (PANE_COMMANDS);
 }
 
@@ -1338,9 +1378,10 @@ tui_main (int argc, char **argv)
       int key = wgetch (input_window);
 
       read_agent_output (agent_stdout, &agent_exited);
-      /* The working border counts the silent reasoning wait; refresh it
-         about once a second so the elapsed number moves without a key. */
-      if (ai_request_active && time (NULL) != status_second)
+      /* Two border numbers age without keys: the working wait while a
+         request runs, and the job elapsed while a job runs; refresh the
+         border about once a second so they move without a key. */
+      if ((ai_request_active || jobs_longest_at_line >= 0) && time (NULL) != status_second)
         {
           status_second = time (NULL);
           redraw_pane_border (PANE_COMMANDS);
