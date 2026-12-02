@@ -1064,6 +1064,11 @@ class AgentTests(unittest.TestCase):
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
+            # The refusal under test only fires when /dev/tty cannot be
+            # opened. Inherit the runner's controlling terminal and the
+            # approval prompt would block on a human there instead; a
+            # fresh session leaves the child without one either way.
+            start_new_session=True,
             env={
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
                 "AI_TIMEOUT_SECONDS": "2",
