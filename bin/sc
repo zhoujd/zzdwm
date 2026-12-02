@@ -13,6 +13,7 @@ vbell_msg ""
 bell off
 vbell off
 nonblock on
+defbce on
 altscreen on
 maptimeout 0
 msgwait 3
@@ -37,8 +38,8 @@ bind ^X
 bind x
 bind ^Z
 bind z
-hardstatus off
-hardstatus string "%n %t"
+hardstatus alwayslastline
+hardstatus string "%{.g}%Lw %= %H"
 windowlist string "%4n %t %h%=%f"
 EOF
 if [ -n "$STY" ]; then
