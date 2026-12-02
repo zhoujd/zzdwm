@@ -124,7 +124,9 @@ int print_quiet (void);
 /* Print the folded view of one command capture: a single marker line with
    the total bytes and a short caller-supplied state text (an exit status,
    a running note). The output itself stays off screen — the command line
-   and the state are what the fold keeps visible. */
+   and the state are what the fold keeps visible. The "/quiet shows all
+   output" pointer rides along only for interactive runs; a one-shot has
+   no prompt to type it at. */
 void print_folded_output (size_t bytes, const char *state);
 
 /* One line of data text with the same escapes, printed through

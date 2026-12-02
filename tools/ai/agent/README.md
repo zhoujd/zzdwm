@@ -327,7 +327,10 @@ and exit state, so command lines and exit statuses stay visible while the
 bulk never scrolls past, and `/quiet` again restores the full stream. The
 fold is display-only (the model's bounded tail is unchanged), `!`
 commands you typed never fold, and `--quiet` starts the session folded —
-also `ai tui --quiet`, whose banner line confirms the fold is on.
+also `ai tui --quiet`, whose banner line confirms the fold is on. The
+marker's `/quiet` pointer is advice for an interactive reader; a one-shot
+`-e` run has no prompt to type it at, so its markers carry just the bytes
+and exit state.
 `/force` toggles full access while the agent is running; the startup mode
 remains the safer approval-based default. `/model <name>` switches models
 from the next request on — the conversation history stays, only the request

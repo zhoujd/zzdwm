@@ -7,6 +7,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include "state.h"
 #include "util.h"
 
 int
@@ -403,7 +404,13 @@ print_data_line (const char *text, size_t length)
 void
 print_folded_output (size_t bytes, const char *state)
 {
-  print_formatted ("[output folded: %zu bytes, %s; /quiet shows all output]\n", bytes, state);
+  /* The /quiet pointer is advice for a reader who can type the command
+     at the next prompt; a one-shot run took its flags at the command
+     line and has no prompt left. */
+  if (one_shot)
+    print_formatted ("[output folded: %zu bytes, %s]\n", bytes, state);
+  else
+    print_formatted ("[output folded: %zu bytes, %s; /quiet shows all output]\n", bytes, state);
 }
 
 void

@@ -557,6 +557,20 @@ class AgentTests(unittest.TestCase):
         self.assertNotIn("199\n200", result.stdout, "the fold peeked at the output tail")
         self.assertIn("\n7\n8\n9\n", endpoint.requests[-1]["messages"][-1]["content"])
 
+    def test_quiet_one_shot_fold_omits_slash_quiet_pointer(self):
+        # /quiet is an interactive command, and a one-shot run has no
+        # prompt to type it at, so the fold marker stops advising it there.
+        result, endpoint = self.run_agent(
+            [tool_response("seq 1 200"), text_response("done")],
+            exec_prompt="diagnose",
+            full_access=True,
+            flags=["--quiet"],
+        )
+        self.assertIn("[output folded: 692 bytes, exit status 0]", result.stdout)
+        self.assertNotIn("/quiet", result.stdout)
+        self.assertNotIn("199\n200", result.stdout, "the fold peeked at the output tail")
+        self.assertIn("199\n200", endpoint.requests[-1]["messages"][-1]["content"])
+
     def test_quiet_toggle_restores_full_output(self):
         result, _ = self.run_agent(
             [tool_response("seq 1 30"), text_response("done")],
