@@ -99,6 +99,9 @@ static int partial_pane = -1; /* pane holding the paint; -1 when there is none *
 static int partial_in_plan;  /* the paint sits inside the plan block */
 static InputMode input_mode = INPUT_MULTILINE;
 static int full_access;
+/* --quiet, forwarded verbatim: the backend owns the fold, and hiding
+   command output means the same thing here as in the plain terminal. */
+static int quiet_flag;
 static const char *workspace_directory;
 static const char *model_override;
 static const char *timeout_override;
@@ -145,6 +148,7 @@ line_style (const char *line)
       || strncmp (line, "[command", 8) == 0 || strncmp (line, "[context", 8) == 0 || strncmp (line, "[skill]", 7) == 0
       || strncmp (line, "[shell", 6) == 0 || strncmp (line, "[job", 4) == 0
       || strncmp (line, "[Plan", 5) == 0 || strncmp (line, "[force mode", 11) == 0
+      || strncmp (line, "[quiet mode", 11) == 0
       || strncmp (line, "[file read", 10) == 0 || strncmp (line, "[dir listing", 12) == 0
       || strncmp (line, "[patch applied", 14) == 0)
     return COLOR_PAIR (4) | A_BOLD;
@@ -209,6 +213,8 @@ usage (FILE *stream)
                    "Options:\n"
                    "-C, --cwd <dir>      set the workspace directory\n"
                    "--full-access        run commands without approval\n"
+                   "--quiet              fold command output; command lines and\n"
+                   "                    exit statuses stay (same as /quiet)\n"
                    "-S, --session <name> save the transcript to .ai/<name>.jsonl\n"
                    "--continue           resume the newest saved session, or -S <name>'s\n"
                    "--resume <file>      resume a specific session file\n"
@@ -262,6 +268,8 @@ parse_arguments (int argc, char **argv)
     {
       if (strcmp (argv[index], "--full-access") == 0)
         full_access = 1;
+      else if (strcmp (argv[index], "--quiet") == 0)
+        quiet_flag = 1;
       else if (strcmp (argv[index], "-S") == 0 || strcmp (argv[index], "--session") == 0)
         {
           if (++index >= argc || argv[index][0] == 0)
@@ -872,6 +880,8 @@ display_agent_line (const char *line)
     }
   else if (strncmp (line, "[AI requests command]", 21) == 0 || strncmp (line, "[command]", 9) == 0
            || strncmp (line, "[command output]", 16) == 0 || strncmp (line, "Command output:", 15) == 0
+           || strncmp (line, "[command output folded]", 23) == 0 || strncmp (line, "[task output folded]", 20) == 0
+           || strncmp (line, "[output folded", 14) == 0
            || strncmp (line, "[shell", 6) == 0
            || strncmp (line, "[AI starts job]", 15) == 0 || strncmp (line, "[AI stops job]", 14) == 0
            || strncmp (line, "[job ", 5) == 0
@@ -887,7 +897,8 @@ display_agent_line (const char *line)
   else if (strncmp (line, "[You]", 5) == 0 || strncmp (line, "[live steering", 14) == 0
            || strncmp (line, "[a]llow", 7) == 0 || strncmp (line, "[edited command]", 16) == 0
            || strncmp (line, "[steer]", 7) == 0 || strncmp (line, "[s]teer", 7) == 0
-           || strncmp (line, "[force mode", 11) == 0 || strncmp (line, "[context", 8) == 0)
+           || strncmp (line, "[force mode", 11) == 0 || strncmp (line, "[quiet mode", 11) == 0
+           || strncmp (line, "[context", 8) == 0)
     {
       output_mode = PANE_THOUGHTS;
       routed = 1;
@@ -1125,7 +1136,7 @@ start_agent (const char *agent_path, int *agent_stdin, int *agent_stdout)
   if (child == 0)
     {
       int index;
-      char *arguments[15 + 2 * MAX_ATTACHMENTS];
+      char *arguments[16 + 2 * MAX_ATTACHMENTS];
       int count = 0;
 
       dup2 (input_fds[0], STDIN_FILENO);
@@ -1144,6 +1155,8 @@ start_agent (const char *agent_path, int *agent_stdin, int *agent_stdout)
         }
       if (full_access)
         arguments[count++] = "--full-access";
+      if (quiet_flag)
+        arguments[count++] = "--quiet";
       if (session_name[0] != 0)
         {
           arguments[count++] = "-S";

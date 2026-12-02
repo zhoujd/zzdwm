@@ -71,9 +71,9 @@ run_shell_direct (void)
 /* Echo one chunk to the terminal (with control bytes visible) and keep
    its tail in the capture buffer, sliding earlier bytes out once it
    fills. Under /quiet the echo is the part that folds away: the capture
-   records every byte either way — the model's tail and the end-of-run
-   peek both come from it — but the screen skips the stream. Shell-mode
-   commands the human typed always print in full. */
+   records every byte either way — the model's tail comes from it — but
+   the screen skips the stream. Shell-mode commands the human typed
+   always print in full. */
 static int
 capture_chunk (const char *chunk, ssize_t received, char *output, size_t capacity, size_t *captured,
                size_t *dropped)
@@ -273,7 +273,7 @@ run_command (const char *command, char *output, size_t capacity, size_t *output_
       char state[48];
 
       snprintf (state, sizeof (state), "exit status %d", *exit_status);
-      print_folded_output (output, captured, dropped, state);
+      print_folded_output (dropped + captured, state);
     }
   return 0;
 }
@@ -469,7 +469,7 @@ run_task (const char *prompt, char *output, size_t capacity, size_t *output_leng
       char state[48];
 
       snprintf (state, sizeof (state), "exit status %d", *exit_status);
-      print_folded_output (output, captured, dropped, state);
+      print_folded_output (dropped + captured, state);
     }
   return 0;
 }

@@ -36,8 +36,10 @@ note.
 Run `tools/ai/agent/ai tui`. It launches the backend in `--ui` mode and
 renders three windows: shared AI/user thoughts, AI command status/output, and
 a keyboard input box. Pass `-C dir` to the TUI to start in a scoped workspace,
-`-f <file>` to preload context into the first prompt, and `-m <name>` to
-override `AI_MODEL`. Streamed response text paints into the thoughts pane as
+`-f <file>` to preload context into the first prompt, `-m <name>` to
+override `AI_MODEL`, and `--quiet` to fold command output from the start
+(`/quiet` toggles it at runtime; `F2` still hides the whole command pane).
+Streamed response text paints into the thoughts pane as
 the deltas arrive — including the still-incomplete last line — instead of
 waiting for each line to finish. Two `F1` or `Ctrl+C` presses within two
 seconds quit (`C-Q` always does, in one press); the prompt box title names
@@ -318,14 +320,14 @@ live, control bytes visible as `\xNN`; the agent keeps the last 64 KiB
 (earlier bytes are dropped and noted in
 the tool result) and returns a bounded tail to the model, so a huge `cat`
 cannot blow the context window.
-`/quiet` folds that live output on screen instead — a plain-terminal clean
-layout: while folded, each AI-run command, task, and job tail prints one
-marker line with the total bytes and exit state plus the last 512 bytes,
-realigned to a line boundary, and `/quiet` again restores the full stream.
-The fold is display-only (the model's bounded tail is unchanged), `!`
+`/quiet` folds that live output on screen instead — a clean layout in the
+plain terminal and the TUI alike: while folded, each AI-run command, task,
+and job tail stays hidden and prints one marker line with the total bytes
+and exit state, so command lines and exit statuses stay visible while the
+bulk never scrolls past, and `/quiet` again restores the full stream. The
+fold is display-only (the model's bounded tail is unchanged), `!`
 commands you typed never fold, and `--quiet` starts the session folded —
-handy for one-shot `-e` runs whose logs should stay readable. In the TUI
-the command just names `F2`, which owns that layout.
+also `ai tui --quiet`, whose banner line confirms the fold is on.
 `/force` toggles full access while the agent is running; the startup mode
 remains the safer approval-based default. `/model <name>` switches models
 from the next request on — the conversation history stays, only the request

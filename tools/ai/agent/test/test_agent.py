@@ -527,19 +527,22 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(len(endpoint.requests), 2)
 
     def test_quiet_folds_command_output_on_screen(self):
-        # seq 1 200 writes 692 bytes; the fold keeps the tail on screen and
-        # the full output in the model's tool result — display-only. Each
-        # slash command submits with its own empty line, like every prompt.
+        # seq 1 200 writes 692 bytes; the fold hides them all — the command
+        # line and exit status stay, the model's tool result keeps the full
+        # output, so the fold is display-only. Each slash command submits
+        # with its own empty line, like every prompt.
         result, endpoint = self.run_agent(
             [tool_response("seq 1 200"), text_response("done")],
             "/quiet\n\ndiagnose\n\na\n\n\n/exit\n\n",
         )
-        self.assertIn("[command output folded to a tail peek", result.stdout)
+        self.assertIn("[quiet mode is now ON", result.stdout)
+        self.assertIn("[AI requests command]: seq 1 200", result.stdout)
         self.assertIn("[output folded: 692 bytes, exit status 0", result.stdout)
-        self.assertIn("199\n200", result.stdout)
         self.assertNotIn("\n7\n8\n9\n", result.stdout)
+        self.assertNotIn("199\n200", result.stdout, "the fold peeked at the output tail")
         model_content = endpoint.requests[-1]["messages"][-1]["content"]
         self.assertIn("\n7\n8\n9\n", model_content, "the fold reached the model's tool result")
+        self.assertIn("199\n200", model_content, "the model lost the output tail")
 
     def test_quiet_flag_folds_from_the_banner_on(self):
         result, endpoint = self.run_agent(
@@ -551,6 +554,7 @@ class AgentTests(unittest.TestCase):
         self.assertIn("[command output folded]\n", result.stdout)
         self.assertIn("[output folded: 692 bytes, exit status 0", result.stdout)
         self.assertNotIn("\n7\n8\n9\n", result.stdout)
+        self.assertNotIn("199\n200", result.stdout, "the fold peeked at the output tail")
         self.assertIn("\n7\n8\n9\n", endpoint.requests[-1]["messages"][-1]["content"])
 
     def test_quiet_toggle_restores_full_output(self):
@@ -558,7 +562,8 @@ class AgentTests(unittest.TestCase):
             [tool_response("seq 1 30"), text_response("done")],
             "/quiet\n\n/quiet\n\ndiagnose\n\na\n\n\n/exit\n\n",
         )
-        self.assertIn("[command output shown in full]", result.stdout)
+        self.assertIn("[quiet mode is now ON", result.stdout)
+        self.assertIn("[quiet mode is now OFF; command output streams in full]", result.stdout)
         self.assertNotIn("[output folded", result.stdout)
         self.assertIn("\n7\n8\n9\n", result.stdout)
 
@@ -567,7 +572,7 @@ class AgentTests(unittest.TestCase):
             [text_response("unused")],
             "/quiet\n\n!seq 1 30\n\n/exit\n\n",
         )
-        self.assertIn("[command output folded to a tail peek", result.stdout)
+        self.assertIn("[quiet mode is now ON", result.stdout)
         self.assertIn("[shell command]: seq 1 30", result.stdout)
         self.assertIn("\n7\n8\n9\n", result.stdout)
         self.assertNotIn("[output folded", result.stdout)
@@ -3684,7 +3689,7 @@ class AgentTests(unittest.TestCase):
             time.sleep(0.2)
         self.assertTrue(found, f"timeout banner not shown in TUI:\n{output}")
 
-    def launch_tui(self, server):
+    def launch_tui(self, server, args=()):
         # Shared TUI-in-tmux scaffold: one unused response keeps the
         # endpoint up; every Ctrl+C test drives keys through the pane.
         endpoint = Endpoint([text_response("done")])
@@ -3706,7 +3711,7 @@ class AgentTests(unittest.TestCase):
         subprocess.run(
             [
                 "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
-                "-s", server, TUI_EXECUTABLE, "tui",
+                "-s", server, TUI_EXECUTABLE, "tui", *args,
             ],
             env=environment,
             check=True,
@@ -3832,9 +3837,10 @@ class AgentTests(unittest.TestCase):
             time.sleep(0.2)
         self.assertFalse(session_alive(), "the second press of the pair did not quit the TUI")
 
-    def test_tui_quiet_names_the_layout_key(self):
-        # The TUI pane feed must keep streaming, so /quiet declines there
-        # and points at F2, which owns the layout.
+    def test_tui_quiet_toggles_command_output_folding(self):
+        # /quiet means the same thing in the TUI as in the plain terminal:
+        # the backend folds command output, and the reply lands in the
+        # thoughts pane like the force-mode notices.
         if shutil.which("tmux") is None:
             self.skipTest("tmux is required for the TUI /quiet reply")
         server = f"ai-tui-quiet-{os.getpid()}"
@@ -3845,11 +3851,93 @@ class AgentTests(unittest.TestCase):
         output = ""
         while time.monotonic() < deadline:
             output = pane_text()
-            if "plain-terminal feature" in output:
+            if "quiet mode is now ON" in output:
                 break
             time.sleep(0.2)
-        self.assertIn("quiet is a plain-terminal feature", output, f"TUI /quiet reply missing:\n{output}")
-        self.assertIn("F2", output, f"the reply should name F2:\n{output}")
+        self.assertIn("quiet mode is now ON", output, f"TUI /quiet reply missing:\n{output}")
+        self.assertNotIn("plain-terminal feature", output, "the TUI still declines /quiet")
+
+    def test_tui_quiet_flag_starts_folded(self):
+        # ai tui --quiet forwards to the backend: the banner line is the
+        # visible proof the fold is on before the first command runs.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the TUI --quiet flag")
+        server = f"ai-tui-quiet-flag-{os.getpid()}"
+        pane_text, _ = self.launch_tui(server, args=["--quiet"])
+        deadline = time.monotonic() + 5
+        output = ""
+        while time.monotonic() < deadline:
+            output = pane_text()
+            if "Command output folds on screen" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("Command output folds on screen", output, f"TUI --quiet banner missing:\n{output}")
+
+    def test_tui_quiet_folds_command_output_in_command_pane(self):
+        # The point of --quiet in the TUI: the command pane keeps the
+        # command line and the fold marker with the exit status, and the
+        # output bytes themselves never reach the screen.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the TUI quiet fold")
+        endpoint = Endpoint([tool_response("seq 1 200"), text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-quiet-fold-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "2",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-n", server, TUI_EXECUTABLE, "tui", "--quiet",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        time.sleep(0.5)
+        subprocess.run(["tmux", "send-keys", "-t", server, "run command"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 5
+        output = ""
+        while time.monotonic() < deadline:
+            output = subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout
+            if "Decision (RET submit)" in output:
+                break
+            time.sleep(0.2)
+        subprocess.run(["tmux", "send-keys", "-t", server, "a"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            output = subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout
+            if "[output folded: 692 bytes" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("[AI requests command]: seq 1 200", output, f"command line missing:\n{output}")
+        self.assertIn("[output folded: 692 bytes, exit status 0", output, f"fold marker missing:\n{output}")
+        self.assertNotIn("\n7\n8\n9\n", output, "command output reached the TUI screen")
+        self.assertNotIn("199\n200", output, "the fold peeked at the output tail")
 
     def test_tui_plan_updates_replace_previous_block(self):
         if shutil.which("tmux") is None:
@@ -3884,14 +3972,21 @@ class AgentTests(unittest.TestCase):
         time.sleep(0.5)
         subprocess.run(["tmux", "send-keys", "-t", server, "run it"], check=True)
         subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
-        time.sleep(4)
-        output = subprocess.run(
-            ["tmux", "capture-pane", "-p", "-t", server],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        ).stdout
+        # Poll for the final response instead of a fixed sleep: the two plan
+        # updates must both land before the single-block assertions read.
+        deadline = time.monotonic() + 10
+        output = ""
+        while time.monotonic() < deadline:
+            output = subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout
+            if "done" in output:
+                break
+            time.sleep(0.2)
         thoughts = output.split("AI Command Status")[0]
         self.assertEqual(thoughts.count("[Plan updated]:"), 1)
         self.assertIn("1. [x] echo alpha", thoughts)   # the latest checklist is shown

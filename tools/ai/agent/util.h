@@ -121,10 +121,11 @@ int write_sanitized (const char *data, size_t length);
 void print_set_quiet (int enabled);
 int print_quiet (void);
 
-/* Print the folded view of one command capture: a marker line with the
-   total bytes and a short caller-supplied state text (an exit status, a
-   running note), then the last captured bytes realigned to a line. */
-void print_folded_output (const char *output, size_t length, size_t dropped, const char *state);
+/* Print the folded view of one command capture: a single marker line with
+   the total bytes and a short caller-supplied state text (an exit status,
+   a running note). The output itself stays off screen — the command line
+   and the state are what the fold keeps visible. */
+void print_folded_output (size_t bytes, const char *state);
 
 /* One line of data text with the same escapes, printed through
    print_formatted so its length cap and prefix styling match the raw

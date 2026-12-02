@@ -879,8 +879,8 @@ handle_job_status (ToolCall *call, const char *scope_root, char *steer)
          written like live command output, control bytes visible,
          so nothing is concealed. write_sanitized tracks the
          partial line or later notices would glue to it. Under /quiet
-         the tail folds to a peek: outcome and totals stay on screen,
-         the bulk does not. */
+         the tail stays off screen: outcome and totals stay, the
+         bulk does not. */
       if (print_quiet ())
         {
           char state[64];
@@ -891,7 +891,7 @@ handle_job_status (ToolCall *call, const char *scope_root, char *steer)
             snprintf (state, sizeof (state), "paused");
           else
             snprintf (state, sizeof (state), "exit status %d", job->exit_status);
-          print_folded_output (output, output_length, dropped_length, state);
+          print_folded_output (dropped_length + output_length, state);
         }
       else
         write_sanitized (output, output_length);
@@ -964,7 +964,7 @@ handle_stop_job (ToolCall *call, const char *scope_root, char *steer)
       char state[64];
 
       snprintf (state, sizeof (state), "exit status %d", job->exit_status);
-      print_folded_output (output, output_length, dropped_length, state);
+      print_folded_output (dropped_length + output_length, state);
     }
   else
     write_sanitized (output, output_length);
@@ -1363,10 +1363,11 @@ setup_terminal (void)
 
   terminal_styling_set (!ui_mode && isatty (STDOUT_FILENO) && getenv ("NO_COLOR") == NULL && term != NULL && term[0] != 0
                         && strcmp (term, "dumb") != 0);
-  /* --quiet starts the session folded; /quiet toggles it at runtime. The
-     flag stops at plain output — the TUI's pane feed must keep streaming,
-     and there F2 owns the layout. */
-  print_set_quiet (!ui_mode && cli_quiet ());
+  /* --quiet starts the session folded; /quiet toggles it at runtime.
+     Hiding command output means the same thing in both layouts: the
+     pane feed keeps streaming, it just carries fold markers instead of
+     the output bytes. */
+  print_set_quiet (cli_quiet ());
   /* A previously run program can leave the terminal with the DEC graphics
      charset selected, and this run's own output would render as line
      drawing. Restore the default state before the first byte: G0 back to
@@ -1485,8 +1486,9 @@ print_startup_banner (void)
     print_formatted ("Full access: commands run immediately; steering is offered after each one.\n");
   else
     print_formatted ("Every command is shown for allow/edit/steer/force/refuse before execution.\n");
-  /* Plain tty only — quiet is off in --ui mode, so this never grows the
-     TUI's tail-visible banner. */
+  /* Only when --quiet asked for it, so the default banner keeps its
+     height; in the TUI this one line is the visible proof the flag
+     reached the backend. */
   if (print_quiet ())
     print_formatted ("Command output folds on screen (--quiet); /quiet shows it in full.\n");
 }
@@ -1595,21 +1597,14 @@ ai_main (int argc, char **argv)
         }
       if (!one_shot && strcmp (prompt, "/quiet") == 0)
         {
-          /* The clean plain-terminal layout: AI command output folds on
-             screen to a tail peek plus totals, so the scroll stays a
-             conversation. The fold is display-only — the model still gets
-             its full bounded tail — and ! commands the human typed never
-             fold. The TUI owns its own layout, and its pane feed must
-             keep streaming, so there the command only names the key. */
-          if (ui_mode)
-            print_formatted ("[quiet is a plain-terminal feature; the TUI hides this pane with F2]\n");
-          else
-            {
-              print_set_quiet (!print_quiet ());
-              print_formatted (print_quiet ()
-                                 ? "[command output folded to a tail peek; /quiet shows it in full again]\n"
-                                 : "[command output shown in full]\n");
-            }
+          /* The clean layout, the same one in the plain terminal and the
+             TUI: AI command output folds on screen — command lines and
+             exit statuses stay — so the scroll stays a conversation. The
+             fold is display-only (the model still gets its full bounded
+             tail), and ! commands the human typed never fold. */
+          print_set_quiet (!print_quiet ());
+          print_formatted (print_quiet () ? "[quiet mode is now ON; command output folds on screen]\n"
+                                          : "[quiet mode is now OFF; command output streams in full]\n");
           continue;
         }
       if (!one_shot && strcmp (prompt, "/refresh") == 0)
@@ -1712,7 +1707,7 @@ ai_main (int argc, char **argv)
                            "/new            reset context\n"
                            "/compact        fold old context into a summary\n"
                            "/force          no need allow\n"
-                           "/quiet          fold command output on screen\n"
+                           "/quiet          hide command output, keep lines and statuses\n"
                            "/refresh        restore terminal charset\n"
                            "/model <name>   switch model\n"
                            "/skills         list skills\n"
