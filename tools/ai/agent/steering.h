@@ -28,7 +28,13 @@ int steering_append (char *steer, size_t capacity);
 /* The live-input window. begin puts the terminal into one-character
    no-echo mode (skipped for piped one-shot runs), poll reads and echoes
    whatever has arrived and queues complete lines, end flushes the partial
-   line and restores the terminal. Safe to call when no input is open. */
+   line and restores the terminal. Safe to call when no input is open.
+
+   A lone ESC read by poll is the interrupt gesture: it sets the shared
+   interrupted flag (plus the esc flag in state.h that keeps the session
+   alive) instead of joining the steering line. An escape sequence —
+   arrow and function keys — has bytes behind the ESC and is dropped
+   whole; it never carried meaning for the steering line. */
 void steering_begin_live_input (void);
 void steering_poll_live_input (void);
 void steering_end_live_input (void);

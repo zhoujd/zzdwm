@@ -1748,9 +1748,24 @@ ai_main (int argc, char **argv)
       reap_jobs ();
       if (transport_call_endpoint_threaded (&response_start, response_storage) < 0)
         {
-          size_t old_count = msg_count ();
+          size_t old_count;
           int shed_prompt = 0;
 
+          if (esc_interrupted)
+            {
+              /* ESC aborted this turn only: the conversation, the
+                 context, and the session all stay, so the flags clear
+                 before the loop's idle-exit check can act on them. A
+                 one-shot has no next turn, so it ends the run
+                 cancelled. */
+              esc_interrupted = 0;
+              interrupted = 0;
+              if (one_shot)
+                agent_exit_status = EXIT_CANCELLED;
+              else
+                continue;
+            }
+          old_count = msg_count ();
           msg_drop_oldest ();
           if (old_count == msg_count () && msg_count () > 0
               && msg_at (msg_count () - 1)->role == ROLE_USER)
@@ -1794,8 +1809,24 @@ ai_main (int argc, char **argv)
             reap_jobs ();
             if (transport_call_endpoint_threaded (&response_start, response_storage) < 0)
               {
-                size_t old_count = msg_count ();
+                size_t old_count;
 
+                if (esc_interrupted)
+                  {
+                    /* Same contract as the first-request site: the turn
+                       stops, the session stays, and the flags clear so
+                       the next prompt runs. */
+                    esc_interrupted = 0;
+                    interrupted = 0;
+                    if (one_shot)
+                      agent_exit_status = EXIT_CANCELLED;
+                    else
+                      {
+                        result = 0;
+                        break;
+                      }
+                  }
+                old_count = msg_count ();
                 msg_drop_oldest ();
                 if (old_count == msg_count () || one_shot)
                   {

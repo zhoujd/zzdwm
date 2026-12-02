@@ -17,6 +17,13 @@
    signal meant for the child is not mistaken for one meant for the agent;
    polled by the request receiver, the retry sleeper, and the idle prompt.
 
+   esc_interrupted: set alongside interrupted when a lone ESC is read
+   during live input (the TUI forwards the byte; a terminal sends it
+   directly). It marks the abort as the ESC gesture: the request or
+   command stops, but the session stays — ai.c clears both flags once
+   the turn unwinds, where a SIGINT would have ended the run. Written
+   and read on the main thread only.
+
    agent_exit_status: the process's exit status while it runs — EXIT_SUCCESS
    normally, EXIT_CANCELLED after SIGINT, EXIT_TIMEOUT after an API or
    command timeout. ai_main returns it at exit.
@@ -34,6 +41,7 @@
    /force shell toggle flip it mid-run. */
 
 extern volatile sig_atomic_t interrupted;
+extern int esc_interrupted;
 extern volatile sig_atomic_t agent_exit_status;
 extern int one_shot;
 extern int ui_mode;

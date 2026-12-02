@@ -45,7 +45,9 @@ waiting for each line to finish. Two `F1` or `Ctrl+C` presses within two
 seconds quit (`C-Q` always does, in one press); the prompt box title names
 the gesture and swaps to `F1/C-C again within 2s quits` while a pair is
 pending, and any other key starts the pair over — so a mis-hit `F1` beside
-`F2`/`F3` costs a hint, not the session.
+`F2`/`F3` costs a hint, not the session. While a request or command runs,
+`ESC` interrupts it — the interrupt is reported in the thoughts pane and the
+session continues, unlike the `C-C` quit pair.
 
 Run the same multiline editor standalone with:
 
@@ -129,8 +131,8 @@ without an available terminal, approval fails safely unless `--full-access` is
 explicitly supplied.
 
 One-shot exit codes are `0` for success, `1` for runtime/API/file errors, `2`
-for usage errors, `124` for API or command timeout, and `130` for Ctrl+C
-cancellation.
+for usage errors, `124` for API or command timeout, and `130` for Ctrl+C or
+`ESC` interruption.
 
 Structural labels such as user input, AI activity, commands, and errors are
 colorized in supported terminals. Set `NO_COLOR` to disable ANSI/ncurses
@@ -376,6 +378,15 @@ direction. Steering typed during a request is sent before the next request;
 steering typed during a command is sent with the command result before the next
 request. Live steering cannot alter a request already submitted, but it can
 guide the next turn.
+
+A lone `ESC` while a request or command runs is the interrupt gesture: the
+running turn unwinds with a `[request interrupted]` notice and the session
+stays alive at the next prompt, where `Ctrl+C` on a terminal would exit it.
+The TUI forwards the byte to the agent behind its pipe, so the gesture works
+the same there; at an idle or decision prompt `ESC` does nothing. Arrow and
+function keys are escape sequences — their bytes arrive glued to the `ESC`,
+which is how the two are told apart — and they pass through as edits, never
+as the interrupt.
 
 In the TUI and on a terminal, the interactive editor takes multiline input
 with `C-J` for a newline and Enter to submit, and edits with the Emacs-style

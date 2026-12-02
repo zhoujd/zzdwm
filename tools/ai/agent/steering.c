@@ -203,6 +203,30 @@ steering_poll_live_input (void)
         erase_live_input (1);
       else if (character == 4)
         erase_live_input (live_input.line_length);
+      else if (character == 27)
+        {
+          struct pollfd descriptor = { STDIN_FILENO, POLLIN, 0 };
+          int ready;
+
+          /* ESC alone interrupts: it sets the shared interrupt flags —
+             esc_interrupted keeps the session alive where a SIGINT would
+             end it — and the request or command the wait loops are
+             holding unwinds within their next 100ms tick. An escape
+             sequence (arrow and function keys) instead has bytes right
+             behind the ESC; a short poll tells the two apart, and the
+             sequence drains and drops whole, since it never carried
+             meaning for the steering line. */
+          ready = poll (&descriptor, 1, 30);
+          if (ready != 0)
+            {
+              while (read (STDIN_FILENO, &character, 1) == 1)
+                ;
+              continue;
+            }
+          esc_interrupted = 1;
+          interrupted = 1;
+          continue;
+        }
       else if (character == 21)
         {
           size_t start = live_input.line_length;
@@ -282,6 +306,21 @@ steering_set_idle_hook (void (*hook) (void))
   idle_hook = hook;
 }
 
+/* A forwarded interrupt byte that lands while a line reader already owns
+   stdin — the TUI armed the gesture just as the request ended — would
+   prefix the next typed answer. Leading ESC bytes never begin legitimate
+   input, so every reader drops them. */
+static void
+strip_leading_escapes (char *line)
+{
+  size_t skipped = 0;
+
+  while (line[skipped] == 27)
+    skipped++;
+  if (skipped != 0)
+    memmove (line, line + skipped, strlen (line + skipped) + 1);
+}
+
 static int
 read_line (const char *prompt, char *buffer, size_t capacity)
 {
@@ -319,6 +358,7 @@ read_line (const char *prompt, char *buffer, size_t capacity)
       while ((character = getchar ()) != EOF && character != '\n')
         ;
     }
+  strip_leading_escapes (buffer);
   return 0;
 }
 
@@ -400,6 +440,7 @@ steering_read_interactive_line (const char *prompt, char *buffer, size_t capacit
       while ((character = getc (terminal)) != EOF && character != '\n')
         ;
     }
+  strip_leading_escapes (buffer);
   return 0;
 }
 

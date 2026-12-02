@@ -3082,6 +3082,82 @@ class AgentTests(unittest.TestCase):
         self.assertIn(b"[usage] tokens: 100 in / 10 out, 1 rounds, context 100", output)
         self.assertNotIn(b"[You]: [usage]", output)
 
+    def run_interruptible_tty_agent(self, endpoint, arguments):
+        # Shared spawn for the ESC-interrupt tests: an agent on a pty
+        # against a delayed endpoint, so a request is reliably in flight
+        # when the test writes to the master.
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE] + arguments,
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "8",
+                "NO_COLOR": "1",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        os.close(slave)
+        register_pty_cleanup(self, process, master)
+        return process, master
+
+    def test_tty_esc_interrupts_request_and_keeps_session(self):
+        # ESC during a request unwinds it with the same [request
+        # interrupted] line a SIGINT prints, but the session stays: the
+        # prompt returns and the next turn answers.
+        endpoint = Endpoint([text_response("done"), text_response("after")], delay=3)
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        process, master = self.run_interruptible_tty_agent(endpoint, [])
+        output = read_until(master, b"[You]: ", 10)
+        os.write(master, b"hi\r")
+        time.sleep(1)  # the request is in flight against the 3s delay
+        os.write(master, b"\x1b")
+        output += read_until(master, b"[request interrupted]", 10)
+        self.assertIn(b"[request interrupted]", output)
+        output += read_until(master, b"[You]: ", 10)
+        os.write(master, b"again\r")
+        output += read_until(master, b"after", 20)
+        self.assertIn(b"after", output, f"session did not survive the interrupt:\n{output.decode(errors='replace')}")
+        os.write(master, b"/exit\r")
+        output += read_until(master, b"[bye]", 10)
+        self.assertIn(b"[bye]", output)
+        process.wait(timeout=5)
+
+    def test_tty_arrow_key_during_request_does_not_interrupt(self):
+        # Arrow keys are escape sequences: the disambiguation window must
+        # read the whole sequence and drop it, not treat the leading ESC
+        # as the interrupt gesture.
+        endpoint = Endpoint([text_response("done")], delay=3)
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        process, master = self.run_interruptible_tty_agent(endpoint, [])
+        output = read_until(master, b"[You]: ", 10)
+        os.write(master, b"hi\r")
+        time.sleep(1)
+        os.write(master, b"\x1b[D")  # left arrow
+        output += read_until(master, b"done", 15)
+        self.assertIn(b"done", output, f"arrow key derailed the request:\n{output.decode(errors='replace')}")
+        self.assertNotIn(b"[request interrupted]", output)
+        process.terminate()
+        process.wait(timeout=5)
+
+    def test_one_shot_esc_exit_code(self):
+        # A one-shot run has no next turn to keep, so ESC ends it with the
+        # cancelled status, like a SIGINT would.
+        endpoint = Endpoint([text_response("done")], delay=3)
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        process, master = self.run_interruptible_tty_agent(endpoint, ["-e", "diagnose"])
+        time.sleep(1)  # the single request is in flight
+        os.write(master, b"\x1b")
+        output = read_until(master, b"[request interrupted]", 10)
+        self.assertIn(b"[request interrupted]", output)
+        process.wait(timeout=10)
+        self.assertEqual(process.returncode, 130)
+
     def test_endpoint_http_error_keeps_agent_alive(self):
         result, endpoint = self.run_agent(
             [
@@ -5620,6 +5696,60 @@ class AgentTests(unittest.TestCase):
                 break
             time.sleep(0.2)
         self.assertNotIn("1 running", output, f"jobs border did not clear:\n{output}")
+        subprocess.run(["tmux", "send-keys", "-t", server, "F1"], check=True, timeout=5)
+
+    def test_tui_esc_interrupts_request_and_keeps_session(self):
+        # ESC is the interrupt gesture while the agent is busy: the TUI
+        # forwards the byte to the backend, the request unwinds with
+        # [request interrupted], and the session survives — the next
+        # submit gets its answer.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the TUI ESC interrupt")
+        endpoint = Endpoint([text_response("done"), text_response("after")], delay=3)
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-esc-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "8",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-n", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        time.sleep(0.3)
+        subprocess.run(["tmux", "send-keys", "-t", server, "hi", "Enter"], check=True, timeout=5)
+        time.sleep(1)  # the request is in flight against the 3s delay
+        subprocess.run(["tmux", "send-keys", "-t", server, "Escape"], check=True, timeout=5)
+        deadline = time.monotonic() + 10
+        output = ""
+        while time.monotonic() < deadline:
+            output = self.capture_tui(server)
+            if "[request interrupted]" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("[request interrupted]", output, f"ESC did not interrupt the request:\n{output}")
+        subprocess.run(["tmux", "send-keys", "-t", server, "again", "Enter"], check=True, timeout=5)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            output = self.capture_tui(server)
+            if "after" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("after", output, f"session did not survive the interrupt:\n{output}")
         subprocess.run(["tmux", "send-keys", "-t", server, "F1"], check=True, timeout=5)
 
     def test_tui_renders_streamed_text(self):

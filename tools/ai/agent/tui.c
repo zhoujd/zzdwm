@@ -1354,6 +1354,11 @@ tui_main (int argc, char **argv)
   sigaction (SIGTERM, &action, NULL);
   setlocale (LC_ALL, "");
   initscr ();
+  /* keypad() makes ncurses hold a lone ESC while it waits to see whether
+     arrow or function-key bytes follow; the default second of doubt
+     would make the interrupt gesture feel dead. A tenth is far more
+     than a terminal needs to deliver a whole sequence. */
+  set_escdelay (100);
   initialize_styling ();
   nonl ();
   cbreak ();
@@ -1421,6 +1426,19 @@ tui_main (int argc, char **argv)
         {
           quit_press_time = 0;
           redraw_input_title ();
+        }
+      /* ESC is the interrupt gesture while the agent is busy: the byte
+         travels to the backend's live-input poll, the request or command
+         unwinds, and [request interrupted] comes back through the panes.
+         At an idle prompt there is nothing to interrupt, and during a
+         decision the backend blocks reading an answer line that must
+         not swallow the byte — both leave ESC inert. */
+      if (key == 27 && input_mode == INPUT_MULTILINE
+          && (ai_request_active || live_steering_active))
+        {
+          if (write_all (agent_stdin, "\x1b", 1) < 0)
+            write_line (PANE_THOUGHTS, "error: unable to send the interrupt to agent");
+          continue;
         }
       if (key == KEY_RESIZE)
         {

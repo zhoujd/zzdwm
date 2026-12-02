@@ -1428,6 +1428,12 @@ transport_call_endpoint_threaded (const char **response_body, char *response_sto
       print_formatted ("[request interrupted]\n");
       pthread_cond_destroy (&wait.completed_cond);
       pthread_mutex_destroy (&wait.mutex);
+      /* The ESC abort leaves agent_exit_status at EXIT_SUCCESS, and a
+         plain -0 return would read as success: the caller would parse
+         the NULL body as a malformed answer. Report it as the cancelled
+         turn it is; ai.c turns that into a kept-alive session. */
+      if (esc_interrupted)
+        return -EXIT_CANCELLED;
       return -agent_exit_status;
     }
   pthread_join (wait.worker, &thread_result);
