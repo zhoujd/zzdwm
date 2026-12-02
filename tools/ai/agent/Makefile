@@ -137,12 +137,12 @@ clean:
 	rm -f *.o $(TARGET) $(VERSION_HEADER) $(BUILD_FLAGS_FILE) \
 	      $(BUILD_FLAGS_FILE).tmp
 
-test: $(TARGET)
+test:
 	python3 test/test_agent.py
 
 # Kept out of "test": these cases replay full sessions and compile the
 # patched files with cc, which not every CI runner can do.
-test-ai: $(TARGET)
+test-ai:
 	python3 test/test_ai.py
 
 FORCE:
