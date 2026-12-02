@@ -321,45 +321,139 @@ strip_leading_escapes (char *line)
     memmove (line, line + skipped, strlen (line + skipped) + 1);
 }
 
+/* Input drained from the pipe but not yet handed to a reader. A buffered
+   fgets used to give this read-ahead for free: its FILE buffer swallowed
+   a piped writer's whole submission at once, the first line went to its
+   reader, and the rest waited where the live-input poller — which reads
+   the pipe itself, so it must not find them — could not touch them,
+   becoming later prompts instead of steering. The stash keeps that
+   contract under the poll-based idle wait below. */
+static char input_stash[MAX_LINE + 1];
+static size_t input_stash_length;
+static int input_stash_eof;
+static int input_stash_discard;
+
+/* Pull the next complete line out of the stash, truncated to the capacity
+   a bounded read would have honored; return 0 when none is there. */
+static int
+take_stash_line (char *buffer, size_t capacity)
+{
+  char *newline = memchr (input_stash, '\n', input_stash_length);
+  size_t length;
+
+  if (newline == NULL)
+    return 0;
+  length = (size_t)(newline - input_stash);
+  if (length >= capacity)
+    length = capacity - 1;
+  memcpy (buffer, input_stash, length);
+  buffer[length] = 0;
+  input_stash_length -= (size_t)(newline + 1 - input_stash);
+  memmove (input_stash, newline + 1, input_stash_length);
+  strip_leading_escapes (buffer);
+  return 1;
+}
+
+/* Read one line of piped stdin into `buffer` (newline stripped, truncated
+   at `capacity`); return 0, or -1 on EOF with nothing pending or a hard
+   read error. The wait polls in half-second slices and hands each timeout
+   to the idle hook — sleeping in a blocking read would hold every event
+   hostage until the next line arrives, and a job that exits while the
+   piped prompt idles would stay unreported until the human types. */
+static int
+read_piped_line (char *buffer, size_t capacity)
+{
+  for (;;)
+    {
+      struct pollfd descriptor = { STDIN_FILENO, POLLIN, 0 };
+      int timeout = idle_hook != NULL ? 500 : -1;
+      int ready;
+      ssize_t got;
+
+      if (input_stash_discard)
+        {
+          /* The oversized line already returned its truncated head; the
+             rest of it goes to the pile until its newline arrives. */
+          char *newline = memchr (input_stash, '\n', input_stash_length);
+
+          input_stash_length = newline == NULL ? 0
+                               : input_stash_length - (size_t)(newline + 1 - input_stash);
+          if (newline != NULL)
+            {
+              memmove (input_stash, newline + 1, input_stash_length);
+              input_stash_discard = 0;
+            }
+          else if (!input_stash_eof)
+            continue;
+          return 0;
+        }
+      if (take_stash_line (buffer, capacity))
+        return 0;
+      if (input_stash_length == sizeof (input_stash))
+        {
+          /* A full stash with no newline is one oversized line: hand back
+             the head truncated, then drop the rest like the overflow
+             drain of a bounded read. */
+          size_t length = capacity - 1;
+
+          if (length > input_stash_length)
+            length = input_stash_length;
+          memcpy (buffer, input_stash, length);
+          buffer[length] = 0;
+          strip_leading_escapes (buffer);
+          input_stash_length = 0;
+          input_stash_discard = 1;
+          return 0;
+        }
+      if (input_stash_eof)
+        {
+          size_t length = input_stash_length;
+
+          if (length == 0)
+            return -1;
+          /* A final line the writer never newline-terminated still
+             counts, the way a last fgets would return it. */
+          if (length >= capacity)
+            length = capacity - 1;
+          memcpy (buffer, input_stash, length);
+          buffer[length] = 0;
+          input_stash_length = 0;
+          strip_leading_escapes (buffer);
+          return 0;
+        }
+      ready = poll (&descriptor, 1, timeout);
+      if (ready < 0)
+        {
+          /* Without SA_RESTART, a SIGINT or SIGTERM lands as EINTR —
+             only those two have handlers here — and the blocking read
+             this replaced failed the same way, letting the caller's
+             idle-exit check turn the signal into leaving. */
+          return -1;
+        }
+      if (ready == 0)
+        {
+          idle_hook ();
+          continue;
+        }
+      got = read (STDIN_FILENO, input_stash + input_stash_length,
+                  sizeof (input_stash) - input_stash_length);
+      if (got < 0)
+        return -1;
+      if (got == 0)
+        {
+          input_stash_eof = 1;
+          continue;
+        }
+      input_stash_length += (size_t)got;
+    }
+}
+
 static int
 read_line (const char *prompt, char *buffer, size_t capacity)
 {
-  size_t length;
-  int character;
-
   if (prompt != NULL && prompt[0] != 0)
     print_formatted ("%s\n", prompt);
-  if (idle_hook != NULL)
-    {
-      /* Sleeping in fgets holds every event hostage until the next line
-         arrives: a job that exits while the piped prompt idles would
-         stay unreported until the human types. Poll the pipe instead and
-         give the registered hook each timeout — the reap it does prints
-         the exit and the fresh [jobs] line while the prompt stays open. */
-      for (;;)
-        {
-          struct pollfd descriptor = { STDIN_FILENO, POLLIN, 0 };
-          int ready = poll (&descriptor, 1, 500);
-
-          if (ready > 0)
-            break;
-          if (ready < 0 && errno != EINTR)
-            return -1;
-          idle_hook ();
-        }
-    }
-  if (fgets (buffer, (int)capacity, stdin) == NULL)
-    return -1;
-  length = strlen (buffer);
-  if (length > 0 && buffer[length - 1] == '\n')
-    buffer[length - 1] = 0;
-  else
-    {
-      while ((character = getchar ()) != EOF && character != '\n')
-        ;
-    }
-  strip_leading_escapes (buffer);
-  return 0;
+  return read_piped_line (buffer, capacity);
 }
 
 int
@@ -422,26 +516,35 @@ steering_read_interactive_line (const char *prompt, char *buffer, size_t capacit
     print_formatted ("%s", prompt);
   else
     print_formatted ("%s\n", prompt);
-  if (fgets (buffer, (int)capacity, terminal) == NULL)
+  if (from_tty || isatty (STDIN_FILENO))
     {
+      /* A real terminal keeps the plain blocking fgets: canonical mode
+         owns the line editing, and nothing polls this prompt. */
+      if (fgets (buffer, (int)capacity, terminal) == NULL)
+        {
+          if (from_tty)
+            fclose (terminal);
+          return -1;
+        }
+      length = strlen (buffer);
+      if (length > 0 && buffer[length - 1] == '\n')
+        buffer[length - 1] = 0;
+      else
+        {
+          int character;
+
+          while ((character = getc (terminal)) != EOF && character != '\n')
+            ;
+        }
       if (from_tty)
         fclose (terminal);
-      return -1;
+      strip_leading_escapes (buffer);
+      return 0;
     }
-  if (from_tty)
-    fclose (terminal);
-  length = strlen (buffer);
-  if (length > 0 && buffer[length - 1] == '\n')
-    buffer[length - 1] = 0;
-  else
-    {
-      int character;
-
-      while ((character = getc (terminal)) != EOF && character != '\n')
-        ;
-    }
-  strip_leading_escapes (buffer);
-  return 0;
+  /* Piped answers ride the same stash the prompt reader drains, so one
+     writer's submission is consumed in order whether the lines between
+     the prompts go to this reader or that one. */
+  return read_piped_line (buffer, capacity);
 }
 
 int

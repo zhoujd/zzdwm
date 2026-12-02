@@ -1551,13 +1551,6 @@ ai_main (int argc, char **argv)
   if (one_shot && build_one_shot_prompt (prompt, sizeof (prompt)) < 0)
     return 1;
   setup_runtime ();
-  /* The piped prompt reader polls stdin before it blocks in fgets, so
-     nothing may read ahead of the line it returns: a buffered stdin
-     would swallow the empty submit line of the TUI's "text\n\n" writes
-     into the FILE buffer, where poll cannot see it, and the prompt
-     would stall until the next key. Unbuffered, the pipe itself stays
-     the one source of truth for what has arrived. */
-  setvbuf (stdin, NULL, _IONBF, 0);
   if (!one_shot)
     print_startup_banner ();
   if (open_session () < 0)

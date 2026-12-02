@@ -42,11 +42,11 @@ void steering_end_live_input (void);
 /* Whether C-J / Enter can be told apart (a real terminal is attached). */
 int steering_multiline_keys_active (void);
 
-/* Register the idle activity the line readers run while they wait: with a
-   hook set, read_line polls stdin instead of sleeping in fgets and calls
-   the hook on each poll timeout, so background-job exits reach the screen
+/* Register the idle activity the piped line readers run while they wait:
+   with a hook set, the wait polls stdin in half-second slices and calls
+   the hook on each timeout, so background-job exits reach the screen
    while a piped prompt (the TUI) idles. NULL (the default) keeps the
-   plain blocking read. */
+   plain blocking wait. */
 void steering_set_idle_hook (void (*hook) (void));
 
 /* Read one line (`steering_read_multiline`) or a multi-line block from
