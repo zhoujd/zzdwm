@@ -138,6 +138,30 @@ void exceptionWithObject(Object *object, char *format, ...) {
   longjmp(*exceptionEnv, 1);
 }
 
+/* Host interrupt: an embedder may install a step hook to make long or
+ * runaway evaluation stoppable (the ai agent wires its ESC gesture this
+ * way). NULL — the default — leaves evaluation untouched, so hosts that
+ * never set a hook pay one pointer test per step at most.
+ */
+static TinyLispStepHook stepHook = NULL;
+
+#define STEP_CHECK_INTERVAL 1024
+
+static void
+stepHookCheck(void)
+{
+  static unsigned countdown = STEP_CHECK_INTERVAL;
+
+  if (stepHook == NULL)
+    return;
+  if (--countdown == 0)
+    {
+      countdown = STEP_CHECK_INTERVAL;
+      if (stepHook() != 0)
+        exception("evaluation interrupted by host");
+    }
+}
+
 static void
 bufferPutc(Buffer *buffer, char value)
 {
@@ -959,6 +983,149 @@ Object *primitiveCountChar(Object **args, GC_PARAM) {
   return newNumber((double) count, GC_ROOTS);
 }
 
+/* String pieces copied byte-exact (newObjectWithString, the same
+ * allocation callHost uses) rather than newStringWithLength, whose
+ * reader service unescapes backslash sequences: substring, concat, and
+ * split must reproduce their input bytes verbatim. All scanning works
+ * in offsets from the traced string because collection moves objects. */
+
+Object *primitiveStringLength(Object **args, GC_PARAM) {
+  if ((*args)->car->type != TYPE_STRING)
+    exceptionWithObject((*args)->car, "is not a string");
+  return newNumber((double) strlen((*args)->car->string), GC_ROOTS);
+}
+
+Object *primitiveSubstring(Object **args, GC_PARAM) {
+  GC_TRACE(gcString, (*args)->car);
+  double startValue = (*args)->cdr->car->number;
+  double endValue = (double) -1;
+  size_t length;
+  long start, end;
+
+  if ((*gcString)->type != TYPE_STRING)
+    exceptionWithObject(*gcString, "is not a string");
+  if ((*args)->cdr->car->type != TYPE_NUMBER
+      || startValue != (double) (long) startValue)
+    exceptionWithObject((*args)->cdr->car, "is not an integer");
+  if ((*args)->cdr->cdr != nil) {
+    endValue = (*args)->cdr->cdr->car->number;
+    if ((*args)->cdr->cdr->car->type != TYPE_NUMBER
+        || endValue != (double) (long) endValue)
+      exceptionWithObject((*args)->cdr->cdr->car, "is not an integer");
+  }
+  length = strlen((*gcString)->string);
+  start = (long) startValue;
+  end = endValue < 0 ? (long) length : (long) endValue;
+  if (start < 0 || end < start || end > (long) length)
+    exceptionWithObject(*gcString, "is out of range for substring");
+
+  {
+    size_t piece = (size_t) (end - start);
+    Object *object = newObjectWithString(TYPE_STRING, piece + 1, GC_ROOTS);
+
+    memcpy(object->string, (*gcString)->string + start, piece);
+    object->string[piece] = 0;
+    return object;
+  }
+}
+
+Object *primitiveConcat(Object **args, GC_PARAM) {
+  GC_TRACE(gcArgs, *args);
+  GC_TRACE(gcPiece, nil);
+  size_t total = 0;
+  size_t used = 0;
+
+  for (Object *arg = *gcArgs; arg != nil; arg = arg->cdr) {
+    if (arg->car->type != TYPE_STRING)
+      exceptionWithObject(arg->car, "is not a string");
+    total += strlen(arg->car->string);
+  }
+  *gcPiece = newObjectWithString(TYPE_STRING, total + 1, GC_ROOTS);
+  for (Object *arg = *gcArgs; arg != nil; arg = arg->cdr) {
+    size_t length = strlen(arg->car->string);
+
+    memcpy((*gcPiece)->string + used, arg->car->string, length);
+    used += length;
+  }
+  (*gcPiece)->string[used] = 0;
+  return *gcPiece;
+}
+
+/* (split string [separator]) — the pieces of a string. Without a
+ * separator, or with an empty one, they are the maximal runs of
+ * non-whitespace; with one, they sit between its occurrences and empty
+ * pieces stay. An empty string splits to nil. The list is built by
+ * prepending, then relinked in order — the relink allocates nothing,
+ * so its raw pointers stay valid.
+ */
+Object *primitiveSplit(Object **args, GC_PARAM) {
+  GC_TRACE(gcText, (*args)->car);
+  GC_TRACE(gcSeparator, nil);
+  GC_TRACE(gcList, nil);
+  GC_TRACE(gcPiece, nil);
+  size_t textLength;
+  size_t offset = 0;
+
+  if ((*gcText)->type != TYPE_STRING)
+    exceptionWithObject(*gcText, "is not a string");
+  textLength = strlen((*gcText)->string);
+  if ((*args)->cdr != nil) {
+    *gcSeparator = (*args)->cdr->car;
+    if ((*gcSeparator)->type != TYPE_STRING)
+      exceptionWithObject(*gcSeparator, "is not a string");
+  }
+  if (textLength == 0)
+    return nil;
+
+  if (*gcSeparator == nil || (*gcSeparator)->string[0] == 0) {
+    while (offset < textLength) {
+      size_t start;
+
+      while (offset < textLength && strchr(" \t\r\n", (*gcText)->string[offset]) != NULL)
+        offset++;
+      if (offset >= textLength)
+        break;
+      start = offset;
+      while (offset < textLength && strchr(" \t\r\n", (*gcText)->string[offset]) == NULL)
+        offset++;
+      *gcPiece = newObjectWithString(TYPE_STRING, offset - start + 1, GC_ROOTS);
+      memcpy((*gcPiece)->string, (*gcText)->string + start, offset - start);
+      (*gcPiece)->string[offset - start] = 0;
+      *gcList = newCons(gcPiece, gcList, GC_ROOTS);
+    }
+  } else {
+    size_t separatorLength = strlen((*gcSeparator)->string);
+
+    for (;;) {
+      const char *found = strstr((*gcText)->string + offset, (*gcSeparator)->string);
+      size_t piece = found != NULL ? (size_t) (found - ((*gcText)->string + offset))
+                                   : textLength - offset;
+
+      *gcPiece = newObjectWithString(TYPE_STRING, piece + 1, GC_ROOTS);
+      memcpy((*gcPiece)->string, (*gcText)->string + offset, piece);
+      (*gcPiece)->string[piece] = 0;
+      *gcList = newCons(gcPiece, gcList, GC_ROOTS);
+      if (found == NULL)
+        break;
+      offset += piece + separatorLength;
+    }
+  }
+
+  {
+    Object *forward = nil;
+    Object *current = *gcList;
+
+    while (current != nil) {
+      Object *next = current->cdr;
+
+      current->cdr = forward;
+      forward = current;
+      current = next;
+    }
+    return forward;
+  }
+}
+
 Object *primitiveCar(Object **args, GC_PARAM) {
   Object *first = (*args)->car;
 
@@ -1080,6 +1247,10 @@ Primitive primitives[] = {
   { "eq",     2,  2, primitiveEq           },
   { "fboundp", 1, 1, primitiveFboundp      },
   { "count-char", 2, 2, primitiveCountChar },
+  { "string-length", 1, 1, primitiveStringLength },
+  { "substring", 2, 3, primitiveSubstring },
+  { "concat", 0, -1, primitiveConcat },
+  { "split", 1, 2, primitiveSplit },
   { "car",    1,  1, primitiveCar          },
   { "cdr",    1,  1, primitiveCdr          },
   { "cons",   2,  2, primitiveCons         },
@@ -1328,6 +1499,8 @@ Object *evalExpr(Object **object, Object **env, GC_PARAM) {
   GC_TRACE(gcBody, nil);
 
   for (;;) {
+    stepHookCheck();
+
     if ((*gcObject)->type == TYPE_SYMBOL)
       return envLookup(*gcObject, *gcEnv);
     if ((*gcObject)->type != TYPE_CONS)
@@ -1533,6 +1706,8 @@ runBytecode (Object **gcFunc, Object **gcEnv, GC_PARAM)
 
   for (;;)
     {
+      stepHookCheck ();
+
       Object *function = *gcFunc;
       size_t length = function->size - sizeof (Object);
       unsigned char *code;
@@ -2298,6 +2473,12 @@ tiny_lisp_define_host(const char *name, HostFunction function)
   hostDefinitions[hostDefinitionCount].eval = function;
   ++hostDefinitionCount;
   return 1;
+}
+
+void
+tiny_lisp_set_step_hook(TinyLispStepHook hook)
+{
+  stepHook = hook;
 }
 
 static int

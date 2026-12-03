@@ -720,6 +720,20 @@ evaluate_example_file (const char *filename, char *result, size_t result_size)
   return status;
 }
 
+/* Counts step-hook invocations and asks the interpreter to abort after
+   two of them. The threshold stays low because the while macro recurses
+   and an infinite loop grows the heap on its own, so the hook must win
+   the race against heap exhaustion. */
+
+static int hook_steps;
+
+static int
+counting_step_hook (void)
+{
+  hook_steps++;
+  return hook_steps >= 2;
+}
+
 int
 main (void)
 {
@@ -1734,6 +1748,65 @@ main (void)
 
     assert (evaluate ("(find-file \"/nonexistent-smart-file.c\")") == TRUE);
     assert (strcmp (visited_file, "/nonexistent-smart-file.c") == 0);
+  }
+
+  {
+    char result[LISP_OUTPUT_SIZE];
+
+    /* The string primitives the ai agent's Lisp embedding shares:
+       byte-exact pieces, offsets validated, and split's two modes. */
+    assert (tiny_lisp_eval ("(string-length \"hello\")", result, sizeof (result)) == 1);
+    assert (strcmp (result, "5") == 0);
+    assert (tiny_lisp_eval ("(string-length \"\")", result, sizeof (result)) == 1);
+    assert (strcmp (result, "0") == 0);
+    assert (tiny_lisp_eval ("(string-length 12)", result, sizeof (result)) == 0);
+
+    assert (tiny_lisp_eval ("(substring \"hello world\" 6)", result, sizeof (result)) == 1);
+    assert (strcmp (result, "\"world\"") == 0);
+    assert (tiny_lisp_eval ("(substring \"hello\" 0 4)", result, sizeof (result)) == 1);
+    assert (strcmp (result, "\"hell\"") == 0);
+    assert (tiny_lisp_eval ("(substring \"hello\" 4 4)", result, sizeof (result)) == 1);
+    assert (strcmp (result, "\"\"") == 0);
+    assert (tiny_lisp_eval ("(substring \"hello\" 0 6)", result, sizeof (result)) == 0);
+    assert (tiny_lisp_eval ("(substring \"hello\" -1)", result, sizeof (result)) == 0);
+    assert (tiny_lisp_eval ("(substring \"hello\" 2 1)", result, sizeof (result)) == 0);
+    assert (tiny_lisp_eval ("(substring \"hello\" 0 1.5)", result, sizeof (result)) == 0);
+
+    assert (tiny_lisp_eval ("(concat \"foo\" \"bar\")", result, sizeof (result)) == 1);
+    assert (strcmp (result, "\"foobar\"") == 0);
+    assert (tiny_lisp_eval ("(concat)", result, sizeof (result)) == 1);
+    assert (strcmp (result, "\"\"") == 0);
+    assert (tiny_lisp_eval ("(concat \"a\" \"b\" \"c\" \"d\" \"e\" \"f\" \"g\" \"h\" \"i\" \"j\")",
+                            result, sizeof (result)) == 1);
+    assert (strcmp (result, "\"abcdefghij\"") == 0);
+    assert (tiny_lisp_eval ("(concat \"a\" 2)", result, sizeof (result)) == 0);
+
+    assert (tiny_lisp_eval ("(split \"  a b  c \")", result, sizeof (result)) == 1);
+    assert (strcmp (result, "(\"a\" \"b\" \"c\")") == 0);
+    assert (tiny_lisp_eval ("(split \"\")", result, sizeof (result)) == 1);
+    assert (strcmp (result, "nil") == 0);
+    assert (tiny_lisp_eval ("(split \"a,b,,b\" \",\")", result, sizeof (result)) == 1);
+    assert (strcmp (result, "(\"a\" \"b\" \"\" \"b\")") == 0);
+    assert (tiny_lisp_eval ("(split \"a--b\" \"--\")", result, sizeof (result)) == 1);
+    assert (strcmp (result, "(\"a\" \"b\")") == 0);
+    assert (tiny_lisp_eval ("(nth 1 (split \"one two\"))", result, sizeof (result)) == 1);
+    assert (strcmp (result, "\"two\"") == 0);
+    assert (tiny_lisp_eval ("(split \"a b\" \" \")", result, sizeof (result)) == 1);
+    assert (strcmp (result, "(\"a\" \"b\")") == 0);
+  }
+
+  /* The step hook lets the host abort a running evaluation, so a stuck
+     Lisp program ends in an error instead of hanging the editor. The
+     hook never fires while unset, and clearing it restores normal
+     evaluation. */
+  {
+    hook_steps = 0;
+    tiny_lisp_set_step_hook (counting_step_hook);
+    assert (evaluate ("(while t t)") == FALSE);
+    assert (hook_steps == 2);
+    assert (strcmp (lisp_message, "[Lisp error: error: evaluation interrupted by host]") == 0);
+    tiny_lisp_set_step_hook (NULL);
+    assert (evaluate ("(+ 40 2)") == TRUE);
   }
 
   puts ("lisp tests passed");
