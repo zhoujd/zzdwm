@@ -15,6 +15,8 @@ samples belong in [`examples`](../examples).
   connection exposed to Lisp.
 - [`lisp-extensions.md`](lisp-extensions.md) — completed implementation notes
   for Lisp runtime loading, editor bridges, messaging, and floating point.
+- [`lisp-bytecode.md`](lisp-bytecode.md) — design record for the Tiny Lisp
+  bytecode compiler and virtual machine.
 - [`script-mode.md`](script-mode.md) — completed implementation notes for
   non-interactive Lisp scripts and shebang support.
 - [`dired-lisp.md`](dired-lisp.md) — completed implementation notes for the
