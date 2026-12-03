@@ -216,7 +216,7 @@ on_signal (int signal_number)
 static void
 usage (FILE *stream)
 {
-  fprintf (stream, "Usage: ai-tui [options]\n"
+  fprintf (stream, "Usage: ai tui [options]\n"
                    "\n"
                    "Options:\n"
                    "-C, --cwd <dir>      set the workspace directory\n"
@@ -393,7 +393,7 @@ parse_arguments (int argc, char **argv)
         }
       else if (strcmp (argv[index], "--version") == 0)
         {
-          printf ("ai-tui %s %s %s\n", VERSION, BUILD_DATE, BUILD_REVISION);
+          printf ("ai tui %s %s %s\n", VERSION, BUILD_DATE, BUILD_REVISION);
           exit (0);
         }
       else if (strcmp (argv[index], "--init-config") == 0)
