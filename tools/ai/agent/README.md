@@ -478,7 +478,7 @@ the model asks the human to run `/skill <name>`, which the agent
 itself reads and injects.
 
 Lisp plugins add human-typed slash commands written in the Tiny Lisp
-interpreter — the same bytecode compiler and stack VM MicroEMACS embeds,
+interpreter — the same bytecode compiler and stack VM embeds,
 kept here as a self-contained copy that may grow with the agent — with
 `defmacro` and the string primitives `string-length`, `substring`,
 `concat`, and `split`. At startup the agent evaluates `.agents/lisp/*.l`
