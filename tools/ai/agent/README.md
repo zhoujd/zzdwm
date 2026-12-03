@@ -475,4 +475,38 @@ and notes that user-level skills sit outside a `-C` workspace — there
 the model asks the human to run `/skill <name>`, which the agent
 itself reads and injects.
 
+Lisp plugins add human-typed slash commands written in the Tiny Lisp
+interpreter — the same bytecode compiler and stack VM MicroEMACS embeds,
+kept here as a self-contained copy that may grow with the agent — with
+`defmacro` and the string primitives `string-length`, `substring`,
+`concat`, and `split`. At startup the agent evaluates `.agents/lisp/*.l`
+from the working directory, then `~/.ai/lisp/*.l` (`.lisp` and `.mel`
+count too). Files load in sorted name order within budgets of 64 files
+and 256 KiB each, a user-level file whose name a project plugin already
+uses is skipped, and one that fails to parse or evaluate leaves a
+warning without aborting startup — a broken plugin never blocks the
+agent. One-shot runs skip plugin loading entirely.
+
+A plugin registers a command with
+`(ai-define-command "name" "description" #'handler)` — the name must be
+a plain word and cannot shadow a built-in command — and `/plugins`
+lists what loaded with each source file. Typing `/name argument` runs
+`(handler)` with the argument text available through `(ai-args)`. The
+return value is ignored by design: handlers report to two different
+readers, `ai-print` for the human and `ai-send` for the model.
+
+Handlers call host functions: `ai-read-file` and `ai-list-dir` read
+inside the workspace scope, `ai-getenv` reads the environment,
+`ai-print` displays text, `ai-send` records text the next request sees
+tagged as plugin output from a command the human ran rather than a tool
+result, `ai-run` runs a shell command through the same approval and
+Landlock path as model commands, and `ai-complete` makes one buffered
+request to the configured endpoint and returns the answer text. The
+last three are effectful and only work inside a command handler, so
+auto-loaded plugin code cannot run shells, contact the endpoint, or
+inject conversation text on its own. A long-running evaluation is
+interruptible the same way a model request is.
+`examples/notes.l` is a small plugin showing the shape, from argument
+parsing to context injection.
+
 `ai --version` reports the program version, build date, and short Git commit ID.

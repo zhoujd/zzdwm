@@ -5,6 +5,12 @@ TARGET = ai
 DEST ?= /usr/local/bin
 VERSION_HEADER = version.h
 
+# The Tiny Lisp interpreter is a self-contained copy of the MicroEMACS
+# interpreter, so this directory builds and packages on its own. The
+# copies start identical but belong to their embeddings and may diverge
+# when one needs a feature the other does not. -DAI selects the 4 KiB
+# host-result buffer tinylisp.h sizes for AI-capable embeddings.
+
 # Objects comprising the agent. One binary holds the backend, the
 # ncurses TUI, and the editor, so every toolchain links ncursesw.
 
@@ -30,10 +36,24 @@ OBJ := \
 	run.o \
 	state.o \
 	steering.o \
-	transport.o
+	transport.o \
+	lisp.o \
+	tinylisp.o
 
 HEADERS = def.h cli.h editor.h tool.h toolcall.h skill.h msg.h landlock.h config.h \
-	util.h json.h jobs.h prompt.h run.h session.h state.h steering.h transport.h
+	util.h json.h jobs.h prompt.h run.h session.h state.h steering.h transport.h \
+	lisp.h
+
+# Unused parameters are intrinsic to tinylisp.c's GC_PARAM convention,
+# so it compiles with the same -Wno-unused-parameter MicroEMACS uses.
+# Both objects take -DAI so they agree on the 4 KiB host-result buffer
+# tinylisp.h sizes for AI-capable embeddings.
+
+tinylisp.o: tinylisp.c tinylisp.h
+	$(CC) -c $(CFLAGS) -DAI -Wno-unused-parameter $<
+
+lisp.o: lisp.c lisp.h tinylisp.h
+	$(CC) -c $(CFLAGS) -DAI $<
 
 # Compiler, linker, and their flags. DEBUG keeps the static link and
 # the hardening flags but swaps -Os for -g -O0 and drops the link-time
@@ -139,6 +159,7 @@ clean:
 
 test:
 	python3 test/test_agent.py
+	python3 test/test_lisp.py
 
 # Kept out of "test": these cases replay full sessions and compile the
 # patched files with cc, which not every CI runner can do.

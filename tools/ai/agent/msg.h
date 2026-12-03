@@ -99,4 +99,8 @@ int msg_resume (const char *path);
    in sync whenever the configured or switched model changes. */
 void msg_set_model (const char *name);
 
+/* The current model name, for one-shot requests built outside the main
+   request path. */
+const char *msg_model_name (void);
+
 #endif

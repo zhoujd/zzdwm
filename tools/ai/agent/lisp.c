@@ -1,0 +1,699 @@
+/* The Tiny Lisp embedding: plugins and slash commands.
+
+   The interpreter core is shared with MicroEMACS (tinylisp.c, compiled
+   from its tree with -DAI for the 4 KiB host-result buffer). This module
+   is the host binding: it registers the ai-* functions plugin code
+   calls, loads .agents/lisp and ~/.ai/lisp sources at startup, and runs
+   the commands they define when the human types /name at the prompt.
+
+   The security shape mirrors the agent's own: reads are confined to the
+   workspace and need no approval; shell, conversation injection, and
+   model requests are only reachable while a human-typed command handler
+   is running, and the shell path passes the same approval, timeout, and
+   Landlock machinery model commands use. */
+
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "def.h"
+#include "cli.h"
+#include "cJSON.h"
+#include "lisp.h"
+#include "msg.h"
+#include "run.h"
+#include "state.h"
+#include "tinylisp.h"
+#include "tool.h"
+#include "transport.h"
+#include "util.h"
+
+#define MAX_LISP_COMMANDS 64
+#define MAX_PLUGIN_FILES 64
+#define MAX_PLUGIN_NAME 128
+#define MAX_PLUGIN_SIZE (256 * 1024)
+#define MAX_LISP_SEND (16 * 1024)
+#define MAX_COMPLETE_PROMPT MAX_COMMAND
+#define MAX_COMPLETE_REQUEST (MAX_COMPLETE_PROMPT * 6 + 256)
+
+static LispCommand commands[MAX_LISP_COMMANDS];
+static size_t command_count;
+
+static char plugin_files[MAX_PLUGIN_FILES][MAX_PLUGIN_NAME];
+static size_t plugin_file_count;
+
+static char scope_root[PATH_MAX];
+static char current_source[MAX_PATH];
+static char current_args[MAX_COMMAND];
+static int in_handler;
+static int hosts_registered;
+
+/* Built-in slash commands keep priority: dispatch checks them first, so
+   a plugin command that shadows one could never run. Registering such a
+   name is rejected here instead. */
+static const char *builtin_commands[] = {
+  "new",     "compact", "force",  "quiet",  "refresh", "model",
+  "skills",  "skill",   "file",   "plugins", "help",   "exit",
+  "quit"
+};
+
+/* Host return codes: 0 raises a Lisp error ("host command failed: <name>"),
+   TINY_LISP_HOST_NIL is nil, TINY_LISP_HOST_STRING is the result buffer,
+   anything else is t. */
+
+static int
+is_builtin_command (const char *name)
+{
+  size_t index;
+
+  for (index = 0; index < sizeof (builtin_commands) / sizeof (builtin_commands[0]); index++)
+    if (strcmp (builtin_commands[index], name) == 0)
+      return 1;
+  return 0;
+}
+
+/* A command name is a bare word after the slash; a function name must be
+   a plain Lisp symbol so (fn) cannot smuggle another expression in. */
+static int
+is_plain_word (const char *text)
+{
+  size_t index;
+
+  for (index = 0; text[index] != 0; index++)
+    if (text[index] == '/' || isspace ((unsigned char) text[index]))
+      return 0;
+  return 1;
+}
+
+static int
+is_symbol_name (const char *text)
+{
+  static const char *valid = "!#$%&*+-./:<=>?@^_~";
+  size_t index;
+
+  for (index = 0; text[index] != 0; index++)
+    if (!isalnum ((unsigned char) text[index]) && strchr (valid, text[index]) == NULL)
+      return 0;
+  return 1;
+}
+
+static LispCommand *
+find_command (const char *name)
+{
+  size_t index;
+
+  for (index = 0; index < command_count; index++)
+    if (strcmp (commands[index].name, name) == 0)
+      return &commands[index];
+  return NULL;
+}
+
+/* ai-define-command "name" "description" #'handler — the handler is a
+   zero-argument function; it reads the command line's argument text
+   through (ai-args). Registering again replaces the earlier entry. */
+static int
+host_define_command (int argc, const char *const *argv, char *result, size_t result_size)
+{
+  LispCommand *command;
+
+  (void) result;
+  (void) result_size;
+  if (argc != 3 || argv[0][0] == 0 || strlen (argv[0]) >= sizeof (commands[0].name)
+      || argv[1][0] == 0 || strlen (argv[1]) >= sizeof (commands[0].description)
+      || argv[2][0] == 0 || strlen (argv[2]) >= sizeof (commands[0].function))
+    return 0;
+  if (!is_plain_word (argv[0]) || !is_symbol_name (argv[2]))
+    return 0;
+  if (is_builtin_command (argv[0]))
+    return 0;
+
+  command = find_command (argv[0]);
+  if (command == NULL)
+    {
+      if (command_count == MAX_LISP_COMMANDS)
+        return 0;
+      command = &commands[command_count++];
+    }
+  snprintf (command->name, sizeof (command->name), "%s", argv[0]);
+  snprintf (command->description, sizeof (command->description), "%s", argv[1]);
+  snprintf (command->function, sizeof (command->function), "%s", argv[2]);
+  snprintf (command->source, sizeof (command->source), "%s",
+            current_source[0] != 0 ? current_source : "(eval)");
+  return 1;
+}
+
+/* ai-args — the argument text after /name, verbatim; empty when the
+   command was typed bare or called outside a handler. */
+static int
+host_args (int argc, const char *const *argv, char *result, size_t result_size)
+{
+  (void) argv;
+  if (argc != 0)
+    return 0;
+  snprintf (result, result_size, "%s", current_args);
+  return TINY_LISP_HOST_STRING;
+}
+
+/* ai-read-file "path" [offset] [limit] — the same workspace-confined
+   read the model's read_file tool uses, numbered lines included. */
+static int
+host_read_file (int argc, const char *const *argv, char *result, size_t result_size)
+{
+  ToolResult tool;
+  long offset = 0;
+  long limit = 0;
+  size_t copy;
+
+  if (argc < 1 || argc > 3 || argv[0][0] == 0)
+    return 0;
+  if (argc >= 2 && (argv[1][0] == 0 || (offset = strtol (argv[1], NULL, 10)) < 0))
+    return 0;
+  if (argc >= 3 && (argv[2][0] == 0 || (limit = strtol (argv[2], NULL, 10)) < 0))
+    return 0;
+
+  if (tool_read_file (scope_root, argv[0], offset, limit, &tool) < 0 || tool.failed)
+    return 0;
+  copy = tool.body_length < result_size - 1 ? tool.body_length : result_size - 1;
+  memcpy (result, tool.body, copy);
+  result[copy] = 0;
+  if (copy < tool.body_length)
+    snprintf (result + copy, result_size - copy, "\n[... truncated %zu of %zu bytes; narrow with offset/limit]",
+              copy, tool.body_length);
+  return TINY_LISP_HOST_STRING;
+}
+
+/* ai-list-dir "path" — the same workspace-confined listing the model's
+   list_dir tool returns, sorted entries with type and size. */
+static int
+host_list_dir (int argc, const char *const *argv, char *result, size_t result_size)
+{
+  ToolResult tool;
+  size_t copy;
+
+  if (argc != 1 || argv[0][0] == 0)
+    return 0;
+  if (tool_list_dir (scope_root, argv[0], &tool) < 0 || tool.failed)
+    return 0;
+  copy = tool.body_length < result_size - 1 ? tool.body_length : result_size - 1;
+  memcpy (result, tool.body, copy);
+  result[copy] = 0;
+  if (copy < tool.body_length)
+    snprintf (result + copy, result_size - copy, "\n[... truncated %zu of %zu bytes]",
+              copy, tool.body_length);
+  return TINY_LISP_HOST_STRING;
+}
+
+/* ai-print "text" — display-escaped output for the human. */
+static int
+host_print (int argc, const char *const *argv, char *result, size_t result_size)
+{
+  (void) result;
+  (void) result_size;
+  if (argc != 1)
+    return 0;
+  print_formatted ("%s\n", argv[0]);
+  return 1;
+}
+
+/* ai-send "text" — record text as conversation context the next request
+   sees, tagged as human-run plugin output rather than a tool result.
+   Only a command handler may inject; auto-loaded plugin code cannot. */
+static int
+host_send (int argc, const char *const *argv, char *result, size_t result_size)
+{
+  static char message[MAX_LISP_SEND + 256];
+  Buffer body = { message, sizeof (message), 0 };
+  size_t length;
+  size_t copy;
+
+  (void) result;
+  (void) result_size;
+  if (argc != 1)
+    return 0;
+  if (!in_handler)
+    {
+      print_formatted ("error: ai-send is only callable from inside a /command handler\n");
+      return 0;
+    }
+  length = strlen (argv[0]);
+  copy = length < MAX_LISP_SEND ? length : MAX_LISP_SEND;
+  if (buffer_append_string (&body,
+                            "LISP PLUGIN OUTPUT (from a /command the human ran, not a tool call):\n")
+      < 0)
+    return 0;
+  if (buffer_append (&body, argv[0], copy) < 0)
+    return 0;
+  if (copy < length
+      && buffer_append_string (&body, "\n[... truncated; the plugin sent more than the send bound]")
+      < 0)
+    return 0;
+  if (buffer_append_string (&body, "\n") < 0)
+    return 0;
+  message[body.length < sizeof (message) ? body.length : sizeof (message) - 1] = 0;
+  if (msg_add_text ("user", message, 0) < 0)
+    {
+      print_formatted ("error: ai-send: the text cannot fit in the conversation\n");
+      return 0;
+    }
+  return 1;
+}
+
+/* ai-run "command" — the full model-command path: workspace validation,
+   the allow/edit/steer/refuse/force prompt (skipped under full access),
+   timeout, live output, and Landlock confinement. Output and exit status
+   return to the handler as a string. */
+static int
+host_run (int argc, const char *const *argv, char *result, size_t result_size)
+{
+  static char output[CAPTURE_SIZE + 1];
+  ToolCall call;
+  char steer[MAX_COMMAND];
+  size_t output_length = 0;
+  size_t dropped_length = 0;
+  int execute = 0;
+  int timed_out = 0;
+  int status = 0;
+  int written;
+
+  if (argc != 1 || argv[0][0] == 0)
+    return 0;
+  if (!in_handler)
+    {
+      print_formatted ("error: ai-run is only callable from inside a /command handler\n");
+      return 0;
+    }
+  if (cli_no_shell ())
+    {
+      print_formatted ("error: ai-run: shell commands are disabled by --no-shell\n");
+      return 0;
+    }
+
+  memset (&call, 0, sizeof (call));
+  snprintf (call.id, sizeof (call.id), "lisp");
+  snprintf (call.name, sizeof (call.name), "ai-run");
+  snprintf (call.command, sizeof (call.command), "%s", argv[0]);
+
+  print_labeled_data ("\n[plugin requests command]: ", call.command);
+  if (run_validate_workspace_command (call.command) < 0)
+    {
+      print_formatted ("error: ai-run: command references a path outside the workspace scope\n");
+      return 0;
+    }
+  if (full_access)
+    execute = 1;
+  else if (run_command_decision (&call, &execute, steer, sizeof (steer)) < 0)
+    {
+      print_formatted ("[plugin command dropped: the approval ended without a decision]\n");
+      return 0;
+    }
+  if (!execute)
+    {
+      snprintf (result, result_size, "refused%s", steer[0] != 0 ? " (steering supplied)" : "");
+      return TINY_LISP_HOST_STRING;
+    }
+
+  if (run_command (call.command, output, CAPTURE_SIZE, &output_length, &dropped_length, &status,
+                   &timed_out)
+      < 0)
+    {
+      print_formatted ("error: ai-run: cannot run command: %s\n", strerror (errno));
+      return 0;
+    }
+  /* The handler gets a bounded tail; the full bounded capture already
+     streamed to the terminal live, exactly as model commands do. */
+  {
+    size_t tail = result_size - 128;
+    size_t start = output_length > tail ? output_length - tail : 0;
+
+    written = snprintf (result, result_size, "[command %s] exit status %d.\n%s",
+                        timed_out ? "timed out" : "completed", status,
+                        dropped_length > 0 || start != 0 ? "[output tail]\n" : "");
+    if (written < 0 || (size_t) written >= result_size)
+      return 0;
+    memcpy (result + written, output + start, output_length - start);
+    result[written + output_length - start] = 0;
+  }
+  return TINY_LISP_HOST_STRING;
+}
+
+/* ai-complete "prompt" — one buffered, single-attempt completion request
+   to the configured endpoint, the same request shape the internal
+   summarize/compaction call uses. Only a command handler may call it. */
+static int
+host_complete (int argc, const char *const *argv, char *result, size_t result_size)
+{
+  static char request[MAX_COMPLETE_REQUEST];
+  static char reply[MAX_RESPONSE];
+  const char *response = NULL;
+  Buffer body = { request, sizeof (request), 0 };
+  const cJSON *choices;
+  const cJSON *message;
+  const cJSON *content;
+  cJSON *parsed;
+  int transient = 0;
+  int retry_after = 0;
+  size_t length;
+
+  if (argc != 1 || argv[0][0] == 0)
+    return 0;
+  if (strlen (argv[0]) >= MAX_COMPLETE_PROMPT)
+    {
+      print_formatted ("error: ai-complete: the prompt must be shorter than %d bytes\n", MAX_COMPLETE_PROMPT);
+      return 0;
+    }
+  if (!in_handler)
+    {
+      print_formatted ("error: ai-complete is only callable from inside a /command handler\n");
+      return 0;
+    }
+
+  if (buffer_append_string (&body, "{\"model\":") < 0
+      || append_json_text (&body, msg_model_name ()) < 0
+      || buffer_append_string (&body, ",\"messages\":[{\"role\":\"user\",\"content\":") < 0
+      || append_json_text (&body, argv[0]) < 0
+      || buffer_append_string (&body, "}]}") < 0)
+    return 0;
+
+  if (transport_post_endpoint_once (request, body.length, &response, reply, &transient, &retry_after,
+                                    1)
+      < 0)
+    {
+      print_formatted ("error: ai-complete: the endpoint request failed\n");
+      return 0;
+    }
+  parsed = cJSON_Parse (response);
+  if (parsed == NULL)
+    {
+      print_formatted ("error: ai-complete: the endpoint reply could not be parsed\n");
+      return 0;
+    }
+  msg_record_usage (parsed);
+  choices = cJSON_GetObjectItemCaseSensitive (parsed, "choices");
+  message = cJSON_GetObjectItemCaseSensitive (cJSON_GetArrayItem (choices, 0), "message");
+  content = cJSON_GetObjectItemCaseSensitive (message, "content");
+  if (!cJSON_IsString (content))
+    {
+      cJSON_Delete (parsed);
+      print_formatted ("error: ai-complete: the endpoint reply carries no answer text\n");
+      return 0;
+    }
+  length = strlen (content->valuestring);
+  if (length >= result_size)
+    length = result_size - 1;
+  memcpy (result, content->valuestring, length);
+  result[length] = 0;
+  cJSON_Delete (parsed);
+  return TINY_LISP_HOST_STRING;
+}
+
+/* ai-getenv "NAME" — configuration by environment; nil when unset. */
+static int
+host_getenv (int argc, const char *const *argv, char *result, size_t result_size)
+{
+  const char *value;
+
+  if (argc != 1 || argv[0][0] == 0)
+    return 0;
+  value = getenv (argv[0]);
+  if (value == NULL)
+    return TINY_LISP_HOST_NIL;
+  snprintf (result, result_size, "%s", value);
+  return TINY_LISP_HOST_STRING;
+}
+
+/* %host-provide — the standard library's (provide ...) calls this; the
+   agent has no module system, so it acknowledges and moves on. */
+static int
+host_provide (int argc, const char *const *argv, char *result, size_t result_size)
+{
+  (void) argv;
+  (void) result;
+  (void) result_size;
+  return argc == 1 ? 1 : 0;
+}
+
+static const struct
+{
+  const char *name;
+  int (*eval) (int argc, const char *const *argv, char *result, size_t result_size);
+} hosts[] = {
+  {"ai-define-command", host_define_command},
+  {"ai-args", host_args},
+  {"ai-read-file", host_read_file},
+  {"ai-list-dir", host_list_dir},
+  {"ai-print", host_print},
+  {"ai-send", host_send},
+  {"ai-run", host_run},
+  {"ai-complete", host_complete},
+  {"ai-getenv", host_getenv},
+  {"%host-provide", host_provide},
+};
+
+void
+lisp_setup (const char *root, int (*interrupt) (void))
+{
+  size_t index;
+
+  snprintf (scope_root, sizeof (scope_root), "%s", root != NULL ? root : ".");
+  if (!hosts_registered)
+    {
+      for (index = 0; index < sizeof (hosts) / sizeof (hosts[0]); index++)
+        tiny_lisp_define_host (hosts[index].name, hosts[index].eval);
+      hosts_registered = 1;
+    }
+  if (interrupt != NULL)
+    tiny_lisp_set_step_hook (interrupt);
+}
+
+/* Run one registered command: (handler) with the argument text parked
+   for (ai-args). The handler's return value is ignored by design —
+   handlers report through ai-print for the human and ai-send for the
+   model — while an evaluation error prints with the command's name. */
+static void
+run_lisp_command (const LispCommand *command, const char *args)
+{
+  static char output[TINY_LISP_HOST_RESULT_SIZE];
+  char expression[sizeof (commands[0].function) + 4];
+  int status;
+
+  snprintf (expression, sizeof (expression), "(%s)", command->function);
+  {
+    size_t args_length = strlen (args);
+
+    if (args_length >= sizeof (current_args))
+      args_length = sizeof (current_args) - 1;
+    memcpy (current_args, args, args_length);
+    current_args[args_length] = 0;
+  }
+  in_handler = 1;
+  status = tiny_lisp_eval (expression, output, sizeof (output));
+  in_handler = 0;
+  current_args[0] = 0;
+  if (status == 0)
+    print_formatted ("error: /%s: %s\n", command->name, output);
+}
+
+int
+lisp_dispatch_prompt (const char *prompt)
+{
+  char name[sizeof (commands[0].name)];
+  const char *args;
+  const LispCommand *command;
+  size_t length = 0;
+
+  if (prompt == NULL || prompt[0] != '/')
+    return 0;
+  while (prompt[1 + length] != 0 && prompt[1 + length] != ' ' && prompt[1 + length] != '\t')
+    {
+      if (length + 1 >= sizeof (name))
+        return 0;
+      name[length] = prompt[1 + length];
+      length++;
+    }
+  if (length == 0)
+    return 0;
+  name[length] = 0;
+
+  command = find_command (name);
+  if (command == NULL)
+    return 0;
+  args = prompt + 1 + length;
+  while (*args == ' ' || *args == '\t')
+    args++;
+  run_lisp_command (command, args);
+  return 1;
+}
+
+size_t
+lisp_command_count (void)
+{
+  return command_count;
+}
+
+const LispCommand *
+lisp_command_at (size_t index)
+{
+  return &commands[index];
+}
+
+/* Plugin loading: .agents/lisp in the working directory first, then
+   ~/.ai/lisp, a user-level file whose name a project plugin already uses
+   is skipped. Files are read whole (bounded) and evaluated in sorted
+   name order; one that fails leaves a warning and its earlier commands
+   stay — a broken plugin never costs the session. */
+static int
+plugin_extension (const char *name)
+{
+  size_t length = strlen (name);
+
+  if (length >= 2 && strcmp (name + length - 2, ".l") == 0)
+    return 1;
+  if (length >= 5 && strcmp (name + length - 5, ".lisp") == 0)
+    return 1;
+  if (length >= 4 && strcmp (name + length - 4, ".mel") == 0)
+    return 1;
+  return 0;
+}
+
+static int
+plugin_already_loaded (const char *name)
+{
+  size_t index;
+
+  for (index = 0; index < plugin_file_count; index++)
+    if (strcmp (plugin_files[index], name) == 0)
+      return 1;
+  return 0;
+}
+
+static void
+load_plugin_file (const char *base, const char *name)
+{
+  static char source[MAX_PLUGIN_SIZE];
+  static char output[TINY_LISP_HOST_RESULT_SIZE];
+  char path[MAX_PATH + MAX_PLUGIN_NAME + 4];
+  FILE *file;
+  size_t read;
+
+  if (plugin_file_count >= MAX_PLUGIN_FILES)
+    return;
+  if (snprintf (path, sizeof (path), "%s/%s", base, name) >= (int) sizeof (path))
+    return;
+  file = fopen (path, "rb");
+  if (file == NULL)
+    {
+      print_formatted ("warning: plugin %s cannot be opened: %s\n", path, strerror (errno));
+      return;
+    }
+  read = fread (source, 1, sizeof (source) - 1, file);
+  if (ferror (file))
+    {
+      print_formatted ("warning: plugin %s cannot be read: %s\n", path, strerror (errno));
+      fclose (file);
+      return;
+    }
+  fclose (file);
+  if (read == sizeof (source) - 1)
+    {
+      print_formatted ("warning: plugin %s exceeds the %d byte budget and was skipped\n", path,
+                       MAX_PLUGIN_SIZE);
+      return;
+    }
+  source[read] = 0;
+
+  {
+    size_t name_length = strlen (name);
+
+    if (name_length >= sizeof (plugin_files[0]))
+      return;
+    memcpy (plugin_files[plugin_file_count], name, name_length + 1);
+  }
+  plugin_file_count++;
+  {
+    size_t path_length = strlen (path);
+
+    if (path_length >= sizeof (current_source))
+      path_length = sizeof (current_source) - 1;
+    memcpy (current_source, path, path_length);
+    current_source[path_length] = 0;
+  }
+  if (tiny_lisp_eval_source (source, output, sizeof (output)) == 0)
+    print_formatted ("warning: plugin %s: %s\n", path, output);
+  current_source[0] = 0;
+}
+
+static int
+load_plugins_from (const char *base, int skip_known)
+{
+  static char names[MAX_PLUGIN_FILES][MAX_PLUGIN_NAME];
+  size_t count = 0;
+  size_t skipped = 0;
+  struct dirent *entry;
+  DIR *directory;
+  size_t index;
+  size_t sorted;
+
+  directory = opendir (base);
+  if (directory == NULL)
+    return 0;
+  while ((entry = readdir (directory)) != NULL)
+    {
+      size_t entry_length;
+
+      if (!plugin_extension (entry->d_name) || strcmp (entry->d_name, ".") == 0
+          || strcmp (entry->d_name, "..") == 0)
+        continue;
+      entry_length = strlen (entry->d_name);
+      if (entry_length >= sizeof (names[0]))
+        continue;
+      if (count == MAX_PLUGIN_FILES)
+        {
+          skipped++;
+          continue;
+        }
+      memcpy (names[count], entry->d_name, entry_length + 1);
+      count++;
+    }
+  closedir (directory);
+
+  /* Sorted order, the same determinism the skills loader keeps. */
+  for (index = 1; index < count; index++)
+    {
+      char key[MAX_PLUGIN_NAME];
+
+      snprintf (key, sizeof (key), "%s", names[index]);
+      for (sorted = index; sorted > 0 && strcmp (names[sorted - 1], key) > 0; sorted--)
+        snprintf (names[sorted], sizeof (names[0]), "%s", names[sorted - 1]);
+      snprintf (names[sorted], sizeof (names[0]), "%s", key);
+    }
+
+  for (index = 0; index < count; index++)
+    {
+      if (skip_known && plugin_already_loaded (names[index]))
+        continue;
+      if (plugin_file_count >= MAX_PLUGIN_FILES)
+        {
+          skipped++;
+          break;
+        }
+      load_plugin_file (base, names[index]);
+    }
+  if (skipped > 0)
+    print_formatted ("warning: %zu plugin(s) skipped; the budget is %d\n", skipped, MAX_PLUGIN_FILES);
+  return (int) count;
+}
+
+void
+lisp_load_plugins (void)
+{
+  const char *home;
+  char base[MAX_PATH + 16];
+
+  load_plugins_from (".agents/lisp", 0);
+  home = getenv ("HOME");
+  if (home != NULL && snprintf (base, sizeof (base), "%s/.ai/lisp", home) < (int) sizeof (base))
+    load_plugins_from (base, 1);
+}

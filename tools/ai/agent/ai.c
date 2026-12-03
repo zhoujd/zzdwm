@@ -29,6 +29,7 @@
 #include "transport.h"
 #include "cli.h"
 #include "editor.h"
+#include "lisp.h"
 #include "version.h"
 
 #define DEFAULT_MODEL "glm-5.3"
@@ -1553,6 +1554,12 @@ ai_main (int argc, char **argv)
   setup_runtime ();
   if (!one_shot)
     print_startup_banner ();
+  /* Lisp plugins register commands and may print warnings; one-shot runs
+     have no prompt to type a command at, so they skip the load. */
+  lisp_setup (cli_workspace_directory () != NULL ? workspace_root : current_directory,
+              interrupt_is_pending);
+  if (!one_shot)
+    lisp_load_plugins ();
   if (open_session () < 0)
     return 2;
   for (;;)
@@ -1635,6 +1642,18 @@ ai_main (int argc, char **argv)
             print_formatted ("%s: %s\n", skill_at (index)->name, skill_at (index)->description);
           continue;
         }
+      if (!one_shot && strcmp (prompt, "/plugins") == 0)
+        {
+          size_t plugin_index;
+
+          if (lisp_command_count () == 0)
+            print_formatted ("No Lisp commands found; plugins load from .agents/lisp and ~/.ai/lisp.\n");
+          for (plugin_index = 0; plugin_index < lisp_command_count (); plugin_index++)
+            print_formatted ("/%s: %s (%s)\n", lisp_command_at (plugin_index)->name,
+                             lisp_command_at (plugin_index)->description,
+                             lisp_command_at (plugin_index)->source);
+          continue;
+        }
       if (!one_shot && strncmp (prompt, "/skill", 6) == 0)
         {
           if (prompt[6] == ' ')
@@ -1713,12 +1732,18 @@ ai_main (int argc, char **argv)
                            "/model <name>   switch model\n"
                            "/skills         list skills\n"
                            "/skill <name>   load a skill\n"
+                           "/plugins        list Lisp-defined commands\n"
                            "/file <path>    attach a text file to the next prompt\n"
                            "@ <path>        same as /file\n"
                            "! <command>     run shell command\n"
                            "/exit, /quit    exit\n");
           continue;
         }
+      /* Lisp-defined commands run after every built-in, so /new, /model,
+         and friends stay reserved; a /line no plugin registered still
+         becomes a prompt for the model. */
+      if (!one_shot && prompt[0] == '/' && lisp_dispatch_prompt (prompt))
+        continue;
       /* Attachments queue until the next real prompt; command lines are
          never their carrier, so this runs after the dispatches above. */
       if (!one_shot && attachment_count != 0)

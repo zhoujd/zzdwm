@@ -52,6 +52,14 @@ msg_set_model (const char *name)
   snprintf (msg_model, sizeof (msg_model), "%s", name);
 }
 
+/* The current model name, for one-shot requests built outside the main
+   request path (the Lisp ai-complete host). */
+const char *
+msg_model_name (void)
+{
+  return msg_model;
+}
+
 /* Quote the undecodable bytes of one stored session line so a transcript
    saved before the UTF-8 gate re-enters the conversation as decodable
    JSON. The line already parsed as cJSON, so every byte above 0x7F sits
