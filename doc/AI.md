@@ -27,3 +27,11 @@ you can use the following methods:
 • Press Enter: If you have selected a specific file or view from the panel,
   Enter can drill into or toggle out of the view depending on your
   selection context.
+
+## AI agent (tools/ai/agent)
+
+```
+ai --full-access -e "run make -C tools/ai/agent test and report the result only; \
+    do not build, rebuild, clean, or commit anything while it runs" \
+    > /tmp/ai-suite-run.log 2>&1
+```
