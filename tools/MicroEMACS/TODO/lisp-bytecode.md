@@ -1,4 +1,4 @@
-# Tiny Lisp Bytecode [IN PROGRESS]
+# Tiny Lisp Bytecode
 
 Design record for the bytecode compiler and stack virtual machine in
 `tinylisp.c`. The tree-walking interpreter (`evalExpr`) remains the
@@ -32,14 +32,17 @@ member (`params`, `body`, `env`), so no new union fields are introduced:
 | `env`    | captured environment (closure)          |
 
 Instruction bytes are allocated inline after the object header, so one
-allocation holds header, fields and code:
-`object->size == sizeof (Object) + codeLength`. The VM recovers the code
-length from the size and reads instructions at
+allocation holds header, fields and code. The object size is aligned up
+to `sizeof (void *)` by `memoryAllocObject`, so `size` can exceed
+`sizeof (Object) + codeLength`; the trailing padding is zeroed at
+allocation and never executed, because every code sequence ends with an
+`OP_RETURN` before the padding. The VM recovers the code extent from the
+size and reads instructions at
 `(unsigned char *)object + sizeof (Object)`. The copying collector moves
 whole objects by `size`, so the code bytes survive collection untouched;
 `TYPE_BYTECODE` joins the existing `TYPE_LAMBDA`/`TYPE_MACRO` Cheney case
 so `params`, `body` and `env` are traced. `writeObject` prints compiled
-functions as `#<Bytecode>`.
+functions as `#<Bytecode (params)>`.
 
 Reusing the member also means `newEnv` binds bytecode parameters exactly
 like lambda parameters (dotted rest arguments and argument-count errors
@@ -49,7 +52,8 @@ by allocating the same type and size and copying the code with it.
 ## Instruction set
 
 Opcodes are one byte; every operand is a two-byte little-endian integer
-(constant index, argument count, or absolute code offset).
+(constant index, argument count, or absolute code offset). `POP`, `DUP`
+and `RETURN` take no operand.
 
 | opcode      | operand | effect                                         |
 |-------------|---------|------------------------------------------------|
@@ -57,12 +61,17 @@ Opcodes are one byte; every operand is a two-byte little-endian integer
 | `LOOKUP`    | k       | push the value of pool[k] (a symbol) in env    |
 | `SET`       | k       | pop value, `envSet` pool[k], push the value    |
 | `POP`       |         | discard the top of stack                       |
+| `DUP`       |         | duplicate the top of stack                     |
 | `CALL`      | n       | pop n args plus fn, apply, push the result     |
 | `TAILCALL`  | n       | as `CALL`, but resets the frame                |
 | `JUMP`      | off     | pc = off                                       |
 | `JUMP_NIL`  | off     | pop, pc = off when the value is nil            |
 | `CLOSURE`   | k       | push a clone of pool[k] with env = current env |
 | `INTERPRET` | k       | evaluate pool[k] with `evalExpr` in this env   |
+| `RETURN`    |         | return the top of the stack as the frame result|
+
+`RETURN` ends every frame before the alignment padding, so the VM and
+`disassemble` both stop at it.
 
 `INTERPRET` is the correctness escape hatch: `macro`, `interactive` and
 anything else the compiler declines to model stays a pool constant and
@@ -77,12 +86,18 @@ semantics as before compilation.
    value (resolved through the compile-time environment chain) is a
    `TYPE_MACRO`, the form is expanded with the interpreter's macro
    machinery. Expansion happens once at compile time instead of once
-   per evaluation.
+   per evaluation. Each compiled function carries an expansion budget
+   (100, `COMPILE_MACRO_BUDGET`) shared by its nested forms; a
+   self-expanding macro that would loop forever instead exhausts the
+   budget and the form falls back to `INTERPRET`, keeping the compiler
+   terminating without changing runtime semantics.
 2. Special forms compile to dedicated code: `quote` (constant),
    `function`, `setq` (`SET`), `progn`, `if` and `cond` (jumps), and
-   `lambda` (`CLOSURE` with a compiled template in the pool). Anything
-   else, including `macro`, `interactive` and nested `compile`, compiles
-   to `INTERPRET`.
+   `lambda` (`CLOSURE` with a compiled template in the pool). A `cond`
+   clause without a body yields the test value, like the interpreter,
+   so its test compiles to `DUP` + `JUMP_NIL` and the nil path pops the
+   duplicate. Anything else, including `macro`, `interactive` and
+   nested `compile`, compiles to `INTERPRET`.
 3. Symbols compile to `LOOKUP`, self-evaluating objects to `CONSTANT`,
    and applications compile their operands then emit `CALL` or
    `TAILCALL`.
@@ -154,13 +169,20 @@ Deliberate and documented:
 ## Tests
 
 `test/lisp.c` gains cases that compile and then apply: arithmetic and
-`setq`, `let`/`while` (stdlib macros expanded at compile time), closures
-created by nested lambdas, `cond`, deep tail recursion (a loop count
-that would exhaust the C stack without `TAILCALL`),
-`compiled-function-p`, `disassemble` output, and an `INTERPRET` fallback
-form.
+`setq` (with the global side effect checked afterwards), `let`/`while`
+(stdlib macros expanded at compile time), dotted rest arguments,
+closures created by nested compiled lambdas, `cond` including a clause
+without a body (whose result is the test value, matching the
+interpreter), deep tail recursion (100000 calls that would exhaust the
+C stack without `TAILCALL`), recursive `fib`, `compiled-function-p`,
+printing as `#<Bytecode (params)>`, `disassemble` opcode output (plus
+its error on non-compiled values), an `INTERPRET` fallback that keeps
+`interactive` prefix semantics, and the error raised by funcalling a
+macro value from compiled code.
 
 ## Validation
 
-`./build.sh -b test clean all` followed by `lisp-test`, a `LISP=no`
-minimal build check, and `git diff --check` on the final diff.
+`./build.sh -b test clean all` followed by `lisp-test`, `syntax-test`
+and `display-test`, a `LISP=no` minimal build check (`./build.sh -m`
+with `eval-lisp` absent from the binary), and `git diff --check` on the
+final diff.

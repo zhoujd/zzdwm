@@ -29,6 +29,7 @@ typedef enum Type {
   TYPE_CONS,
   TYPE_LAMBDA,
   TYPE_MACRO,
+  TYPE_BYTECODE,
   TYPE_PRIMITIVE,
   TYPE_HOST,
   TYPE_ENV
@@ -286,6 +287,7 @@ void gc(GC_PARAM) {
         break;
       case TYPE_LAMBDA:
       case TYPE_MACRO:
+      case TYPE_BYTECODE:
         object->params = gcMoveObject(object->params);
         object->body = gcMoveObject(object->body);
         object->env = gcMoveObject(object->env);
@@ -422,8 +424,9 @@ Object *newSymbol(const char *string, GC_PARAM) {
   return newSymbolWithLength(string, strlen(string), GC_ROOTS);
 }
 
-Object *newObjectWithClosure(
-  Type type, Object **params, Object **body, Object **env, GC_PARAM) {
+static void
+validateParams(Object **params)
+{
   Object *list;
 
   for (list = *params; list->type == TYPE_CONS; list = list->cdr) {
@@ -435,6 +438,11 @@ Object *newObjectWithClosure(
 
   if (list != nil && list->type != TYPE_SYMBOL)
     exceptionWithObject(list, "is not a symbol");
+}
+
+Object *newObjectWithClosure(
+  Type type, Object **params, Object **body, Object **env, GC_PARAM) {
+  validateParams(params);
 
   Object *object = newObject(type, GC_ROOTS);
   object->params = *params;
@@ -451,6 +459,27 @@ Object *newMacro(Object **params, Object **body, Object **env, GC_PARAM) {
   return newObjectWithClosure(TYPE_MACRO, params, body, env, GC_ROOTS);
 }
 
+/* A compiled function stores its instruction bytes inline after the object
+ * header, so one allocation holds the header, its fields and the code.
+ * The allocation is aligned to sizeof (void *), so trailing padding may
+ * extend past the code; it is zeroed and execution stops at the RETURN
+ * instruction the compiler appends, before any padding.
+ */
+Object *newBytecode(Object **params, Object **body, Object **env,
+  const unsigned char *code, size_t length, GC_PARAM) {
+  validateParams(params);
+
+  Object *object = memoryAllocObject(TYPE_BYTECODE,
+    sizeof (Object) + length, GC_ROOTS);
+  object->params = *params;
+  object->body = *body;
+  object->env = *env;
+  memcpy((unsigned char *)object + sizeof (Object), code, length);
+  memset((unsigned char *)object + sizeof (Object) + length, 0,
+    object->size - sizeof (Object) - length);
+  return object;
+}
+
 Object *newPrimitive(int primitive, const char *name, GC_PARAM) {
   Object *object = newObject(TYPE_PRIMITIVE, GC_ROOTS);
   object->primitive = primitive;
@@ -464,6 +493,9 @@ Object *newHost(HostFunction eval, const char *name, GC_PARAM) {
   object->host_name = name;
   return object;
 }
+
+Object *primitiveCompiledFunctionP(Object **args, GC_PARAM);
+Object *primitiveDisassemble(Object **args, GC_PARAM);
 
 static bool
 isOptionalParameter (Object *object)
@@ -790,6 +822,7 @@ void writeObject(Object *object, bool readably, Buffer *buffer) {
     break
   CASE(TYPE_LAMBDA, "Lambda", object->params);
   CASE(TYPE_MACRO, "Macro", object->params);
+  CASE(TYPE_BYTECODE, "Bytecode", object->params);
   CASE(TYPE_ENV, "Env", object->vars);
 #undef CASE
   case TYPE_HOST:
@@ -903,6 +936,7 @@ Object *primitiveFboundp(Object **args, GC_PARAM) {
   (void) gcRoots;
   return (object->type == TYPE_LAMBDA
           || object->type == TYPE_MACRO
+          || object->type == TYPE_BYTECODE
           || object->type == TYPE_PRIMITIVE
           || object->type == TYPE_HOST) ? t : nil;
 }
@@ -1041,6 +1075,7 @@ Primitive primitives[] = {
   { "lambda", 1, -1, NULL /* special form */ },
   { "macro",  1, -1, NULL /* special form */ },
   { "interactive", 0, 1, NULL /* special form */ },
+  { "compile", 1, 1, NULL /* special form */ },
   { "atom",   1,  1, primitiveAtom         },
   { "eq",     2,  2, primitiveEq           },
   { "fboundp", 1, 1, primitiveFboundp      },
@@ -1058,7 +1093,9 @@ Primitive primitives[] = {
   { "<",      1, -1, primitiveLess         },
   { "<=",     1, -1, primitiveLessEqual    },
   { ">",      1, -1, primitiveGreater      },
-  { ">=",     1, -1, primitiveGreaterEqual }
+  { ">=",     1, -1, primitiveGreaterEqual },
+  { "compiled-function-p", 1, 1, primitiveCompiledFunctionP },
+  { "disassemble", 1, 1, primitiveDisassemble }
 };
 
 // Special forms handled by evalExpr. Must be in the same order as above.
@@ -1071,7 +1108,8 @@ enum {
   PRIMITIVE_COND,
   PRIMITIVE_LAMBDA,
   PRIMITIVE_MACRO,
-  PRIMITIVE_INTERACTIVE
+  PRIMITIVE_INTERACTIVE,
+  PRIMITIVE_COMPILE
 };
 
 // EVALUATION /////////////////////////////////////////////////////////////////
@@ -1082,6 +1120,8 @@ enum {
  */
 
 Object *evalExpr(Object **object, Object **env, GC_PARAM);
+Object *runBytecode(Object **gcFunc, Object **gcEnv, GC_PARAM);
+Object *evalCompile(Object **args, Object **env, GC_PARAM);
 
 Object *evalSetq(Object **args, Object **env, GC_PARAM) {
   if (*args == nil)
@@ -1304,6 +1344,10 @@ Object *evalExpr(Object **object, Object **env, GC_PARAM) {
       *gcArgs = evalList(gcArgs, gcEnv, GC_ROOTS);
       *gcEnv = newEnv(gcFunc, gcArgs, GC_ROOTS);
       *gcObject = evalProgn(gcBody, gcEnv, GC_ROOTS);
+    } else if ((*gcFunc)->type == TYPE_BYTECODE) {
+      *gcArgs = evalList(gcArgs, gcEnv, GC_ROOTS);
+      *gcEnv = newEnv(gcFunc, gcArgs, GC_ROOTS);
+      return runBytecode(gcFunc, gcEnv, GC_ROOTS);
     } else if ((*gcFunc)->type == TYPE_MACRO) {
       *gcObject = expandMacroTo(gcFunc, gcArgs, gcObject, GC_ROOTS);
     } else if ((*gcFunc)->type == TYPE_HOST) {
@@ -1341,12 +1385,763 @@ Object *evalExpr(Object **object, Object **env, GC_PARAM) {
       case PRIMITIVE_MACRO:  return evalMacro(gcArgs, gcEnv, GC_ROOTS);
       case PRIMITIVE_INTERACTIVE:
                              return evalInteractive(gcArgs, gcEnv, GC_ROOTS);
+      case PRIMITIVE_COMPILE:
+                             return evalCompile(gcArgs, gcEnv, GC_ROOTS);
       default:               *gcArgs = evalList(gcArgs, gcEnv, GC_ROOTS);
                              return primitive->eval(gcArgs, GC_ROOTS);
       }
     } else
       exceptionWithObject(*gcFunc, "is not a function");
   }
+}
+
+// BYTECODE VIRTUAL MACHINE ///////////////////////////////////////////////////
+
+/* Opcodes are one byte; every operand is a two-byte little-endian integer
+ * (constant index, argument count, or absolute code offset). Instruction
+ * bytes live inline after the TYPE_BYTECODE object header, so the code is
+ * recovered from the object size and moves with it during collection.
+ */
+enum {
+  OP_CONSTANT,   // k: push pool[k]
+  OP_LOOKUP,     // k: push the value of pool[k] (a symbol) in env
+  OP_SET,        // k: pop value, envSet pool[k], push the value
+  OP_POP,        // discard the top of stack
+  OP_DUP,        // duplicate the top of stack
+  OP_CALL,       // n: pop n args plus fn, apply, push the result
+  OP_TAILCALL,   // n: as CALL, but resets the frame
+  OP_JUMP,       // off: pc = off
+  OP_JUMP_NIL,   // off: pop, pc = off when the value is nil
+  OP_CLOSURE,    // k: push a clone of pool[k] with env = current env
+  OP_INTERPRET,  // k: evaluate pool[k] with evalExpr in this env
+  OP_RETURN      // return the top of the stack as the frame result
+};
+
+static Object *
+poolEntry (Object *pool, unsigned index)
+{
+  for (; index > 0; index--, pool = pool->cdr)
+    if (pool->type != TYPE_CONS)
+      exception ("bytecode constant index out of range");
+  if (pool->type != TYPE_CONS)
+    exception ("bytecode constant index out of range");
+  return pool->car;
+}
+
+/* Apply an already evaluated callee to already evaluated arguments. Used by
+ * the CALL and TAILCALL instructions; mirrors the interpreter's apply
+ * branches, including the argument count check for primitives. Funcalling a
+ * macro value raises an error: the interpreter hands macros unevaluated
+ * argument forms, which a runtime call site cannot reproduce.
+ */
+static Object *
+applyCall (Object **gcFunc, Object **gcArgs, Object **gcEnv, GC_PARAM)
+{
+  switch ((*gcFunc)->type)
+    {
+    case TYPE_BYTECODE:
+      {
+        GC_TRACE (gcCallEnv, newEnv (gcFunc, gcArgs, GC_ROOTS));
+        return runBytecode (gcFunc, gcCallEnv, GC_ROOTS);
+      }
+    case TYPE_LAMBDA:
+      {
+        GC_TRACE (gcCallEnv, newEnv (gcFunc, gcArgs, GC_ROOTS));
+        GC_TRACE (gcBody, (*gcFunc)->body);
+        GC_TRACE (gcObject, evalProgn (gcBody, gcCallEnv, GC_ROOTS));
+        return evalExpr (gcObject, gcCallEnv, GC_ROOTS);
+      }
+    case TYPE_HOST:
+      return callHost (gcFunc, gcArgs, GC_ROOTS);
+    case TYPE_PRIMITIVE:
+      {
+        Primitive *primitive = &primitives[(*gcFunc)->primitive];
+        int nArgs = 0;
+
+        for (Object *args = *gcArgs; args != nil; args = args->cdr, nArgs++)
+          if (args->type != TYPE_CONS)
+            exceptionWithObject (args, "is not a list");
+        if (nArgs < primitive->nMinArgs)
+          exceptionWithObject (*gcFunc, "expects at least %d arguments",
+                               primitive->nMinArgs);
+        if (nArgs > primitive->nMaxArgs && primitive->nMaxArgs >= 0)
+          exceptionWithObject (*gcFunc, "expects at most %d arguments",
+                               primitive->nMaxArgs);
+        if (primitive->nMaxArgs < 0 && nArgs % -primitive->nMaxArgs)
+          exceptionWithObject (*gcFunc, "expects a multiple of %d arguments",
+                               -primitive->nMaxArgs);
+
+        switch ((*gcFunc)->primitive)
+          {
+          case PRIMITIVE_QUOTE:
+          case PRIMITIVE_FUNCTION:
+            return (*gcArgs)->car;
+          case PRIMITIVE_SETQ:
+            return evalSetq (gcArgs, gcEnv, GC_ROOTS);
+          default:
+            return primitive->eval (gcArgs, GC_ROOTS);
+          }
+      }
+    case TYPE_MACRO:
+      exceptionWithObject (*gcFunc,
+                           "cannot be funcalled from compiled code");
+    default:
+      exceptionWithObject (*gcFunc, "is not a function");
+    }
+}
+
+/* Pop the function and n arguments off the value stack. Arguments come off
+ * in reverse order, so consing them rebuilds the application order.
+ */
+static void
+popCall (Object **gcStack, Object **gcFunc, Object **gcArgs, unsigned nArgs,
+         GC_PARAM)
+{
+  *gcArgs = nil;
+
+  for (unsigned i = 0; i < nArgs; i++)
+    {
+      if (*gcStack == nil)
+        exception ("bytecode stack underflow");
+      *gcFunc = (*gcStack)->car;
+      *gcStack = (*gcStack)->cdr;
+      *gcArgs = newCons (gcFunc, gcArgs, GC_ROOTS);
+    }
+
+  if (*gcStack == nil)
+    exception ("bytecode stack underflow");
+  *gcFunc = (*gcStack)->car;
+  *gcStack = (*gcStack)->cdr;
+}
+
+/* The value stack is a rooted cons chain: push allocates one cons, pop walks
+ * cdr. The code pointer is recomputed from the function slot on every
+ * instruction because collection may move the object, while pc is an offset
+ * into the object and stays valid across moves. A frame ends at its RETURN
+ * instruction, through a TAILCALL to a non-compiled function, or — as a
+ * safety net for corrupt code — at end of code; each returns the top of the
+ * stack.
+ */
+Object *
+runBytecode (Object **gcFunc, Object **gcEnv, GC_PARAM)
+{
+  GC_TRACE (gcStack, nil);
+  GC_TRACE (gcValue, nil);
+  GC_TRACE (gcArgs, nil);
+  GC_TRACE (gcCallee, nil);
+  size_t pc = 0;
+
+  for (;;)
+    {
+      Object *function = *gcFunc;
+      size_t length = function->size - sizeof (Object);
+      unsigned char *code;
+
+      if (pc >= length)
+        {
+          if (*gcStack == nil)
+            return nil;
+          return (*gcStack)->car;
+        }
+
+      code = (unsigned char *) function + sizeof (Object);
+      unsigned char opcode = code[pc++];
+      unsigned operand = 0;
+
+      if (opcode != OP_POP && opcode != OP_DUP && opcode != OP_RETURN)
+        {
+          if (pc + 2 > length)
+            exception ("truncated bytecode instruction");
+          operand = code[pc] | (code[pc + 1] << 8);
+          pc += 2;
+        }
+
+      switch (opcode)
+        {
+        case OP_CONSTANT:
+          *gcValue = poolEntry ((*gcFunc)->body, operand);
+          *gcStack = newCons (gcValue, gcStack, GC_ROOTS);
+          break;
+        case OP_LOOKUP:
+          *gcValue = poolEntry ((*gcFunc)->body, operand);
+          *gcValue = envLookup (*gcValue, *gcEnv);
+          *gcStack = newCons (gcValue, gcStack, GC_ROOTS);
+          break;
+        case OP_SET:
+          if (*gcStack == nil)
+            exception ("bytecode stack underflow");
+          *gcValue = (*gcStack)->car;
+          *gcStack = (*gcStack)->cdr;
+          *gcCallee = poolEntry ((*gcFunc)->body, operand);
+          envSet (gcCallee, gcValue, gcEnv, GC_ROOTS);
+          *gcStack = newCons (gcValue, gcStack, GC_ROOTS);
+          break;
+        case OP_POP:
+          if (*gcStack == nil)
+            exception ("bytecode stack underflow");
+          *gcStack = (*gcStack)->cdr;
+          break;
+        case OP_DUP:
+          if (*gcStack == nil)
+            exception ("bytecode stack underflow");
+          *gcValue = (*gcStack)->car;
+          *gcStack = newCons (gcValue, gcStack, GC_ROOTS);
+          break;
+        case OP_CALL:
+          popCall (gcStack, gcCallee, gcArgs, operand, GC_ROOTS);
+          *gcValue = applyCall (gcCallee, gcArgs, gcEnv, GC_ROOTS);
+          *gcStack = newCons (gcValue, gcStack, GC_ROOTS);
+          break;
+        case OP_TAILCALL:
+          popCall (gcStack, gcCallee, gcArgs, operand, GC_ROOTS);
+          if ((*gcCallee)->type == TYPE_BYTECODE)
+            {
+              *gcEnv = newEnv (gcCallee, gcArgs, GC_ROOTS);
+              *gcFunc = *gcCallee;
+              pc = 0;
+              *gcStack = nil;
+            }
+          else
+            return applyCall (gcCallee, gcArgs, gcEnv, GC_ROOTS);
+          break;
+        case OP_JUMP:
+          pc = operand;
+          break;
+        case OP_JUMP_NIL:
+          if (*gcStack == nil)
+            exception ("bytecode stack underflow");
+          *gcValue = (*gcStack)->car;
+          *gcStack = (*gcStack)->cdr;
+          if (*gcValue == nil)
+            pc = operand;
+          break;
+        case OP_CLOSURE:
+          *gcValue = poolEntry ((*gcFunc)->body, operand);
+          *gcValue = newObjectFrom (gcValue, GC_ROOTS);
+          (*gcValue)->env = *gcEnv;
+          *gcStack = newCons (gcValue, gcStack, GC_ROOTS);
+          break;
+        case OP_INTERPRET:
+          *gcValue = poolEntry ((*gcFunc)->body, operand);
+          *gcValue = evalExpr (gcValue, gcEnv, GC_ROOTS);
+          *gcStack = newCons (gcValue, gcStack, GC_ROOTS);
+          break;
+        case OP_RETURN:
+          if (*gcStack == nil)
+            return nil;
+          return (*gcStack)->car;
+        default:
+          exception ("unknown bytecode opcode, %u", (unsigned) opcode);
+        }
+    }
+}
+
+// BYTECODE COMPILER //////////////////////////////////////////////////////////
+
+/* Compilation is opt-in through the compile special form; the compiler falls
+ * back to the interpreter for every form it does not model by keeping the
+ * form itself in the constant pool and emitting INTERPRET.
+ *
+ * Macro expansion happens at compile time: while the head symbol's value is
+ * a TYPE_MACRO, the form is expanded with the interpreter's macro machinery.
+ * A macro may expand to a form containing itself (while does), so expansion
+ * is budgeted and an exhausted budget falls back to INTERPRET, keeping the
+ * runtime semantics byte for byte identical while guaranteeing termination.
+ *
+ * Code is emitted into a malloc'd Buffer and jump operands are patched after
+ * the branch bodies are compiled. The buffer is freed once the template is
+ * built; a compile error longjmps past it and leaks one buffer.
+ */
+
+#define COMPILE_MACRO_BUDGET 100
+#define COMPILE_MAX_JUMPS    128
+
+typedef struct Compiler {
+  Buffer code;         // emitted instruction bytes
+  Object **gcPool;     // rooted slot with the constant pool (reversed)
+  size_t nPool;
+} Compiler;
+
+/* Find-or-add by pointer identity, so interned symbols and the nil/t
+ * singletons share one entry. New entries are prepended; an entry at walk
+ * position p therefore has index nPool - 1 - p until the pool is reversed.
+ */
+static unsigned
+poolAdd (Compiler *compiler, Object **gcValue, GC_PARAM)
+{
+  size_t position = 0;
+
+  if (compiler->nPool >= 0xffff)
+    exception ("compiled constant pool is too large");
+
+  for (Object *pool = *compiler->gcPool; pool != nil;
+       pool = pool->cdr, position++)
+    if (pool->car == *gcValue)
+      return (unsigned) (compiler->nPool - 1 - position);
+
+  *compiler->gcPool = newCons (gcValue, compiler->gcPool, GC_ROOTS);
+  compiler->nPool++;
+  return (unsigned) (compiler->nPool - 1);
+}
+
+static void
+codeReserve (Compiler *compiler, size_t extra)
+{
+  if (compiler->code.length + extra <= compiler->code.capacity)
+    return;
+
+  size_t capacity = compiler->code.capacity ? compiler->code.capacity : 64;
+
+  while (capacity < compiler->code.length + extra)
+    capacity *= 2;
+  compiler->code.data = realloc (compiler->code.data, capacity);
+  if (compiler->code.data == NULL)
+    exception ("out of memory compiling %lu bytes",
+               (unsigned long) capacity);
+  compiler->code.capacity = capacity;
+}
+
+static void
+emitByte (Compiler *compiler, unsigned char opcode)
+{
+  codeReserve (compiler, 1);
+  compiler->code.data[compiler->code.length++] = (char) opcode;
+}
+
+static void
+emitOperand (Compiler *compiler, unsigned operand)
+{
+  codeReserve (compiler, 2);
+  compiler->code.data[compiler->code.length++] = (char) (operand & 0xff);
+  compiler->code.data[compiler->code.length++] = (char) (operand >> 8);
+}
+
+static size_t
+emitJump (Compiler *compiler, unsigned char opcode)
+{
+  emitByte (compiler, opcode);
+
+  size_t at = compiler->code.length;
+  emitOperand (compiler, 0);
+  return at;
+}
+
+static void
+patchJump (Compiler *compiler, size_t at)
+{
+  size_t target = compiler->code.length;
+
+  if (target > 0xffff)
+    exception ("compiled code is too large");
+  compiler->code.data[at] = (char) (target & 0xff);
+  compiler->code.data[at + 1] = (char) (target >> 8);
+}
+
+/* Terminate the code with RETURN and zero-fill to pointer alignment, so the
+ * object size stays aligned and the padding is never executed.
+ */
+static void
+finishCode (Compiler *compiler)
+{
+  emitByte (compiler, OP_RETURN);
+  while (compiler->code.length % sizeof (void *) != 0)
+    emitByte (compiler, 0);
+}
+
+static void
+compileForm (Compiler *compiler, Object **gcForm, Object **env, bool tail,
+             unsigned budget, GC_PARAM);
+
+/* Compile the forms of a progn-like body: every form but the last is popped
+ * after evaluation, the last inherits the tail position.
+ */
+static void
+compileBody (Compiler *compiler, Object **gcBody, Object **env, bool tail,
+             unsigned budget, GC_PARAM)
+{
+  GC_TRACE (gcRest, *gcBody);
+  GC_TRACE (gcForm, nil);
+
+  if (*gcRest == nil)
+    {
+      *gcForm = nil;
+      unsigned k = poolAdd (compiler, gcForm, GC_ROOTS);
+      emitByte (compiler, OP_CONSTANT);
+      emitOperand (compiler, k);
+      return;
+    }
+
+  while ((*gcRest)->cdr != nil)
+    {
+      *gcForm = (*gcRest)->car;
+      compileForm (compiler, gcForm, env, false, budget, GC_ROOTS);
+      emitByte (compiler, OP_POP);
+      *gcRest = (*gcRest)->cdr;
+    }
+
+  *gcForm = (*gcRest)->car;
+  compileForm (compiler, gcForm, env, tail, budget, GC_ROOTS);
+}
+
+static void
+compileForm (Compiler *compiler, Object **gcForm, Object **env, bool tail,
+             unsigned budget, GC_PARAM)
+{
+  GC_TRACE (gcHead, nil);
+  GC_TRACE (gcArgs, nil);
+  GC_TRACE (gcValue, nil);
+  GC_TRACE (gcArg, nil);
+  GC_TRACE (gcRest, nil);
+  GC_TRACE (gcPool, nil);
+  GC_TRACE (gcTemplate, nil);
+  unsigned k;
+
+  for (;;)
+    {
+      if ((*gcForm)->type == TYPE_SYMBOL)
+        {
+          k = poolAdd (compiler, gcForm, GC_ROOTS);
+          emitByte (compiler, OP_LOOKUP);
+          emitOperand (compiler, k);
+          return;
+        }
+      if ((*gcForm)->type != TYPE_CONS)
+        {
+          k = poolAdd (compiler, gcForm, GC_ROOTS);
+          emitByte (compiler, OP_CONSTANT);
+          emitOperand (compiler, k);
+          return;
+        }
+
+      *gcHead = (*gcForm)->car;
+      *gcArgs = (*gcForm)->cdr;
+
+      if ((*gcHead)->type == TYPE_SYMBOL)
+        {
+          int index = -1;
+          int nPrimitives = sizeof (primitives) / sizeof (primitives[0]);
+
+          for (int i = 0; i < nPrimitives; i++)
+            if (primitives[i].eval == NULL
+                && strcmp (primitives[i].name, (*gcHead)->string) == 0)
+              {
+                index = i;
+                break;
+              }
+
+          if (index >= 0)
+            switch (index)
+              {
+              case PRIMITIVE_QUOTE:
+              case PRIMITIVE_FUNCTION:
+                if ((*gcArgs)->type == TYPE_CONS
+                    && (*gcArgs)->cdr == nil)
+                  {
+                    *gcValue = (*gcArgs)->car;
+                    k = poolAdd (compiler, gcValue, GC_ROOTS);
+                    emitByte (compiler, OP_CONSTANT);
+                    emitOperand (compiler, k);
+                  }
+                else
+                  goto interpret;
+                return;
+              case PRIMITIVE_SETQ:
+                {
+                  for (Object *args = *gcArgs; args != nil;)
+                    {
+                      if (args->type != TYPE_CONS)
+                        goto interpret;
+                      *gcArg = args->car;
+                      if ((*gcArg)->type != TYPE_SYMBOL
+                          || *gcArg == nil || *gcArg == t)
+                        goto interpret;
+                      *gcValue = args->cdr;
+                      if ((*gcValue)->type != TYPE_CONS)
+                        goto interpret;
+                      args = (*gcValue)->cdr;
+                    }
+
+                  *gcRest = *gcArgs;
+                  for (;;)
+                    {
+                      if (*gcRest == nil)
+                        return;
+                      *gcArg = (*gcRest)->car;
+                      *gcValue = (*gcRest)->cdr->car;
+                      compileForm (compiler, gcValue, env, false, budget,
+                                   GC_ROOTS);
+                      k = poolAdd (compiler, gcArg, GC_ROOTS);
+                      emitByte (compiler, OP_SET);
+                      emitOperand (compiler, k);
+                      /* one value per form: drop every pair's value but
+                       * the last, like the interpreter's setq result */
+                      if ((*gcRest)->cdr->cdr != nil)
+                        emitByte (compiler, OP_POP);
+                      *gcRest = (*gcRest)->cdr->cdr;
+                    }
+                }
+              case PRIMITIVE_PROGN:
+                compileBody (compiler, gcArgs, env, tail, budget, GC_ROOTS);
+                return;
+              case PRIMITIVE_IF:
+                {
+                  Object *rest = *gcArgs;
+
+                  if (rest->type != TYPE_CONS
+                      || rest->cdr->type != TYPE_CONS)
+                    goto interpret;
+                  Object *cddr = rest->cdr->cdr;
+                  if (cddr != nil
+                      && (cddr->type != TYPE_CONS || cddr->cdr != nil))
+                    goto interpret;
+                  bool hasElse = cddr != nil;
+
+                  *gcRest = *gcArgs;
+                  *gcValue = (*gcRest)->car;
+                  compileForm (compiler, gcValue, env, false, budget,
+                               GC_ROOTS);
+                  size_t jNil = emitJump (compiler, OP_JUMP_NIL);
+                  *gcValue = (*gcRest)->cdr->car;
+                  compileForm (compiler, gcValue, env, tail, budget,
+                               GC_ROOTS);
+                  size_t jEnd = emitJump (compiler, OP_JUMP);
+
+                  patchJump (compiler, jNil);
+                  if (!hasElse)
+                    {
+                      *gcValue = nil;
+                      k = poolAdd (compiler, gcValue, GC_ROOTS);
+                      emitByte (compiler, OP_CONSTANT);
+                      emitOperand (compiler, k);
+                    }
+                  else
+                    {
+                      *gcValue = (*gcRest)->cdr->cdr->car;
+                      compileForm (compiler, gcValue, env, tail, budget,
+                                   GC_ROOTS);
+                    }
+                  patchJump (compiler, jEnd);
+                  return;
+                }
+              case PRIMITIVE_COND:
+                {
+                  size_t nClauses = 0;
+
+                  for (Object *args = *gcArgs; args != nil;
+                       args = args->cdr, nClauses++)
+                    if (args->type != TYPE_CONS
+                        || args->car->type != TYPE_CONS)
+                      goto interpret;
+                  if (nClauses > COMPILE_MAX_JUMPS)
+                    goto interpret;
+
+                  size_t jumps[COMPILE_MAX_JUMPS];
+                  *gcRest = *gcArgs;
+
+                  for (size_t i = 0; *gcRest != nil;
+                       i++, *gcRest = (*gcRest)->cdr)
+                    {
+                      *gcValue = (*gcRest)->car->car;
+                      compileForm (compiler, gcValue, env, false, budget,
+                                   GC_ROOTS);
+                      /* A clause without a body yields the test value, so
+                       * keep a copy while JUMP_NIL consumes its operand. */
+                      bool emptyBody = (*gcRest)->car->cdr == nil;
+                      if (emptyBody)
+                        emitByte (compiler, OP_DUP);
+                      size_t jNil = emitJump (compiler, OP_JUMP_NIL);
+
+                      *gcValue = (*gcRest)->car->cdr;
+                      if (*gcValue != nil)
+                        compileBody (compiler, gcValue, env, tail, budget,
+                                     GC_ROOTS);
+                      jumps[i] = emitJump (compiler, OP_JUMP);
+
+                      patchJump (compiler, jNil);
+                      if (emptyBody)
+                        emitByte (compiler, OP_POP);
+                    }
+
+                  // fallthrough when every test is nil, then route the
+                  // clause exits past it
+                  *gcValue = nil;
+                  k = poolAdd (compiler, gcValue, GC_ROOTS);
+                  emitByte (compiler, OP_CONSTANT);
+                  emitOperand (compiler, k);
+
+                  for (size_t i = 0; i < nClauses; i++)
+                    patchJump (compiler, jumps[i]);
+                  return;
+                }
+              case PRIMITIVE_LAMBDA:
+                if ((*gcArgs)->type != TYPE_CONS)
+                  goto interpret;
+                {
+                  Compiler sub = { { NULL, 0, 0 }, gcPool, 0 };
+
+                  *gcArg = (*gcArgs)->cdr;
+                  compileBody (&sub, gcArg, env, true,
+                               COMPILE_MACRO_BUDGET, GC_ROOTS);
+                  finishCode (&sub);
+                  *gcPool = reverseList (*gcPool);
+
+                  *gcValue = (*gcArgs)->car;
+                  *gcTemplate = newBytecode (gcValue, gcPool, env,
+                                             (const unsigned char *)
+                                               sub.code.data,
+                                             sub.code.length, GC_ROOTS);
+                  free (sub.code.data);
+
+                  k = poolAdd (compiler, gcTemplate, GC_ROOTS);
+                  emitByte (compiler, OP_CLOSURE);
+                  emitOperand (compiler, k);
+                  return;
+                }
+              default:  // macro, interactive, nested compile
+                goto interpret;
+              }
+
+          *gcValue = envLookupOptional (*gcHead, *env);
+          if ((*gcValue)->type == TYPE_MACRO)
+            {
+              if (budget == 0)
+                goto interpret;
+              expandMacroTo (gcValue, gcArgs, gcForm, GC_ROOTS);
+              budget--;
+              continue;
+            }
+        }
+
+      // application: validate before emitting anything, so an INTERPRET
+      // fallback never leaves dead code behind
+      {
+        unsigned nArgs = 0;
+
+        for (Object *args = *gcArgs; args != nil; args = args->cdr, nArgs++)
+          if (args->type != TYPE_CONS)
+            goto interpret;
+        if (nArgs > 0xffff)
+          goto interpret;
+
+        compileForm (compiler, gcHead, env, false, budget, GC_ROOTS);
+
+        *gcRest = *gcArgs;
+        while (*gcRest != nil)
+          {
+            *gcArg = (*gcRest)->car;
+            compileForm (compiler, gcArg, env, false, budget, GC_ROOTS);
+            *gcRest = (*gcRest)->cdr;
+          }
+
+        emitByte (compiler, tail ? OP_TAILCALL : OP_CALL);
+        emitOperand (compiler, nArgs);
+        return;
+      }
+
+    interpret:
+      k = poolAdd (compiler, gcForm, GC_ROOTS);
+      emitByte (compiler, OP_INTERPRET);
+      emitOperand (compiler, k);
+      return;
+    }
+}
+
+/* Compile params and body into a TYPE_BYTECODE function value capturing env.
+ * A lambda template compiled into an enclosing pool carries the definition
+ * env here too; CLOSURE clones override it at runtime.
+ */
+static Object *
+compileFunction (Object **gcParams, Object **gcBody, Object **env, GC_PARAM)
+{
+  GC_TRACE (gcPool, nil);
+  GC_TRACE (gcResult, nil);
+  Compiler compiler = { { NULL, 0, 0 }, gcPool, 0 };
+
+  compileBody (&compiler, gcBody, env, true, COMPILE_MACRO_BUDGET, GC_ROOTS);
+  finishCode (&compiler);
+  *gcPool = reverseList (*gcPool);
+
+  *gcResult = newBytecode (gcParams, gcPool, env,
+                           (const unsigned char *) compiler.code.data,
+                           compiler.code.length, GC_ROOTS);
+  free (compiler.code.data);
+  return *gcResult;
+}
+
+/* The compile special form: compile the unevaluated argument (usually a
+ * lambda) in the current environment, so the result captures the same
+ * environment an interpreted lambda written in that position would.
+ */
+Object *
+evalCompile (Object **args, Object **env, GC_PARAM)
+{
+  GC_TRACE (gcForm, (*args)->car);
+  GC_TRACE (gcParams, nil);
+  GC_TRACE (gcBody, nil);
+
+  if ((*gcForm)->type == TYPE_CONS
+      && (*gcForm)->car->type == TYPE_SYMBOL
+      && strcmp ((*gcForm)->car->string, "lambda") == 0
+      && (*gcForm)->cdr->type == TYPE_CONS)
+    {
+      *gcParams = (*gcForm)->cdr->car;
+      *gcBody = (*gcForm)->cdr->cdr;
+    }
+  else
+    {
+      *gcParams = nil;
+      *gcBody = newCons (gcForm, gcParams, GC_ROOTS);
+    }
+
+  return compileFunction (gcParams, gcBody, env, GC_ROOTS);
+}
+
+Object *
+primitiveCompiledFunctionP (Object **args, GC_PARAM)
+{
+  (void) gcRoots;
+  return ((*args)->car->type == TYPE_BYTECODE) ? t : nil;
+}
+
+Object *
+primitiveDisassemble (Object **args, GC_PARAM)
+{
+  static const char *names[] = {
+    "CONSTANT", "LOOKUP", "SET", "POP", "DUP", "CALL",
+    "TAILCALL", "JUMP", "JUMP-NIL", "CLOSURE", "INTERPRET", "RETURN"
+  };
+  Object *function = (*args)->car;
+
+  (void) gcRoots;
+  if (function->type != TYPE_BYTECODE)
+    exceptionWithObject (function, "is not a compiled function");
+
+  unsigned char *code = (unsigned char *) function + sizeof (Object);
+  size_t length = function->size - sizeof (Object);
+
+  for (size_t pc = 0; pc < length;)
+    {
+      unsigned char opcode = code[pc++];
+      unsigned operand = 0;
+
+      if (opcode >= sizeof (names) / sizeof (names[0]))
+        exception ("unknown bytecode opcode, %u", (unsigned) opcode);
+
+      bufferPrintf (&outputBuffer, "\n%lu %s", (unsigned long) (pc - 1),
+                    names[opcode]);
+      if (opcode == OP_RETURN)
+        break;
+      if (opcode != OP_POP && opcode != OP_DUP)
+        {
+          if (pc + 2 > length)
+            exception ("truncated bytecode instruction");
+          operand = code[pc] | (code[pc + 1] << 8);
+          pc += 2;
+          bufferPrintf (&outputBuffer, " %lu", (unsigned long) operand);
+        }
+    }
+
+  return function;
 }
 
 // STANDARD LIBRARY ///////////////////////////////////////////////////////////

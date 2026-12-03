@@ -1194,6 +1194,103 @@ main (void)
   assert (evaluate ("(countdown 2000)") == TRUE);
   assert (strcmp (lisp_message, "[Lisp: 0]") == 0);
 
+  {
+    char result[LISP_OUTPUT_SIZE];
+
+    /* compile special form and inspection primitives */
+    assert (tiny_lisp_eval ("(compiled-function-p"
+                            " (compile (lambda (x) (+ x 1))))",
+                            result, sizeof (result)) == 1);
+    assert (strcmp (result, "t") == 0);
+    assert (tiny_lisp_eval ("(compiled-function-p (lambda (x) x))",
+                            result, sizeof (result)) == 1);
+    assert (strcmp (result, "nil") == 0);
+    assert (evaluate ("(setq compiled-add (compile (lambda (x) (+ x 1))))")
+            == TRUE);
+    assert (evaluate ("(compiled-function-p compiled-add)") == TRUE);
+    assert (evaluate ("(compiled-add 41)") == TRUE);
+    assert (strcmp (lisp_message, "[Lisp: 42]") == 0);
+    assert (tiny_lisp_eval ("(compile (lambda (x) x))",
+                            result, sizeof (result)) == 1);
+    assert (strcmp (result, "#<Bytecode (x)>") == 0);
+
+    /* compiled arithmetic and setq agree with the interpreter */
+    assert (evaluate ("(setq compiled-y 10"
+                      " compiled-set (compile (lambda (x)"
+                      " (setq compiled-y (+ compiled-y x)))))") == TRUE);
+    assert (evaluate ("(compiled-set 5)") == TRUE);
+    assert (strcmp (lisp_message, "[Lisp: 15]") == 0);
+    assert (evaluate ("compiled-y") == TRUE);
+    assert (strcmp (lisp_message, "[Lisp: 15]") == 0);
+    assert (evaluate ("((compile (lambda args args)) 1 2 3)") == TRUE);
+    assert (strcmp (lisp_message, "[Lisp: (1 2 3)]") == 0);
+
+    /* let and while are stdlib macros expanded at compile time */
+    assert (evaluate ("(setq compiled-sum (compile (lambda (n)"
+                      " (let ((i 0) (total 0))"
+                      "  (while (< i n)"
+                      "   (setq total (+ total i))"
+                      "   (setq i (+ i 1)))"
+                      "  total))))") == TRUE);
+    assert (evaluate ("(compiled-function-p compiled-sum)") == TRUE);
+    assert (evaluate ("(compiled-sum 100)") == TRUE);
+    assert (strcmp (lisp_message, "[Lisp: 4950]") == 0);
+
+    /* closures created by nested compiled lambdas */
+    assert (evaluate ("(setq compiled-make (compile (lambda (n)"
+                      " (lambda () n))))") == TRUE);
+    assert (evaluate ("(setq compiled-five (compiled-make 5)"
+                      " compiled-six (compiled-make 6))") == TRUE);
+    assert (evaluate ("(+ (compiled-five) (compiled-six))") == TRUE);
+    assert (strcmp (lisp_message, "[Lisp: 11]") == 0);
+
+    /* cond with and without a body */
+    assert (evaluate ("(setq compiled-sign (compile (lambda (n)"
+                      " (cond ((< n 0) -1) ((= n 0)) (t 1)))))")
+            == TRUE);
+    assert (evaluate ("(list (compiled-sign -9) (compiled-sign 0)"
+                      " (compiled-sign 9))") == TRUE);
+    assert (strcmp (lisp_message, "[Lisp: (-1 t 1)]") == 0);
+
+    /* deep tail recursion runs in constant C stack space */
+    assert (evaluate ("(setq compiled-count (compile (lambda (n)"
+                      " (if (= n 0) 0 (compiled-count (- n 1))))))")
+            == TRUE);
+    assert (evaluate ("(compiled-count 100000)") == TRUE);
+    assert (strcmp (lisp_message, "[Lisp: 0]") == 0);
+
+    /* compiled and interpreted results agree */
+    assert (evaluate ("(setq compiled-fib (compile (lambda (n)"
+                      " (if (< n 2) n (+ (compiled-fib (- n 1))"
+                      " (compiled-fib (- n 2)))))))") == TRUE);
+    assert (evaluate ("(compiled-fib 15)") == TRUE);
+    assert (strcmp (lisp_message, "[Lisp: 610]") == 0);
+
+    /* INTERPRET fallback keeps interactive runtime semantics */
+    assert (evaluate ("(setq compiled-prefix (compile (lambda (&optional arg)"
+                      " (interactive \"p\") (if arg arg 42))))") == TRUE);
+    assert (evaluate_with_prefix ("(compiled-prefix)", FALSE, 1) == TRUE);
+    assert (strcmp (lisp_message, "[Lisp: 1]") == 0);
+    assert (evaluate_with_prefix ("(compiled-prefix)", TRUE, 3) == TRUE);
+    assert (strcmp (lisp_message, "[Lisp: 3]") == 0);
+    assert (evaluate ("(compiled-prefix 7)") == TRUE);
+    assert (strcmp (lisp_message, "[Lisp: 7]") == 0);
+
+    /* funcalling a macro value from compiled code raises an error */
+    assert (evaluate ("(setq compiled-call (compile (lambda (f) (f 1))))")
+            == TRUE);
+    assert (evaluate ("(compiled-call (macro (x) x))") == FALSE);
+
+    /* disassemble output */
+    assert (tiny_lisp_eval ("(disassemble (compile (lambda (x) (+ x 1))))",
+                            result, sizeof (result)) == 1);
+    assert (strncmp (result, "\n0 LOOKUP 0\n3 LOOKUP 1", 20) == 0);
+    assert (strstr (result, "TAILCALL 2") != NULL);
+    assert (strstr (result, "RETURN") != NULL);
+    assert (tiny_lisp_eval ("(disassemble (lambda (x) x))",
+                            result, sizeof (result)) == 0);
+  }
+
   assert (evaluate ("(+ 1 2) extra") == FALSE);
   assert (evaluate ("(+ 1") == FALSE);
   assert (evaluate ("") == FALSE);
