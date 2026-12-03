@@ -1494,6 +1494,20 @@ print_startup_banner (void)
     print_formatted ("Command output folds on screen (--quiet); /quiet shows it in full.\n");
 }
 
+/* A one-shot run has no banner, and nothing else prints until the model
+   answers, so the terminal can sit silent for the whole API timeout. This
+   one line up front names the build, the model, and the endpoint, giving
+   the wait a visible cause and catching a wrong AI_MODEL or AI_API_URL at
+   once instead of after the reply. Skipped under --ui, whose reader wants
+   tagged protocol lines, not prose. */
+static void
+print_one_shot_info (void)
+{
+  print_formatted ("ai %s %s %s one-shot; Model: %s; Endpoint: http://%s:%d%s\n",
+                   VERSION, BUILD_DATE, BUILD_REVISION, model, transport_api_host (),
+                   transport_api_port (), transport_api_path ());
+}
+
 /* Transcript persistence is opt-in: -S <name> targets .ai/<name>.jsonl,
    --resume keeps appending to its file, and --continue picks the newest
    saved .jsonl under .ai (the -S one when a name is given). With none of
@@ -1554,6 +1568,8 @@ ai_main (int argc, char **argv)
   setup_runtime ();
   if (!one_shot)
     print_startup_banner ();
+  else if (!ui_mode)
+    print_one_shot_info ();
   /* Lisp plugins register commands and may print warnings; one-shot runs
      have no prompt to type a command at, so they skip the load. */
   lisp_setup (cli_workspace_directory () != NULL ? workspace_root : current_directory,

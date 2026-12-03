@@ -1423,8 +1423,15 @@ transport_call_endpoint_threaded (const char **response_body, char *response_sto
       pthread_join (wait.worker, &thread_result);
       stream_flush_output (0);
       print_line_break ();
-      print_formatted ("[AI request inactive]\n");
-      print_formatted ("[live steering inactive]\n");
+      /* The closing markers pair with the "[AI request active]" banner,
+         which only runs with live_input_show_prompt print: a plain -e
+         one-shot shows neither, so it is not left with closing markers
+         for a state that was never announced. */
+      if (live_input_show_prompt)
+        {
+          print_formatted ("[AI request inactive]\n");
+          print_formatted ("[live steering inactive]\n");
+        }
       print_formatted ("[request interrupted]\n");
       pthread_cond_destroy (&wait.completed_cond);
       pthread_mutex_destroy (&wait.mutex);
@@ -1438,11 +1445,15 @@ transport_call_endpoint_threaded (const char **response_body, char *response_sto
     }
   pthread_join (wait.worker, &thread_result);
   /* Finish the response before the markers so a partial tail cannot glue
-     onto them or land after them. */
+     onto them or land after them. Same show_prompt gate as the
+     interrupted path above: with no active banner, no closing markers. */
   stream_flush_output (wait.request.result == 0);
   print_line_break ();
-  print_formatted ("[AI request inactive]\n");
-  print_formatted ("[live steering inactive]\n");
+  if (live_input_show_prompt)
+    {
+      print_formatted ("[AI request inactive]\n");
+      print_formatted ("[live steering inactive]\n");
+    }
   if (wait.request.result == 0)
     *response_body = wait.request.response_body;
   create_error = wait.request.result;

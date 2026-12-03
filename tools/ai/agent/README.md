@@ -107,7 +107,9 @@ For a single request, use one-shot mode:
 tools/ai/agent/ai -exec "summarize this repository"
 ```
 
-The prompt is sent verbatim, startup banners are omitted, and command approval
+The prompt is sent verbatim, the interactive startup banner is replaced by a
+single line naming the build, model, and endpoint (printed before the first
+request, so a silent wait shows what it is waiting on), and command approval
 remains enabled. Add `--full-access` for unattended one-shot execution. A
 system message tells the model the run is one-shot — the prompt is the only
 user input and no follow-up answer will arrive — so it makes the reasonable

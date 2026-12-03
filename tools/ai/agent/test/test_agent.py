@@ -1170,6 +1170,33 @@ class AgentTests(unittest.TestCase):
             f"Working directory: {resolved}", self.system_content(endpoint)
         )
 
+    def test_one_shot_prints_run_info_before_the_first_request(self):
+        # One line, and the first thing on screen: a -e run stays otherwise
+        # silent until the model answers, and this names what is answering.
+        result, endpoint = self.run_agent(
+            [text_response("done")], exec_prompt="diagnose", model="cli-model"
+        )
+        info = result.stdout.splitlines()[0]
+        self.assertTrue(info.startswith("ai "), info)
+        self.assertIn("one-shot", info)
+        self.assertIn("Model: cli-model", info)
+        self.assertIn(
+            f"Endpoint: http://127.0.0.1:{endpoint.port}/v1/chat/completions", info
+        )
+
+    def test_one_shot_omits_request_status_markers(self):
+        # A plain -e run never prints the "[AI request active]" pair, so it
+        # is not left with closing markers either; interactive runs, whose
+        # requests are bracketed by both, keep them.
+        result, _ = self.run_agent([text_response("done")], exec_prompt="diagnose")
+        self.assertNotIn("[AI request inactive]", result.stdout)
+        self.assertNotIn("[live steering inactive]", result.stdout)
+        interactive, _ = self.run_agent(
+            [text_response("done")], "diagnose\n\n/exit\n\n"
+        )
+        self.assertIn("[AI request inactive]", interactive.stdout)
+        self.assertIn("[live steering inactive]", interactive.stdout)
+
     def test_model_override_takes_precedence(self):
         result, endpoint = self.run_agent(
             [text_response("done")],
