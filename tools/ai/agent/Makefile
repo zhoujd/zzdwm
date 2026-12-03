@@ -44,17 +44,6 @@ HEADERS = def.h cli.h editor.h tool.h toolcall.h skill.h msg.h landlock.h config
 	util.h json.h jobs.h prompt.h run.h session.h state.h steering.h transport.h \
 	lisp.h
 
-# Unused parameters are intrinsic to tinylisp.c's GC_PARAM convention,
-# so it compiles with the same -Wno-unused-parameter MicroEMACS uses.
-# Both objects take -DAI so they agree on the 4 KiB host-result buffer
-# tinylisp.h sizes for AI-capable embeddings.
-
-tinylisp.o: tinylisp.c tinylisp.h
-	$(CC) -c $(CFLAGS) -DAI -Wno-unused-parameter $<
-
-lisp.o: lisp.c lisp.h tinylisp.h
-	$(CC) -c $(CFLAGS) -DAI $<
-
 # Compiler, linker, and their flags. DEBUG keeps the static link and
 # the hardening flags but swaps -Os for -g -O0 and drops the link-time
 # strip, so gdb sees symbols on the same shape of binary the publish
@@ -134,6 +123,17 @@ $(BUILD_FLAGS_FILE): FORCE
 
 .c.o:
 	$(CC) -c $(CFLAGS) $<
+
+# Unused parameters are intrinsic to tinylisp.c's GC_PARAM convention,
+# so it compiles with the same -Wno-unused-parameter MicroEMACS uses.
+# Both objects take -DAI so they agree on the 4 KiB host-result buffer
+# tinylisp.h sizes for AI-capable embeddings.
+
+tinylisp.o: tinylisp.c tinylisp.h
+	$(CC) -c $(CFLAGS) -DAI -Wno-unused-parameter $<
+
+lisp.o: lisp.c lisp.h tinylisp.h
+	$(CC) -c $(CFLAGS) -DAI $<
 
 # How to link the agent.
 
