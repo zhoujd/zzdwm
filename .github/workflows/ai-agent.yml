@@ -23,7 +23,11 @@ concurrency:
 jobs:
   linux-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # make test is sleep-dominated (2s stub API/command timeouts per
+    # agent run) and takes ~20 min locally all by itself, so a 20-min
+    # job could no longer cover apt + build + the suite once the
+    # --load tests landed and the run was cancelled mid-suite.
+    timeout-minutes: 40
     defaults:
       run:
         working-directory: tools/ai/agent
