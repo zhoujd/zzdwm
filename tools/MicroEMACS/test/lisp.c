@@ -189,6 +189,17 @@ tteeol (void)
 {
 }
 
+/* Typeahead the evaluator's interrupt check sees; tests raise it to
+   simulate a keystroke arriving mid-evaluation. */
+
+int ttstat_pending;
+
+int
+ttstat (void)
+{
+  return ttstat_pending;
+}
+
 void
 ttflush (void)
 {
@@ -1793,6 +1804,20 @@ main (void)
     assert (strcmp (result, "\"two\"") == 0);
     assert (tiny_lisp_eval ("(split \"a b\" \" \")", result, sizeof (result)) == 1);
     assert (strcmp (result, "(\"a\" \"b\")") == 0);
+  }
+
+  /* The editor wiring: typeahead during an evaluation asks the
+     interpreter to stop, so an infinite loop ends in an error instead
+     of hanging the editor, and clearing the typeahead restores normal
+     evaluation.  This block must precede the step-hook test below,
+     which replaces the editor's hook and leaves it unset. */
+  {
+    ttstat_pending = TRUE;
+    assert (evaluate ("(while t t)") == FALSE);
+    assert (strcmp (lisp_message,
+                    "[Lisp error: error: evaluation interrupted by host]") == 0);
+    ttstat_pending = FALSE;
+    assert (evaluate ("(+ 40 2)") == TRUE);
   }
 
   /* The step hook lets the host abort a running evaluation, so a stuck

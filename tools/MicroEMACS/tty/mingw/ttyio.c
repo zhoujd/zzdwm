@@ -207,13 +207,7 @@ ttgetc (void)
 int
 ttstat (void)
 {
-#if 0
-  KBDKEYINFO  kinfo;
-
-  return (KbdPeek (&kinfo,0) == 0);
-#else
-  return 0;
-#endif
+  return (_kbhit () != 0);
 }
 
 /*

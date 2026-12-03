@@ -199,11 +199,28 @@ ttsetmouse (int flag)
 
 /*
  * Check for keyboard typeahead.  Return TRUE if any characters have
- * been typed.
+ * been typed.  Peek without consuming: pull one key with nodelay set
+ * and push it back, so ttgetc still delivers every key in order.  A
+ * decoded function key (an arrow, a resize event) is queued again but
+ * does not count as typeahead — only typed characters do, which is
+ * what the Lisp evaluator's interrupt check wants to see.
  */
 int
 ttstat (void)
 {
+  wint_t c;
+  int status;
+
+  nodelay (stdscr, TRUE);
+  status = get_wch (&c);
+  nodelay (stdscr, FALSE);
+  if (status == OK)
+    {
+      unget_wch (c);
+      return TRUE;
+    }
+  if (status == KEY_CODE_YES)
+    unget_wch (c);
   return FALSE;
 }
 

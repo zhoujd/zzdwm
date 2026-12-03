@@ -2919,6 +2919,13 @@ recursion, arithmetic, comparisons, list operations, function references,
     (defmacro inc (x) (list '+ x 1))
     (inc 2)
 
+A long or endless evaluation can be stopped the usual way: any key typed
+while an expression evaluates interrupts it with the `[Lisp error:
+evaluation interrupted by host]` message, and the queued key then executes
+normally after the evaluation unwinds, so the editor never hangs on a
+runaway loop. The interpreter checks for typeahead periodically, roughly
+every thousand evaluation steps.
+
 These forms also provide access to MicroEMACS state and the current buffer:
 
     (define-key "C-x C-b" "buffer-menu")

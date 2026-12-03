@@ -1510,6 +1510,18 @@ lisp_ai_complete_region (int argc, const char *const *argv,
 }
 #endif
 
+/* Interrupt check for the interpreter's step hook.  The editor is modal
+   while a Lisp evaluation runs, so anything the human types during one
+   is a request to stop; ttstat peeks without consuming, and the queued
+   input still executes after the evaluation unwinds, so no keystroke is
+   lost.  The check runs every 1024 evaluation steps, so an infinite
+   loop ends in an ordinary Lisp error instead of hanging the editor. */
+static int
+lisp_input_pending (void)
+{
+  return ttstat () != FALSE;
+}
+
 static int
 lisp_register_hosts (void)
 {
@@ -1586,6 +1598,9 @@ lisp_register_hosts (void)
     if (tiny_lisp_define_host (hosts[index].name,
                                hosts[index].function) != 1)
       return FALSE;
+  /* Registered once with the hosts: the hook is inert outside the
+     interpreter's evaluation loops, so it may stay set for life. */
+  tiny_lisp_set_step_hook (lisp_input_pending);
   registered = TRUE;
   return TRUE;
 }
