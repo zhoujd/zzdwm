@@ -1578,6 +1578,25 @@ ai_main (int argc, char **argv)
     lisp_load_plugins ();
   if (open_session () < 0)
     return 2;
+  /* -l files are explicit requests, so they evaluate in every mode —
+     one-shot included, where the auto-load above is skipped — after the
+     session replay, so ai-send context lands after resumed history and
+     ahead of the one-shot prompt. A file that cannot be read ends the
+     run; one that fails to evaluate only warns. */
+  {
+    int load_index;
+
+    for (load_index = 0; load_index < cli_load_count (); load_index++)
+      if (lisp_load_file (cli_load_path (load_index)) < 0)
+        return 1;
+  }
+  /* The banner tail names the Lisp surface when it is live: printed
+     after the loads so the count is real, and only when commands exist
+     so the default banner keeps its height (the TUI thoughts pane shows
+     only the banner's tail). */
+  if (lisp_command_count () > 0)
+    print_formatted ("Lisp plugins: %zu command(s) loaded; /plugins lists them.\n",
+                     lisp_command_count ());
   for (;;)
     {
       /* A signal that lands between the prompt draw and the blocking read

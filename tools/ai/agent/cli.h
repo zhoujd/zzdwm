@@ -27,7 +27,9 @@ int cli_parse_arguments (int argc, char **argv);
 
 /* The parsed values: NULL or -1 (timeout) means the flag was absent.
    workspace_directory is the -C directory before resolution; the
-   session helpers below are unset until parsing finished. */
+   session helpers below are unset until parsing finished. The -l/--load
+   Lisp startup files keep command-line order; cli_load_path returns
+   NULL past cli_load_count. */
 const char *cli_workspace_directory (void);
 const char *cli_model_override (void);
 const char *cli_exec_prompt (void);
@@ -36,5 +38,7 @@ int cli_no_shell (void);
 int cli_quiet (void);
 int cli_session_continue (void);
 const char *cli_session_resume_path (void);
+int cli_load_count (void);
+const char *cli_load_path (int index);
 
 #endif

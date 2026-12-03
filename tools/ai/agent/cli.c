@@ -21,6 +21,10 @@ static int no_shell;
 static int quiet_output;
 static int session_continue;
 static const char *session_resume_path;
+/* -l/--load Lisp startup files, in command-line order; the paths point
+   into argv, which outlives parsing. */
+static const char *load_files[MAX_LISP_LOADS];
+static int load_file_count;
 
 static CliAttachmentCollector attachment_collector;
 
@@ -46,6 +50,7 @@ usage (FILE *stream)
                    "--resume <file>      resume a specific session file\n"
                    "--ui                 use the line-oriented UI protocol\n"
                    "-f <file>            attach a text file (up to 8 times)\n"
+                   "-l, --load <file>    evaluate a Lisp file at startup (up to 8, in order)\n"
                    "-m, --model <name>   override AI_MODEL for this run\n"
                    "-t, --timeout <sec>  per-command timeout; 0 is unlimited\n"
                    "-e, -exec <prompt>   run one non-empty one-shot prompt\n"
@@ -221,6 +226,29 @@ parse_attachment_flag (int argc, char **argv, int *index)
   return 0;
 }
 
+/* -l queues a Lisp startup file; each loads at startup, in this order. */
+static int
+parse_load_flag (int argc, char **argv, int *index)
+{
+  if (++*index >= argc || argv[*index][0] == 0)
+    {
+      fprintf (stderr, "error: --load requires a Lisp file path\n");
+      return -1;
+    }
+  if (load_file_count == MAX_LISP_LOADS)
+    {
+      fprintf (stderr, "error: at most %d files may be loaded\n", MAX_LISP_LOADS);
+      return -1;
+    }
+  if (strlen (argv[*index]) >= MAX_PATH)
+    {
+      fprintf (stderr, "error: --load path must be shorter than %d bytes\n", MAX_PATH);
+      return -1;
+    }
+  load_files[load_file_count++] = argv[*index];
+  return 0;
+}
+
 /* -e takes the one-shot prompt; a duplicate is a usage error. */
 static int
 parse_exec_flag (int argc, char **argv, int *index)
@@ -296,6 +324,11 @@ cli_parse_arguments (int argc, char **argv)
       else if (strcmp (argv[index], "-f") == 0)
         {
           if (parse_attachment_flag (argc, argv, &index) < 0)
+            return -1;
+        }
+      else if (strcmp (argv[index], "-l") == 0 || strcmp (argv[index], "--load") == 0)
+        {
+          if (parse_load_flag (argc, argv, &index) < 0)
             return -1;
         }
       else if (strcmp (argv[index], "-exec") == 0 || strcmp (argv[index], "-e") == 0)
@@ -379,4 +412,16 @@ const char *
 cli_session_resume_path (void)
 {
   return session_resume_path;
+}
+
+int
+cli_load_count (void)
+{
+  return load_file_count;
+}
+
+const char *
+cli_load_path (int index)
+{
+  return index >= 0 && index < load_file_count ? load_files[index] : NULL;
 }

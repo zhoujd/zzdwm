@@ -3811,6 +3811,74 @@ class AgentTests(unittest.TestCase):
             time.sleep(0.2)
         self.assertTrue(found, f"timeout banner not shown in TUI:\n{output}")
 
+    def test_tui_load_flag_is_forwarded(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI --load forwarding")
+        with tempfile.TemporaryDirectory() as workspace:
+            init = os.path.join(workspace, "init.l")
+            with open(init, "w", encoding="utf-8") as handle:
+                handle.write('(ai-send "startup context: from init.l")\n')
+                handle.write(
+                    '(defun greet () (ai-print "greet-ran"))\n'
+                    '(ai-define-command "greet" "banner-counted command" #\'greet)\n'
+                )
+            endpoint = Endpoint([text_response("done")])
+            self.addCleanup(endpoint.thread.join, timeout=2)
+            self.addCleanup(endpoint.close)
+            server = f"ai-tui-load-{os.getpid()}"
+            quiet_tmux_kill_server()
+            self.addCleanup(quiet_tmux_kill_server)
+            environment = os.environ.copy()
+            environment.update(
+                {
+                    "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                    "AI_TIMEOUT_SECONDS": "2",
+                    "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                    "PATH": os.environ["PATH"],
+                }
+            )
+            subprocess.run(
+                [
+                    "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "120", "-y", "30",
+                    "-n", server, TUI_EXECUTABLE, "tui", "-C", workspace,
+                    "--load", "init.l",
+                ],
+                env=environment,
+                check=True,
+                timeout=5,
+            )
+            self.addCleanup(
+                quiet_tmux_kill_session, server
+            )
+            time.sleep(0.5)
+            # The backend banner tail lands in the thoughts pane and names
+            # the loaded Lisp surface, so the flag is visible at a glance.
+            banner = subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout
+            self.assertIn(
+                "Lisp plugins: 1 command(s) loaded; /plugins lists them.", banner
+            )
+            subprocess.run(["tmux", "send-keys", "-t", server, "explain"], check=True)
+            subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                if endpoint.requests:
+                    break
+                time.sleep(0.1)
+            self.assertTrue(endpoint.requests, "TUI did not reach the endpoint")
+            messages = endpoint.requests[0]["messages"]
+            injected = messages[-2]
+            self.assertEqual(injected["role"], "user")
+            self.assertIn("startup context: from init.l", injected["content"])
+            self.assertTrue(messages[-1]["content"].endswith("explain"))
+            # C-Q is the one-press exit; F1 needs a pair now.
+            subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
+
     def launch_tui(self, server, args=()):
         # Shared TUI-in-tmux scaffold: one unused response keeps the
         # endpoint up; every Ctrl+C test drives keys through the pane.

@@ -32,6 +32,14 @@ void lisp_setup (const char *root, int (*interrupt) (void));
    in interactive (and ui) sessions only. */
 void lisp_load_plugins (void);
 
+/* Evaluate one -l/--load startup file. The human named it on the command
+   line, so it is trusted like a typed /command: ai-send, ai-run, and
+   ai-complete answer while it evaluates (approval still gates ai-run).
+   Returns 0 — a file that fails to evaluate only warns — or -1 when the
+   file cannot be read or is oversized, after printing the error; the
+   caller treats that as a startup failure. */
+int lisp_load_file (const char *path);
+
 /* Dispatch one interactive prompt line: when it names a Lisp command
    (`/name args`), run the handler and return 1; return 0 when no Lisp
    command matches, so the line can become a prompt as before. Handler

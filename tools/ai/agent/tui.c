@@ -120,6 +120,10 @@ static const char *session_resume_path;
 static char session_name[MAX_SESSION_NAME];
 static const char *attachment_paths[MAX_ATTACHMENTS];
 static int attachment_count;
+/* -l/--load <file>, forwarded verbatim: the backend evaluates the file
+   at startup, relative to the -C workspace it enters. */
+static const char *load_paths[MAX_LISP_LOADS];
+static int load_count;
 static int semantic_colors;
 
 static void handle_agent_prompt (const char *line);
@@ -226,6 +230,7 @@ usage (FILE *stream)
                    "--continue           resume the newest saved session, or -S <name>'s\n"
                    "--resume <file>      resume a specific session file\n"
                    "-f <file>            attach a text file to the first prompt\n"
+                   "-l, --load <file>    evaluate a Lisp file at startup (up to 8, in order)\n"
                    "-m, --model <name>   override AI_MODEL for this run\n"
                    "-t, --timeout <sec>  per-command timeout; 0 is unlimited\n"
                    "--init-config        write a commented ~/.ai/config template and exit\n"
@@ -357,6 +362,28 @@ parse_arguments (int argc, char **argv)
               return -1;
             }
           attachment_paths[attachment_count++] = argv[index];
+        }
+      else if (strcmp (argv[index], "-l") == 0 || strcmp (argv[index], "--load") == 0)
+        {
+          /* Mirror of the backend's rule: plain paths under MAX_PATH, up
+             to the load budget; existence stays the backend's to check,
+             since a relative path resolves inside the -C workspace. */
+          if (++index >= argc || argv[index][0] == 0)
+            {
+              fprintf (stderr, "error: --load requires a Lisp file path\n");
+              return -1;
+            }
+          if (load_count == MAX_LISP_LOADS)
+            {
+              fprintf (stderr, "error: at most %d files may be loaded\n", MAX_LISP_LOADS);
+              return -1;
+            }
+          if (strlen (argv[index]) >= MAX_PATH)
+            {
+              fprintf (stderr, "error: --load path must be shorter than %d bytes\n", MAX_PATH);
+              return -1;
+            }
+          load_paths[load_count++] = argv[index];
         }
       else if (strcmp (argv[index], "-m") == 0 || strcmp (argv[index], "--model") == 0)
         {
@@ -1175,7 +1202,7 @@ start_agent (const char *agent_path, int *agent_stdin, int *agent_stdout)
   if (child == 0)
     {
       int index;
-      char *arguments[16 + 2 * MAX_ATTACHMENTS];
+      char *arguments[16 + 2 * MAX_ATTACHMENTS + 2 * MAX_LISP_LOADS];
       int count = 0;
 
       dup2 (input_fds[0], STDIN_FILENO);
@@ -1212,6 +1239,11 @@ start_agent (const char *agent_path, int *agent_stdin, int *agent_stdout)
         {
           arguments[count++] = "-f";
           arguments[count++] = (char *)attachment_paths[index];
+        }
+      for (index = 0; index < load_count; index++)
+        {
+          arguments[count++] = "--load";
+          arguments[count++] = (char *)load_paths[index];
         }
       if (model_override != NULL)
         {

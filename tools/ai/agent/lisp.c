@@ -9,8 +9,9 @@
    The security shape mirrors the agent's own: reads are confined to the
    workspace and need no approval; shell, conversation injection, and
    model requests are only reachable while a human-typed command handler
-   is running, and the shell path passes the same approval, timeout, and
-   Landlock machinery model commands use. */
+   is running or while a --load startup file the human named on the
+   command line is evaluating, and the shell path passes the same
+   approval, timeout, and Landlock machinery model commands use. */
 
 #include <ctype.h>
 #include <dirent.h>
@@ -49,7 +50,17 @@ static char scope_root[PATH_MAX];
 static char current_source[MAX_PATH];
 static char current_args[MAX_COMMAND];
 static int in_handler;
+/* Set while a --load startup file evaluates. The file was named by the
+   human on the command line, the same trust as a typed /command, so the
+   effectful hosts accept it; auto-discovered plugin code cannot. */
+static int in_startup_file;
 static int hosts_registered;
+
+/* Source text and evaluation result for file loads. Loads never nest —
+   no host function reads a source — so plugin directories and --load
+   files can share one pair of buffers. */
+static char file_source[MAX_PLUGIN_SIZE];
+static char file_output[TINY_LISP_HOST_RESULT_SIZE];
 
 /* Built-in slash commands keep priority: dispatch checks them first, so
    a plugin command that shadows one could never run. Registering such a
@@ -219,8 +230,9 @@ host_print (int argc, const char *const *argv, char *result, size_t result_size)
 }
 
 /* ai-send "text" — record text as conversation context the next request
-   sees, tagged as human-run plugin output rather than a tool result.
-   Only a command handler may inject; auto-loaded plugin code cannot. */
+   sees, tagged as human-requested Lisp output rather than a tool
+   result. Only a command handler or a --load startup file may inject;
+   auto-loaded plugin code cannot. */
 static int
 host_send (int argc, const char *const *argv, char *result, size_t result_size)
 {
@@ -233,15 +245,18 @@ host_send (int argc, const char *const *argv, char *result, size_t result_size)
   (void) result_size;
   if (argc != 1)
     return 0;
-  if (!in_handler)
+  if (!in_handler && !in_startup_file)
     {
-      print_formatted ("error: ai-send is only callable from inside a /command handler\n");
+      print_formatted ("error: ai-send is only callable from a --load file or a /command handler\n");
       return 0;
     }
   length = strlen (argv[0]);
   copy = length < MAX_LISP_SEND ? length : MAX_LISP_SEND;
   if (buffer_append_string (&body,
-                            "LISP PLUGIN OUTPUT (from a /command the human ran, not a tool call):\n")
+                            in_startup_file
+                              ? "LISP PLUGIN OUTPUT (from a --load startup file the human requested,"
+                                " not a tool call):\n"
+                              : "LISP PLUGIN OUTPUT (from a /command the human ran, not a tool call):\n")
       < 0)
     return 0;
   if (buffer_append (&body, argv[0], copy) < 0)
@@ -280,9 +295,9 @@ host_run (int argc, const char *const *argv, char *result, size_t result_size)
 
   if (argc != 1 || argv[0][0] == 0)
     return 0;
-  if (!in_handler)
+  if (!in_handler && !in_startup_file)
     {
-      print_formatted ("error: ai-run is only callable from inside a /command handler\n");
+      print_formatted ("error: ai-run is only callable from a --load file or a /command handler\n");
       return 0;
     }
   if (cli_no_shell ())
@@ -364,9 +379,9 @@ host_complete (int argc, const char *const *argv, char *result, size_t result_si
       print_formatted ("error: ai-complete: the prompt must be shorter than %d bytes\n", MAX_COMPLETE_PROMPT);
       return 0;
     }
-  if (!in_handler)
+  if (!in_handler && !in_startup_file)
     {
-      print_formatted ("error: ai-complete is only callable from inside a /command handler\n");
+      print_formatted ("error: ai-complete is only callable from a --load file or a /command handler\n");
       return 0;
     }
 
@@ -570,10 +585,19 @@ plugin_already_loaded (const char *name)
 }
 
 static void
+set_current_source (const char *path)
+{
+  size_t path_length = strlen (path);
+
+  if (path_length >= sizeof (current_source))
+    path_length = sizeof (current_source) - 1;
+  memcpy (current_source, path, path_length);
+  current_source[path_length] = 0;
+}
+
+static void
 load_plugin_file (const char *base, const char *name)
 {
-  static char source[MAX_PLUGIN_SIZE];
-  static char output[TINY_LISP_HOST_RESULT_SIZE];
   char path[MAX_PATH + MAX_PLUGIN_NAME + 4];
   FILE *file;
   size_t read;
@@ -588,7 +612,7 @@ load_plugin_file (const char *base, const char *name)
       print_formatted ("warning: plugin %s cannot be opened: %s\n", path, strerror (errno));
       return;
     }
-  read = fread (source, 1, sizeof (source) - 1, file);
+  read = fread (file_source, 1, sizeof (file_source) - 1, file);
   if (ferror (file))
     {
       print_formatted ("warning: plugin %s cannot be read: %s\n", path, strerror (errno));
@@ -596,13 +620,13 @@ load_plugin_file (const char *base, const char *name)
       return;
     }
   fclose (file);
-  if (read == sizeof (source) - 1)
+  if (read == sizeof (file_source) - 1)
     {
       print_formatted ("warning: plugin %s exceeds the %d byte budget and was skipped\n", path,
                        MAX_PLUGIN_SIZE);
       return;
     }
-  source[read] = 0;
+  file_source[read] = 0;
 
   {
     size_t name_length = strlen (name);
@@ -612,17 +636,53 @@ load_plugin_file (const char *base, const char *name)
     memcpy (plugin_files[plugin_file_count], name, name_length + 1);
   }
   plugin_file_count++;
-  {
-    size_t path_length = strlen (path);
-
-    if (path_length >= sizeof (current_source))
-      path_length = sizeof (current_source) - 1;
-    memcpy (current_source, path, path_length);
-    current_source[path_length] = 0;
-  }
-  if (tiny_lisp_eval_source (source, output, sizeof (output)) == 0)
-    print_formatted ("warning: plugin %s: %s\n", path, output);
+  set_current_source (path);
+  if (tiny_lisp_eval_source (file_source, file_output, sizeof (file_output)) == 0)
+    print_formatted ("warning: plugin %s: %s\n", path, file_output);
   current_source[0] = 0;
+}
+
+/* One --load startup file: the human named it on the command line, so
+   unlike an auto-discovered plugin it evaluates with the effectful
+   hosts unlocked (ai-run still passes the approval gate) and an
+   unreadable file is an error the caller acts on rather than a warning.
+   A file that fails to evaluate only warns — a broken startup file
+   never blocks the agent, same as a broken plugin. */
+int
+lisp_load_file (const char *path)
+{
+  FILE *file;
+  size_t read;
+  int status;
+
+  file = fopen (path, "rb");
+  if (file == NULL)
+    {
+      print_formatted ("error: cannot open %s: %s\n", path, strerror (errno));
+      return -1;
+    }
+  read = fread (file_source, 1, sizeof (file_source) - 1, file);
+  if (ferror (file))
+    {
+      print_formatted ("error: cannot read %s: %s\n", path, strerror (errno));
+      fclose (file);
+      return -1;
+    }
+  fclose (file);
+  if (read == sizeof (file_source) - 1)
+    {
+      print_formatted ("error: %s exceeds the %d byte budget\n", path, MAX_PLUGIN_SIZE);
+      return -1;
+    }
+  file_source[read] = 0;
+  set_current_source (path);
+  in_startup_file = 1;
+  status = tiny_lisp_eval_source (file_source, file_output, sizeof (file_output));
+  in_startup_file = 0;
+  current_source[0] = 0;
+  if (status == 0)
+    print_formatted ("warning: %s: %s\n", path, file_output);
+  return 0;
 }
 
 static int

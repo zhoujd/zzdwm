@@ -10,6 +10,7 @@ sources the agent embeds.
 
 import os
 import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -221,7 +222,8 @@ class LispPluginTests(unittest.TestCase):
         )
         self.assertIn("warning: plugin", result.stdout)
         self.assertIn(
-            "only callable from inside a /command handler", result.stdout
+            "only callable from a --load file or a /command handler",
+            result.stdout,
         )
         self.assertNotIn("load-time-run", result.stdout)
         self.assertEqual(len(endpoint.requests), 0)
@@ -236,6 +238,120 @@ class LispPluginTests(unittest.TestCase):
             cwd=workspace,
         )
         self.assertNotIn("warning: plugin", result.stdout)
+
+    # --load startup files: explicit, ordered, and present in one-shot.
+
+    def test_load_flag_defines_commands_without_plugin_directory(self):
+        workspace = self.make_workspace({
+            "extra.l": (
+                '(defun extra () (ai-print "extra-ran"))\n'
+                '(ai-define-command "extra" "loaded through --load"'
+                " #'extra)\n"
+            ),
+        })
+        result, endpoint = self.run_agent(
+            [],
+            "/plugins\n\n/extra\n\n/exit\n\n",
+            cwd=workspace,
+            flags=["--load", "extra.l"],
+        )
+        self.assertIn("/extra: loaded through --load (", result.stdout)
+        self.assertIn("extra-ran", result.stdout)
+        self.assertEqual(len(endpoint.requests), 0)
+
+    def test_load_flag_short_form_loads_files_in_order(self):
+        workspace = self.make_workspace({
+            "one.l": '(ai-print "load-one")\n',
+            "two.l": '(ai-print "load-two")\n',
+        })
+        result, _ = self.run_agent(
+            [],
+            "/exit\n\n",
+            cwd=workspace,
+            flags=["-l", "one.l", "-l", "two.l"],
+        )
+        self.assertIn("load-one", result.stdout)
+        self.assertIn("load-two", result.stdout)
+        self.assertLess(
+            result.stdout.index("load-one"), result.stdout.index("load-two")
+        )
+
+    def test_load_flag_runs_in_one_shot_and_injects_context(self):
+        # The reason --load exists next to the one-shot plugin skip: an
+        # -e run can still load customizations, and the loaded file may
+        # inject context ahead of the one-shot prompt.
+        workspace = self.make_workspace({
+            "init.l": '(ai-send "startup context: deploy notes")\n',
+        })
+        result, endpoint = self.run_agent(
+            [text_response("ok")],
+            exec_prompt="hello",
+            cwd=workspace,
+            flags=["-l", "init.l"],
+        )
+        messages = endpoint.requests[0]["messages"]
+        injected = messages[-2]
+        self.assertEqual(injected["role"], "user")
+        self.assertIn(
+            "LISP PLUGIN OUTPUT (from a --load startup file the human"
+            " requested, not a tool call):",
+            injected["content"],
+        )
+        self.assertIn("startup context: deploy notes", injected["content"])
+        self.assertIn("hello", messages[-1]["content"])
+
+    def test_load_flag_missing_file_is_a_startup_error(self):
+        process = subprocess.run(
+            [test_agent.EXECUTABLE, "--load", "missing.l", "-e", "x"],
+            input="",
+            text=True,
+            capture_output=True,
+            env={"PATH": os.environ["PATH"]},
+        )
+        self.assertEqual(process.returncode, 1)
+        self.assertIn("error: cannot open missing.l", process.stdout)
+
+    def test_load_flag_broken_file_warns_but_continues(self):
+        workspace = self.make_workspace({
+            "broken.l": "(defun\n",
+            "fine.l": '(defun fine () (ai-print "fine-ran"))\n'
+                      '(ai-define-command "fine" "still works" #\'fine)\n',
+        })
+        result, _ = self.run_agent(
+            [],
+            "/fine\n\n/exit\n\n",
+            cwd=workspace,
+            flags=["--load", "broken.l", "--load", "fine.l"],
+        )
+        self.assertIn("warning: broken.l", result.stdout)
+        self.assertIn("fine-ran", result.stdout)
+
+    def test_lisp_banner_names_loaded_commands_only_when_present(self):
+        # The banner tail highlights the Lisp surface — in the plain
+        # terminal and in the TUI, which shows the backend banner — but
+        # only when commands exist, so the default banner keeps its
+        # height.
+        loaded = self.make_workspace({
+            "extra.l": '(defun e () (ai-print "e"))\n'
+                       '(ai-define-command "e" "counted" #\'e)\n',
+        })
+        result, _ = self.run_agent(
+            [],
+            "/exit\n\n",
+            cwd=loaded,
+            flags=["-l", "extra.l"],
+        )
+        self.assertIn(
+            "Lisp plugins: 1 command(s) loaded; /plugins lists them.",
+            result.stdout,
+        )
+        bare = self.make_workspace({})
+        result, _ = self.run_agent(
+            [],
+            "/exit\n\n",
+            cwd=bare,
+        )
+        self.assertNotIn("Lisp plugins:", result.stdout)
 
 
 if __name__ == "__main__":
