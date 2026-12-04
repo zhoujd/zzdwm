@@ -63,3 +63,19 @@ RouteMetric=500
 ## 4. Restart Networkd to Apply Changes
 $ sudo systemctl restart systemd-networkd
 ```
+
+## Linux VM Host Network Static IP
+
+```
+$ sudo nano /etc/systemd/network/05-enp0s8.network
+[Match]
+Name=enp0s8
+
+[Network]
+Address=192.168.56.100/24
+DHCP=no
+Gateway=192.168.56.1
+RouteMetric=500
+
+$ sudo networkctl renew enp0s8
+```
