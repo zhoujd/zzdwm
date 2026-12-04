@@ -1512,7 +1512,7 @@ setup_runtime (void)
   run_set_message_sink (shell_message_sink);
   toolcall_set_tool_message_sink (tool_message_sink);
   transport_set_live_input (steering_begin_live_input, live_steering_prompt, steering_poll_live_input,
-                            steering_end_live_input,
+                            steering_end_live_input, steering_show_heartbeat, steering_erase_heartbeat,
                             ui_mode || !one_shot);
   skill_load_skills ();
   conversation_reset ();

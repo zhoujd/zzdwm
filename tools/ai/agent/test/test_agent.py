@@ -1600,6 +1600,104 @@ class AgentTests(unittest.TestCase):
         # whole-buffer redraw would add a third copy.
         self.assertEqual(output.count(b"single echo please"), 2)
 
+    def test_live_steering_tty_heartbeat_sits_above_the_typed_line(self):
+        # The plain-terminal heartbeat used to print its counter on the very
+        # row the steering input is being typed on: its \r overwrote the
+        # typed text and the next typed characters overwrote the counter.
+        # The counter now owns the row above the input line, refreshed in
+        # place, and the first streamed content reclaims that row so the
+        # answer starts below the intact input line.
+        endpoint = Endpoint([SlowResponse([("late\n", 8)])])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "30",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "NO_COLOR": "1",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        os.close(slave)
+
+        register_pty_cleanup(self, process, master)
+
+        output = b""
+        output += read_until(master, b"[You]: ", 10)
+        os.write(master, b"redirect the plan\r")
+        output += read_until(master, b"[live steering active]", 10)
+        # The 3s heartbeat reserves its row; the typed line echoes onto the
+        # row below it instead of sharing the counter's.
+        output += read_until(master, b"[waiting for the model... 3s]", 10)
+        os.write(master, b"use smaller functions")
+        # The 6s repaint must put the counter back on its own row and
+        # re-echo the input line below it, not overwrite the typed text.
+        output += read_until(master, b"[waiting for the model... 6s]", 10)
+        # Content arrives when the 8s hold ends; it must reclaim the
+        # heartbeat row before the response prints.
+        output += read_until(master, b"[live steering queued]: use smaller functions", 15)
+        os.write(master, b"/exit\r")
+        output += read_until(master, b"[bye]", 5)
+        self.assertIn(
+            b"\r\33[K[waiting for the model... 3s] \r\r\nuse smaller functions", output
+        )
+        self.assertIn(
+            b"[waiting for the model... 6s] \r\33[1B\33[Kuse smaller functions", output
+        )
+        self.assertIn(b"\33[1A\33[Muse smaller functions", output)
+        self.assertIn(b"[AI Response]", output)
+        self.assertIn(b"late", output)
+
+    def test_live_steering_tty_enter_reclaims_the_heartbeat_row(self):
+        # Committing the steering line with Enter deletes the heartbeat row
+        # above it first, so the counter does not stay stranded above the
+        # transcript line that just committed.
+        endpoint = Endpoint([text_response("done")], delay=4.5)
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "10",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "NO_COLOR": "1",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        os.close(slave)
+
+        register_pty_cleanup(self, process, master)
+
+        output = b""
+        output += read_until(master, b"[You]: ", 10)
+        os.write(master, b"redirect the plan\r")
+        output += read_until(master, b"[live steering active]", 10)
+        # The line is typed first, so the 3s heartbeat's first show must
+        # re-echo it on the input row below the counter it reserves.
+        os.write(master, b"use smaller functions")
+        output += read_until(master, b"[waiting for the model... 3s]", 10)
+        os.write(master, b"\r")
+        output += read_until(master, b"[live steering queued]: use smaller functions", 10)
+        os.write(master, b"/exit\r")
+        output += read_until(master, b"[bye]", 5)
+        self.assertIn(
+            b"\r\33[K[waiting for the model... 3s] \r\r\nuse smaller functions", output
+        )
+        self.assertIn(b"\33[1A\33[Muse smaller functions\r\r\n", output)
+        self.assertIn(b"[AI Response]", output)
+        self.assertIn(b"done", output)
+
     def test_start_job_detaches_from_controlling_terminal(self):
         # The job child calls setsid(), so even when the agent itself owns
         # a controlling terminal, a job cannot open /dev/tty and steal it.

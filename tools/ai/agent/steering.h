@@ -39,6 +39,19 @@ void steering_begin_live_input (void);
 void steering_poll_live_input (void);
 void steering_end_live_input (void);
 
+/* The waiting heartbeat the transport refreshes while a request runs. show
+   prints the counter: with an echo-configured terminal it owns a reserved
+   row directly above the live steering input line, so the counter and the
+   text being typed never overwrite each other; without one (piped runs,
+   the TUI's pipe-driven backend) it prints in place on the current row.
+   erase reclaims it: the reserved row is deleted and the input line moves
+   up into its place, or the in-place counter is blanked over its own
+   width. Both are no-ops when no heartbeat is on screen; erase must run
+   while the cursor is still parked on the input line, before whatever
+   output follows moves it. */
+void steering_show_heartbeat (const char *text);
+void steering_erase_heartbeat (void);
+
 /* Whether C-J / Enter can be told apart (a real terminal is attached). */
 int steering_multiline_keys_active (void);
 

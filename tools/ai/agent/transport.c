@@ -61,7 +61,15 @@ static TransportLiveInputHook live_input_begin;
 static TransportLiveInputHook live_input_steer_prompt;
 static TransportLiveInputHook live_input_poll;
 static TransportLiveInputHook live_input_end;
+static TransportHeartbeatHook live_input_heartbeat;
+static TransportLiveInputHook live_input_heartbeat_erase;
 static int live_input_show_prompt;
+/* Set while the threaded wait loop owns the terminal: the worker thread
+   must not print streamed content itself, because the wait loop parks the
+   cursor on the steering input line with the heartbeat's reserved row
+   above it, and only the wait loop knows when that row math is safe.
+   Stream printing is deferred to the wait loop's tick and final flushes. */
+static int wait_loop_owns_output;
 
 
 /* Like parse_positive_integer, but 0 is accepted and means unlimited. */
@@ -606,8 +614,12 @@ stream_flush_output (int final)
     {
       if (!stream_printed_content)
         {
-          print_formatted ("\n[AI Response]:\n");
+          /* Set the flag before printing: the wait loop reads it to decide
+             whether the heartbeat's reserved row is still safe to delete,
+             and the header's write moves the cursor off the input line
+             before the flag would announce it. */
           stream_printed_content = 1;
+          print_formatted ("\n[AI Response]:\n");
         }
       write_sanitized (stream_content + stream_flushed, pending);
       stream_flushed = available;
@@ -1309,7 +1321,8 @@ call_endpoint (const char **response_body, char *response_storage)
 
       if (result == 0 || !transient || attempt >= MAX_HTTP_ATTEMPTS || interrupted)
         {
-          stream_flush_output (result == 0);
+          if (!wait_loop_owns_output)
+            stream_flush_output (result == 0);
           return result;
         }
       delay = retry_after > 0 ? retry_after : 1 << (attempt - 1);
@@ -1371,6 +1384,7 @@ transport_call_endpoint_threaded (const char **response_body, char *response_sto
       pthread_mutex_destroy (&wait.mutex);
       return call_endpoint (response_body, response_storage);
     }
+  wait_loop_owns_output = 1;
   live_input_begin ();
   if (live_input_show_prompt)
     live_input_steer_prompt ();
@@ -1382,6 +1396,7 @@ transport_call_endpoint_threaded (const char **response_body, char *response_sto
   {
     time_t heartbeat_start = time (NULL);
     time_t heartbeat_shown = 0;
+    char heartbeat[64];
 
     for (;;)
       {
@@ -1394,18 +1409,25 @@ transport_call_endpoint_threaded (const char **response_body, char *response_sto
           break;
         live_input_poll ();
         if (stream_active)
-          stream_flush_output (0);
+          {
+            /* Streamed content prints from the row the cursor sits on;
+               reclaim the heartbeat's row above the input line before the
+               first bytes move the cursor off it. */
+            if (stream_available != 0 && !stream_printed_content)
+              live_input_heartbeat_erase ();
+            stream_flush_output (0);
+          }
         if (!stream_printed_content && !ui_mode)
           {
             long waited = (long)(time (NULL) - heartbeat_start);
 
             if (waited != heartbeat_shown && waited % HEARTBEAT_SECONDS == 0)
               {
-                /* \r-prefix and \r-suffix: the suffix parks the cursor at
-                   column 0 so the next output, whoever prints it, starts
-                   on a fresh visual line and never glues onto the
-                   counter. */
-                print_formatted ("\r[waiting for the model... %lds] \r", waited);
+                /* The heartbeat hook owns the placement: a dedicated row
+                   above the live steering input on a terminal, in place
+                   otherwise. */
+                snprintf (heartbeat, sizeof (heartbeat), "[waiting for the model... %lds] ", waited);
+                live_input_heartbeat (heartbeat);
                 fflush (stdout);
                 heartbeat_shown = waited;
               }
@@ -1413,7 +1435,7 @@ transport_call_endpoint_threaded (const char **response_body, char *response_sto
         usleep (100 * 1000);
       }
     if (heartbeat_shown != 0 && !stream_printed_content && !ui_mode)
-      print_formatted ("\r%*s\r", (int)strlen ("[waiting for the model... 999999s] "), "");
+      live_input_heartbeat_erase ();
   }
   live_input_poll ();
   live_input_end ();
@@ -1421,6 +1443,7 @@ transport_call_endpoint_threaded (const char **response_body, char *response_sto
     {
       pthread_cancel (wait.worker);
       pthread_join (wait.worker, &thread_result);
+      wait_loop_owns_output = 0;
       stream_flush_output (0);
       print_line_break ();
       /* The closing markers pair with the "[AI request active]" banner,
@@ -1444,6 +1467,7 @@ transport_call_endpoint_threaded (const char **response_body, char *response_sto
       return -agent_exit_status;
     }
   pthread_join (wait.worker, &thread_result);
+  wait_loop_owns_output = 0;
   /* Finish the response before the markers so a partial tail cannot glue
      onto them or land after them. Same show_prompt gate as the
      interrupted path above: with no active banner, no closing markers. */
@@ -1470,11 +1494,15 @@ transport_set_request_builder (TransportRequestBuilder build)
 
 void
 transport_set_live_input (TransportLiveInputHook begin, TransportLiveInputHook steering_prompt,
-                         TransportLiveInputHook poll, TransportLiveInputHook end, int show_steering_prompt)
+                         TransportLiveInputHook poll, TransportLiveInputHook end,
+                         TransportHeartbeatHook heartbeat_show, TransportLiveInputHook heartbeat_erase,
+                         int show_steering_prompt)
 {
   live_input_begin = begin;
   live_input_steer_prompt = steering_prompt;
   live_input_poll = poll;
   live_input_end = end;
+  live_input_heartbeat = heartbeat_show;
+  live_input_heartbeat_erase = heartbeat_erase;
   live_input_show_prompt = show_steering_prompt;
 }

@@ -41,6 +41,12 @@ typedef struct
 
 static LiveInput live_input;
 
+/* The waiting heartbeat the transport refreshes while the model thinks. On
+   an echo-configured terminal it owns the row directly above the steering
+   input line; without one it prints in place on the current row. */
+static int heartbeat_row;
+static char heartbeat_text[64];
+
 static int
 take_steering (char *buffer, size_t capacity)
 {
@@ -129,6 +135,49 @@ erase_live_input (size_t length)
     print_formatted ("\r\33[K%s", live_input.line + live_input.line_start);
 }
 
+void
+steering_show_heartbeat (const char *text)
+{
+  if (!live_input.terminal_configured)
+    /* No terminal to dance on (piped runs, the TUI's backend): the counter
+       prints in place, and the \r suffix parks the cursor at column 0 so
+       the next output, whoever prints it, starts on a fresh visual line. */
+    print_formatted ("\r%s\r", text);
+  else if (!heartbeat_row)
+    {
+      /* First show reserves the row above the input line: clear the row
+         the cursor is on for the counter, newline onto the fresh input row
+         below it, and re-echo the input so the cursor parks at its end and
+         typed characters keep landing there. */
+      print_formatted ("\r\33[K%s\r\n%s", text, live_input.line + live_input.line_start);
+      heartbeat_row = 1;
+    }
+  else
+    /* Later shows repaint both rows: up one row, clear and print the
+       counter, back down, clear and re-echo the input line. */
+    print_formatted ("\r\33[1A\33[K%s\r\33[1B\33[K%s", text, live_input.line + live_input.line_start);
+  snprintf (heartbeat_text, sizeof (heartbeat_text), "%s", text);
+}
+
+void
+steering_erase_heartbeat (void)
+{
+  if (!live_input.terminal_configured)
+    {
+      if (heartbeat_text[0] != 0)
+        print_formatted ("\r%*s\r", (int)strlen (heartbeat_text), "");
+    }
+  else if (heartbeat_row)
+    {
+      /* DL deletes the reserved row; the input line shifts up into its
+         place and the re-echo parks the cursor at the input text's end,
+         so the next typed character lands correctly. */
+      print_formatted ("\r\33[1A\33[M%s", live_input.line + live_input.line_start);
+      heartbeat_row = 0;
+    }
+  heartbeat_text[0] = 0;
+}
+
 /* Put the terminal into one-character no-echo mode so steering lines can
    be read while a request or a command runs. Registered as the transport's
    live-input hook and called directly by the command-execution loop; the
@@ -143,6 +192,8 @@ steering_begin_live_input (void)
   live_input.line_length = 0;
   live_input.line_start = 0;
   live_input.terminal_configured = 0;
+  heartbeat_row = 0;
+  heartbeat_text[0] = 0;
   if (one_shot && !isatty (STDIN_FILENO))
     {
       live_input.input_open = 0;
@@ -190,6 +241,11 @@ steering_poll_live_input (void)
             }
           else if (live_input.line_length != 0)
             {
+              /* A heartbeat row may sit above the line being committed;
+                 drop it first so the counter does not stay stranded above
+                 the transcript line that just printed. */
+              if (heartbeat_row)
+                steering_erase_heartbeat ();
               if (live_input.line_length < sizeof (live_input.line) - 1)
                 live_input.line[live_input.line_length++] = '\n';
               live_input.line[live_input.line_length] = 0;

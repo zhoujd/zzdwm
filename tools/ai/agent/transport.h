@@ -66,9 +66,16 @@ int transport_call_endpoint_threaded (const char **response_body, char *response
 /* Live-input hooks for the request window: called by the transport's main
    thread while the request thread works. `steering_prompt` is only invoked
    when show_steering_prompt was set at registration (the ui_mode or
-   interactive case). Register once from ai_main; the hooks never change. */
+   interactive case). `heartbeat_show` prints the waiting counter the wait
+   loop refreshes (steering.c places it above the live input line on a
+   terminal, in place otherwise); `heartbeat_erase` reclaims it before
+   output that would move the cursor. Register once from ai_main; the hooks
+   never change. */
 typedef void (*TransportLiveInputHook) (void);
+typedef void (*TransportHeartbeatHook) (const char *text);
 void transport_set_live_input (TransportLiveInputHook begin, TransportLiveInputHook steering_prompt,
-                               TransportLiveInputHook poll, TransportLiveInputHook end, int show_steering_prompt);
+                               TransportLiveInputHook poll, TransportLiveInputHook end,
+                               TransportHeartbeatHook heartbeat_show, TransportLiveInputHook heartbeat_erase,
+                               int show_steering_prompt);
 
 #endif
