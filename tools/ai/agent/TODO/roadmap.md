@@ -10,7 +10,14 @@ compaction; default 128 rounds.
 
 ## Tier 1 — high value, small diffs
 
-Proposed: none yet.
+Proposed: add-trusted-commands.md (a `t` answer at the command prompt
+trusts that command's first word for the rest of the session —
+something between per-command `a` and whole-run `f`; compound
+commands never match, the sandbox still runs); add-session-listing.md
+(`--list` prints every session newest first, `--prune <days>` removes
+stale ones after a y/n — the cleanup add-named-sessions.md deferred);
+add-markdown-export.md (`/export [file]` renders the live messages[]
+as readable Markdown, ephemeral runs included).
 
 Done: add-named-sessions.md (`-S, --session <name>` writes
 `<workspace>/.ai/<name>.jsonl`; the default is ephemeral — no transcript
@@ -58,9 +65,14 @@ Shipped (2026-11-23), all three, in the proposed build order:
   approval routing on a terminal, `--no-shell` children under the TUI,
   no child transcripts.
 
-Left on the table from the subagent sketch, candidates for the next
-proposal round, none proposed yet: parallel task fan-out (phase 1 is
-deliberately one task in flight) and opt-in child transcripts.
+Left on the table from the subagent sketch, both now proposed:
+add-parallel-tasks.md (several `task` calls in one model response run
+concurrently in a fixed-width table drained at the end of
+process_tool_calls, results appended in call order, the depth-1 guard
+unchanged) and add-child-transcripts.md (with a session active each
+task child writes its own `.ai/tasks/<stem>.t<n>.jsonl` through the
+external `--resume` path; without a session nothing changes and `.ai/`
+is still never created).
 
 Considered and set aside: workspace checkpoints with `/undo` (git
 already covers every repo this agent works in), an internal fetch tool

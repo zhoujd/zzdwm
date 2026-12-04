@@ -1,0 +1,53 @@
+# Add Parallel Task Fan-Out
+
+Status: proposed (2026-12-04)
+
+Goal:
+
+- Several `task` calls in one model response run concurrently instead
+  of back to back. One response already carries multiple calls —
+  `add_assistant_response` stores them together and
+  `process_tool_calls` walks them in order — but each `handle_task`
+  blocks inside `run_task` until its child exits, so three delegations
+  cost three sequential waits.
+- Bounded blast radius: a small fixed-width table shaped like the jobs
+  one, the same depth-1 guard (`AI_SUBAGENT=1` leaves the child with
+  no `task` tool), the same approval story as the sequential path.
+
+Implementation sketch:
+
+- Split `run_task` (run.c) at its wait loop: `run_task_spawn` keeps
+  the fork, the env (`AI_SUBAGENT=1`), the pipes and `setpgid`;
+  `run_task_wait` keeps the streaming capture, the timeout and the
+  status reporting. The sequential call site in `handle_task` becomes
+  spawn + wait with byte-identical behavior.
+- A `Task tasks[MAX_PARALLEL_TASKS]` table (capacity 4 proposed) in
+  run.c, managed like `Job jobs[MAX_JOBS]` (jobs.h): slot scan, pid,
+  deadline, capture buffer. `handle_task` spawns into a free slot;
+  when `process_tool_calls` has walked every call in the response, it
+  drains the table before the round loop builds the next request.
+- Results are appended in call position, not finish order, so history
+  stays deterministic; a fast child never blocks a slow one's report,
+  and each child runs against the parent's `command_timeout` as its
+  own deadline.
+- Overload policy: `MAX_TOOL_CALLS` bounds one response, the table
+  bounds concurrency. Calls beyond the table wait for the drain and
+  then spawn — serialized, never refused.
+- Approvals unchanged: terminal-mode children read their own approvals
+  from /dev/tty (prompts from several children interleave; accepted
+  cost). Under the TUI the child still drops to `--no-shell` unless
+  full access, so fan-out adds no TUI plumbing.
+- Roughly 120 lines in run.c plus the drain loop. Tests against the
+  fake endpoint: two `task` calls in one response both execute and
+  produce two results in call order; a response with more task calls
+  than slots still completes; a child that outlives its deadline
+  reports the same timeout line as the sequential path; the existing
+  delegation tests stay green.
+
+Open questions:
+
+- Drain point: end of `process_tool_calls` (proposed) or lazily at the
+  next request? Effectively the same instant; proposed as stated so
+  no tool result can be lost between phases.
+- Should `job_status` see running tasks too? Not bundled — jobs stay
+  shells, tasks stay re-execs; two tables, two verbs.
