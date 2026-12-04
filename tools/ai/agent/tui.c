@@ -1125,12 +1125,17 @@ submit_input (int agent_stdin, const char *line)
              < 0)
     {
       write_line (PANE_THOUGHTS, "error: unable to send prompt to agent");
+      refresh_content_panes ();
       return;
     }
   if (length != 0)
     {
       write_line (PANE_THOUGHTS, "[You]:");
       write_multiline (PANE_THOUGHTS, line);
+      /* The echo must reach the screen at once: a live-steering lull has
+         the agent printing nothing, and the pad would otherwise hold the
+         submitted direction invisible until its next output arrives. */
+      refresh_content_panes ();
     }
 }
 
@@ -1468,7 +1473,10 @@ tui_main (int argc, char **argv)
           && (ai_request_active || live_steering_active))
         {
           if (write_all (agent_stdin, "\x1b", 1) < 0)
-            write_line (PANE_THOUGHTS, "error: unable to send the interrupt to agent");
+            {
+              write_line (PANE_THOUGHTS, "error: unable to send the interrupt to agent");
+              refresh_content_panes ();
+            }
           continue;
         }
       if (key == KEY_RESIZE)

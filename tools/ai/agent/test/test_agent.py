@@ -310,7 +310,9 @@ def sse_response(deltas=None, tool_call_deltas=None, usage=None, done=True, extr
 
 
 class SlowResponse:
-    """SSE reply whose content events trickle out one per interval."""
+    """SSE reply whose content events trickle out one per interval. An
+    event may instead be a (text, seconds) pair, which holds the stream
+    silent before that event so a test can place a timed gap mid-reply."""
 
     def __init__(self, events, interval=0.15):
         self.events = events
@@ -324,7 +326,11 @@ class SlowResponse:
             b"Connection: close\r\n\r\n"
         )
         for event in self.events:
-            time.sleep(self.interval)
+            if isinstance(event, tuple):
+                event, pause = event
+            else:
+                pause = self.interval
+            time.sleep(pause)
             piece = (
                 "data: "
                 + json.dumps(
@@ -6230,6 +6236,93 @@ class AgentTests(unittest.TestCase):
             time.sleep(0.2)
         self.assertIn("mid-line-alpha mid-line-beta mid-line-gamma done", output)
         self.assertEqual(output.count("mid-line-alpha"), 1)
+
+    def test_tui_steering_echo_appears_during_stream_silence(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI steering echo")
+        # The reply fills the pane, then the stream holds silent for a
+        # long gap; submitting a steering line inside that lull must echo
+        # [You]: into the thoughts pane at once, because no further agent
+        # output will arrive to repaint it.
+        endpoint = Endpoint(
+            [
+                SlowResponse(
+                    [f"quiet-line-{i}\n" for i in range(1, 31)]
+                    + [("tail-after-silence\n", 8)],
+                    interval=0.05,
+                )
+            ]
+        )
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-steer-silence-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "30",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-n", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        # Keys injected before the TUI takes over the tty can be dropped.
+        time.sleep(0.3)
+        subprocess.run(
+            ["tmux", "send-keys", "-t", server, "go", "Enter"], check=True, timeout=5
+        )
+        deadline = time.monotonic() + 10
+        output = ""
+        while time.monotonic() < deadline:
+            output = self.capture_tui(server)
+            if "quiet-line-30" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("quiet-line-30", output)
+        # The eight-second silence has begun; submit a steering direction
+        # well inside it. The echo window must stay within the gap, so a
+        # regression cannot pass by waiting for the tail to repaint.
+        subprocess.run(
+            ["tmux", "send-keys", "-t", server, "use smaller functions", "Enter"],
+            check=True,
+            timeout=5,
+        )
+        deadline = time.monotonic() + 4
+        output = ""
+        while time.monotonic() < deadline:
+            output = self.capture_tui(server)
+            if "[You]:" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn(
+            "[You]:", output, f"steering echo missing during silent stream:\n{output}"
+        )
+        self.assertIn("use smaller functions", output)
+        self.assertNotIn("tail-after-silence", output)
+        # Once the gap ends the stream continues below the echoed line.
+        deadline = time.monotonic() + 14
+        while time.monotonic() < deadline:
+            output = self.capture_tui(server)
+            if "tail-after-silence" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("tail-after-silence", output)
+        self.assertLess(
+            output.index("use smaller functions"),
+            output.index("tail-after-silence"),
+            f"steering echo below the resumed stream:\n{output}",
+        )
 
     def landlock_ready(self, result):
         if "landlock rules + lexical path filter" not in result.stdout:
