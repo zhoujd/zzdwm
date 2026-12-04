@@ -1,6 +1,7 @@
 #ifndef AI_UTIL_H
 #define AI_UTIL_H
 
+#include <pthread.h>
 #include <stddef.h>
 
 /* Leaf helpers shared across the agent modules: whole-buffer writes,
@@ -142,6 +143,19 @@ void print_labeled_data (const char *label, const char *text);
 /* Status markers must start on their own line; streamed deltas or command
    output can leave the cursor mid-line, so step below that first. */
 void print_line_break (void);
+
+/* Deferred output for the endpoint request thread: its prints must not
+   race the wait loop's terminal choreography. output_defer_thread marks
+   the worker thread, after which print_formatted and print_line_break
+   called from it queue instead of writing. output_defer_status records
+   the one current status text (a retry notice) for the status row above
+   the live steering input. output_drain_deferred prints the queue — the
+   wait loop calls it on its ticks with the row handlers it registered,
+   and at request exit with NULL show so everything lands as plain lines;
+   erase is the row clear the lines run through when present. */
+void output_defer_thread (pthread_t thread);
+void output_defer_status (const char *text);
+void output_drain_deferred (void (*erase) (void), void (*show) (const char *));
 
 /* Print the two-line banner shown while a request runs with
    live steering active. */

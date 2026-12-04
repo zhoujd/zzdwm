@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include <errno.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -284,6 +285,10 @@ static int output_partial_line;
    tail is built by append_bounded_output, so the conversation never sees
    this fold. */
 static int quiet_output;
+/* Request-thread output deferral (see the block below print_line_break):
+   print_formatted and print_line_break consult these first. */
+static int deferred_self (void);
+static int defer_line (const char *text);
 
 void
 terminal_styling_set (int enabled)
@@ -356,6 +361,10 @@ print_formatted (const char *format, ...)
   /* vsnprintf reports the untruncated length; clamp to what text holds. */
   if (length >= (int)sizeof (text))
     length = (int)sizeof (text) - 1;
+  /* The request thread queues its lines for the wait loop's drain: the
+     loop owns the terminal choreography while the request runs. */
+  if (defer_line (text))
+    return;
   style = terminal_style (text);
   if (style != NULL)
     write_all (STDOUT_FILENO, style, strlen (style));
@@ -425,8 +434,130 @@ print_labeled_data (const char *label, const char *text)
 void
 print_line_break (void)
 {
+  if (deferred_self ())
+    return;
   if (output_partial_line)
     print_formatted ("\n");
+}
+
+/* Deferred output for the endpoint request thread. The wait loop drives a
+   heartbeat row above the live steering input with cursor-relative escape
+   sequences; a line written straight from the request thread moves the
+   cursor underneath it and corrupts that dance. So transport marks the
+   worker thread here, print_formatted and print_line_break called from it
+   queue instead of writing, and the wait loop drains the queue on its own
+   ticks — where the status row discipline applies — and once more at exit. */
+static pthread_mutex_t defer_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t defer_thread;
+static int defer_thread_active;
+#define MAX_DEFERRED_LINES 16
+static char deferred_lines[MAX_DEFERRED_LINES][MAX_LINE];
+static size_t deferred_count;
+/* One status slot, latest wins: a retry notice replaces any earlier one
+   the way a heartbeat repaint replaces the previous text. */
+static char deferred_status[MAX_LINE];
+
+static int
+deferred_self (void)
+{
+  int active;
+
+  pthread_mutex_lock (&defer_mutex);
+  active = defer_thread_active && pthread_equal (defer_thread, pthread_self ());
+  pthread_mutex_unlock (&defer_mutex);
+  return active;
+}
+
+/* Queue this whole line; returns 1 when queued. Every print the request
+   thread can make ends in a newline, and the drain re-adds it. */
+static int
+defer_line (const char *text)
+{
+  int queued = 0;
+
+  pthread_mutex_lock (&defer_mutex);
+  if (defer_thread_active && pthread_equal (defer_thread, pthread_self ()))
+    {
+      size_t length = strlen (text);
+
+      if (length > 0 && text[length - 1] == '\n')
+        length--;
+      if (length > 0 && deferred_count < MAX_DEFERRED_LINES)
+        {
+          memcpy (deferred_lines[deferred_count], text, length);
+          deferred_lines[deferred_count][length] = 0;
+          deferred_count++;
+        }
+      queued = 1;
+    }
+  pthread_mutex_unlock (&defer_mutex);
+  return queued;
+}
+
+void
+output_defer_thread (pthread_t thread)
+{
+  pthread_mutex_lock (&defer_mutex);
+  defer_thread = thread;
+  defer_thread_active = 1;
+  pthread_mutex_unlock (&defer_mutex);
+}
+
+void
+output_defer_status (const char *text)
+{
+  pthread_mutex_lock (&defer_mutex);
+  if (defer_thread_active && pthread_equal (defer_thread, pthread_self ()))
+    {
+      snprintf (deferred_status, sizeof (deferred_status), "%s", text);
+      pthread_mutex_unlock (&defer_mutex);
+      return;
+    }
+  pthread_mutex_unlock (&defer_mutex);
+  print_line_break ();
+  print_formatted ("%s\n", text);
+}
+
+void
+output_drain_deferred (void (*erase) (void), void (*show) (const char *))
+{
+  char lines[MAX_DEFERRED_LINES][MAX_LINE];
+  char status[MAX_LINE];
+  size_t count;
+  int have_status;
+  size_t index;
+
+  pthread_mutex_lock (&defer_mutex);
+  count = deferred_count;
+  deferred_count = 0;
+  for (index = 0; index < count; index++)
+    memcpy (lines[index], deferred_lines[index], MAX_LINE);
+  have_status = deferred_status[0] != 0;
+  memcpy (status, deferred_status, sizeof (status));
+  deferred_status[0] = 0;
+  pthread_mutex_unlock (&defer_mutex);
+  if (count == 0 && !have_status)
+    return;
+  /* Transcript lines would strand the status row above them: clear it
+     first, and the status re-show below re-reserves a row above the
+     input line. */
+  if (count > 0 && erase != NULL)
+    erase ();
+  for (index = 0; index < count; index++)
+    {
+      print_line_break ();
+      print_formatted ("%s\n", lines[index]);
+    }
+  if (have_status)
+    {
+      if (show != NULL)
+        show (status);
+      else
+        {
+          print_line_break ();
+          print_formatted ("%s\n", status);
+        }
+    }
 }
 
 void

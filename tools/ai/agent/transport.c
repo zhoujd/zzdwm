@@ -1328,8 +1328,24 @@ call_endpoint (const char **response_body, char *response_storage)
       delay = retry_after > 0 ? retry_after : 1 << (attempt - 1);
       if (delay > MAX_RETRY_AFTER)
         delay = MAX_RETRY_AFTER;
-      print_line_break ();
-      print_formatted ("[retrying in %ds (attempt %d/%d)]\n", delay, attempt + 1, MAX_HTTP_ATTEMPTS);
+      if (wait_loop_owns_output && !ui_mode)
+        {
+          /* The wait loop is driving a status row above the steering
+             input: this notice joins it there, later-showing over the
+             heartbeat until the next heartbeat or the row's erase.
+             Everything else (fallback synchronous call, TUI backend)
+             prints directly as its own transcript line. */
+          char notice[64];
+
+          snprintf (notice, sizeof (notice), "[retrying in %ds (attempt %d/%d)] ", delay, attempt + 1,
+                    MAX_HTTP_ATTEMPTS);
+          output_defer_status (notice);
+        }
+      else
+        {
+          print_line_break ();
+          print_formatted ("[retrying in %ds (attempt %d/%d)]\n", delay, attempt + 1, MAX_HTTP_ATTEMPTS);
+        }
       if (sleep_slices (delay) < 0)
         return result;
     }
@@ -1356,6 +1372,10 @@ run_endpoint_request (void *argument)
 {
   EndpointWait *wait = argument;
 
+  /* First statement: every print this thread makes from here on queues
+     for the wait loop's drain, before any of them can race the terminal
+     choreography the loop is driving. */
+  output_defer_thread (pthread_self ());
   wait->request.result = call_endpoint (&wait->request.response_body, wait->request.response_storage);
   pthread_mutex_lock (&wait->mutex);
   wait->done = 1;
@@ -1375,16 +1395,19 @@ transport_call_endpoint_threaded (const char **response_body, char *response_sto
   wait.request.response_storage = response_storage;
   pthread_mutex_init (&wait.mutex, NULL);
   pthread_cond_init (&wait.completed_cond, NULL);
+  /* Arm before the thread starts so its first retry decision cannot read
+     a stale flag and print directly while the loop prepares the dance. */
+  wait_loop_owns_output = 1;
   create_error = pthread_create (&wait.worker, NULL, run_endpoint_request, &wait);
   if (create_error != 0)
     {
       errno = create_error;
+      wait_loop_owns_output = 0;
       print_formatted ("error: create AI request thread: %s\n", strerror (errno));
       pthread_cond_destroy (&wait.completed_cond);
       pthread_mutex_destroy (&wait.mutex);
       return call_endpoint (response_body, response_storage);
     }
-  wait_loop_owns_output = 1;
   live_input_begin ();
   if (live_input_show_prompt)
     live_input_steer_prompt ();
@@ -1417,6 +1440,11 @@ transport_call_endpoint_threaded (const char **response_body, char *response_sto
               live_input_heartbeat_erase ();
             stream_flush_output (0);
           }
+        /* Print what the request thread queued here, where the heartbeat
+           row discipline applies: a retry notice re-shows the status row,
+           and a rare fatal line prints below the input line rather than
+           tearing the dance open mid-row. */
+        output_drain_deferred (live_input_heartbeat_erase, live_input_heartbeat);
         if (!stream_printed_content && !ui_mode)
           {
             long waited = (long)(time (NULL) - heartbeat_start);
@@ -1434,17 +1462,22 @@ transport_call_endpoint_threaded (const char **response_body, char *response_sto
           }
         usleep (100 * 1000);
       }
-    if (heartbeat_shown != 0 && !stream_printed_content && !ui_mode)
+    /* The status row may hold the heartbeat or a retry notice queued by
+       the request thread, and either way the closing lines below need the
+       row gone: the erase hook no-ops when nothing was shown. */
+    if (!stream_printed_content && !ui_mode)
       live_input_heartbeat_erase ();
   }
   live_input_poll ();
-  live_input_end ();
   if (!wait.done)
     {
       pthread_cancel (wait.worker);
       pthread_join (wait.worker, &thread_result);
       wait_loop_owns_output = 0;
       stream_flush_output (0);
+      /* Whatever the thread queued before the interrupt lands as plain
+         lines; the status row above is already cleared. */
+      output_drain_deferred (live_input_heartbeat_erase, NULL);
       print_line_break ();
       /* The closing markers pair with the "[AI request active]" banner,
          which only runs with live_input_show_prompt print: a plain -e
@@ -1456,6 +1489,10 @@ transport_call_endpoint_threaded (const char **response_body, char *response_sto
           print_formatted ("[live steering inactive]\n");
         }
       print_formatted ("[request interrupted]\n");
+      /* End live input after the closing lines: the queued-steering notice
+         it prints must start on its own row, not glue onto a partial
+         response tail left mid-line by the flush above. */
+      live_input_end ();
       pthread_cond_destroy (&wait.completed_cond);
       pthread_mutex_destroy (&wait.mutex);
       /* The ESC abort leaves agent_exit_status at EXIT_SUCCESS, and a
@@ -1468,11 +1505,16 @@ transport_call_endpoint_threaded (const char **response_body, char *response_sto
     }
   pthread_join (wait.worker, &thread_result);
   wait_loop_owns_output = 0;
-  /* Finish the response before the markers so a partial tail cannot glue
-     onto them or land after them. Same show_prompt gate as the
-     interrupted path above: with no active banner, no closing markers. */
+  /* Finish the response, drain the thread's queued notices, and only then
+     end live input: the notice that ending prints (a queued steering
+     line) must land on its own row below a complete response, not glue
+     onto a partial tail the flush left mid-line. Same show_prompt gate as
+     the interrupted path above: with no active banner, no closing
+     markers. */
   stream_flush_output (wait.request.result == 0);
+  output_drain_deferred (live_input_heartbeat_erase, NULL);
   print_line_break ();
+  live_input_end ();
   if (live_input_show_prompt)
     {
       print_formatted ("[AI request inactive]\n");

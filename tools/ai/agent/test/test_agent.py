@@ -1698,6 +1698,208 @@ class AgentTests(unittest.TestCase):
         self.assertIn(b"[AI Response]", output)
         self.assertIn(b"done", output)
 
+    def test_tty_retry_notice_shares_the_heartbeat_row(self):
+        # A retry notice printed straight from the request thread moved the
+        # cursor underneath the heartbeat's row dance: the next repaint
+        # climbed onto the wrong row, stacked extra counter rows, and ate
+        # the notice itself. The notice now later-shows on the same status
+        # row as the heartbeat, and later heartbeats repaint over it.
+        class EmptyStreamAfter5s(SlowResponse):
+            # SSE headers, five seconds of silence, then a close with no
+            # events at all: an empty stream, which the retry loop treats
+            # as transient and retries.
+            def send(self, client):
+                client.sendall(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: text/event-stream\r\n"
+                    b"Transfer-Encoding: chunked\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                time.sleep(5)
+
+        endpoint = Endpoint([EmptyStreamAfter5s([("late\n", 0)]), SlowResponse([("late\n", 4)])])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "30",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "NO_COLOR": "1",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        os.close(slave)
+
+        register_pty_cleanup(self, process, master)
+
+        output = b""
+        output += read_until(master, b"[You]: ", 10)
+        os.write(master, b"hello\r")
+        output += read_until(master, b"[waiting for the model... 3s]", 10)
+        # The empty stream closes at 5s; the notice must appear as a
+        # later-show repaint of that same row, not a new line.
+        output += read_until(master, b"[retrying in 1s (attempt 2/5)]", 10)
+        output += read_until(master, b"[AI request inactive]", 25)
+        os.write(master, b"/exit\r")
+        output += read_until(master, b"[bye]", 5)
+        # The notice joined the status row: the later-show sequence, and a
+        # heartbeat repaint after it on the same row.
+        self.assertIn(b"\r\33[1A\33[K[retrying in 1s (attempt 2/5)]", output)
+        notice = output.find(b"[retrying in 1s (attempt 2/5)]")
+        beat = output.find(b"[waiting for the model... 6s]")
+        self.assertGreater(beat, notice)
+        self.assertIn(b"\r\33[1A\33[K[waiting for the model... 6s]", output)
+        # No row stacking: between the first heartbeat and the response
+        # header, the only newlines are the first show's row reserve and
+        # the header's own break, and the row is deleted exactly once.
+        start = output.find(b"[waiting for the model... 3s]")
+        end = output.find(b"[AI Response]")
+        window = output[start:end]
+        self.assertGreater(end, 0)
+        self.assertEqual(window.count(b"\r\n"), 2)
+        self.assertEqual(window.count(b"\33[M"), 1)
+        self.assertIn(b"late", output)
+        self.assertIn(b"[AI Response]", output)
+
+    def test_tty_error_line_survives_the_heartbeat_row_retries(self):
+        # When every retry is exhausted, the final error line used to be
+        # printed from the request thread straight into the heartbeat's
+        # row dance: a later repaint erased it, or the exit's row delete
+        # removed its row. The deferral keeps every refresh on the one
+        # status row and lands the error line intact below the row delete.
+        class EmptyStreamAfter5s(SlowResponse):
+            def send(self, client):
+                client.sendall(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: text/event-stream\r\n"
+                    b"Transfer-Encoding: chunked\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                time.sleep(5)
+
+        endpoint = Endpoint([EmptyStreamAfter5s([("late\n", 0)])])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "60",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "NO_COLOR": "1",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        os.close(slave)
+
+        register_pty_cleanup(self, process, master)
+
+        output = b""
+        output += read_until(master, b"[You]: ", 10)
+        os.write(master, b"hello\r")
+        output += read_until(master, b"[AI request inactive]", 45)
+        os.write(master, b"/exit\r")
+        output += read_until(master, b"[bye]", 5)
+        # One status row for the whole wait: the only newlines in the window
+        # are the first show's row reserve and the exit's line break below
+        # the row delete, and that delete is the only one. Every heartbeat
+        # and retry notice between them repaints the same row.
+        start = output.find(b"[waiting for the model... 3s]")
+        end = output.find(b"error: receive response")
+        self.assertGreater(start, 0)
+        self.assertGreater(end, start)
+        window = output[start:end]
+        self.assertEqual(window.count(b"\r\n"), 2)
+        self.assertEqual(window.count(b"\33[M"), 1)
+        self.assertGreaterEqual(window.count(b"[waiting for the model"), 3)
+        self.assertGreaterEqual(window.count(b"[retrying"), 2)
+        # The exit's single row delete sits right before the intact error
+        # line, and the closing marker follows it with nothing interleaved.
+        self.assertIn(b"\r\33[1A\33[M\r\nerror: receive response: Protocol error\r\n", output)
+        self.assertIn(b"Protocol error\r\n[AI request inactive]", output)
+
+    def test_tty_steering_notice_not_glued_to_cut_off_response(self):
+        # A stream that dies mid-answer leaves the last response row
+        # without its newline. The queued-steering notice used to print at
+        # that mid-row cursor, gluing itself onto the response tail
+        # ("All[live steering queued]: ..."). Ending live input after the
+        # final flush and its line break keeps the notice on its own row.
+        class CorruptAfterContent(SlowResponse):
+            # One complete content event, then a malformed chunk header: the
+            # scanner fails mid-stream with content already printed, so no
+            # retry — the failure path with the cursor mid-row on "All".
+            def send(self, client):
+                client.sendall(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: text/event-stream\r\n"
+                    b"Transfer-Encoding: chunked\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                piece = (
+                    "data: "
+                    + json.dumps(
+                        {"choices": [{"index": 0, "delta": {"content": "All"}}]},
+                        separators=(",", ":"),
+                    )
+                    + "\n\n"
+                ).encode()
+                client.sendall(f"{len(piece):x}".encode() + b"\r\n" + piece + b"\r\n")
+                # Hold the stream open with the partial answer on screen so
+                # a steering line can be committed mid-request, then break
+                # the chunked framing: the scanner fails immediately.
+                time.sleep(2)
+                client.sendall(b"zz\r\n")
+                client.close()
+
+        endpoint = Endpoint([CorruptAfterContent([("late\n", 0)])])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "30",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "NO_COLOR": "1",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        os.close(slave)
+
+        register_pty_cleanup(self, process, master)
+
+        output = b""
+        output += read_until(master, b"[You]: ", 10)
+        os.write(master, b"hi\r")
+        # The partial answer prints mid-row; a steering line is typed and
+        # committed while the stream holds open, then the stream corrupts.
+        output += read_until(master, b"[AI Response]:", 10)
+        os.write(master, b"looks like you stopped early\r")
+        output += read_until(master, b"[live steering inactive]", 15)
+        os.write(master, b"/exit\r")
+        output += read_until(master, b"[bye]", 5)
+        self.assertIn(b"[AI Response]:\r\nAll", output)
+        self.assertIn(b"error: AI stream chunk header is malformed", output)
+        # The notice is intact and starts on its own row, never glued onto
+        # the response tail.
+        self.assertIn(b"[live steering queued]: looks like you stopped early", output)
+        self.assertIn(b"\r\n[live steering queued]: looks like you stopped early", output)
+        self.assertNotIn(b"All[live steering queued]", output)
+
     def test_start_job_detaches_from_controlling_terminal(self):
         # The job child calls setsid(), so even when the agent itself owns
         # a controlling terminal, a job cannot open /dev/tty and steal it.
