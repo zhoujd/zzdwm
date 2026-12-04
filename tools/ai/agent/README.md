@@ -208,6 +208,21 @@ defaults. The environment carries the same keys either way:
   `-t` / `--timeout` overrides it for one run (`0` = unlimited).
 * `AI_TOOL_ROUNDS`: maximum consecutive tool/model rounds per user task,
   1--1024. Default: 128.
+* `AI_WRAPUP_ROUNDS`: advisory wrap-up notices to the model, 0--1024.
+  Reasoning models re-think from scratch every round (reasoning is never
+  stored), so a complex task can drift into endless information collection
+  until the round limit cuts the model off mid-stride with no answer at
+  all. Once a turn crosses this many tool rounds the model gets a user
+  message asking it to answer from what it already has, and on the last
+  round before the limit it is warned that this response is final — a
+  tool call there is wasted, because the conversation stops before its
+  result could be read. Default: 16; `0` disables both notices.
+* `AI_THINKING`: `reasoning_effort` sent with every request — `low`,
+  `high`, or `max` — to bound how deeply the model thinks. The glm
+  endpoint always thinks (it rejects disabling outright), so `low` is the
+  floor, not an off switch, and an unset value leaves the depth to the
+  model's adaptive choice — labeled `thinking: auto` in the banner.
+  Default: unset.
 * `AI_STREAM`: stream responses token-by-token over SSE instead of buffering
   them. Default: on; set `AI_STREAM=0` to buffer.
 * `AI_LANDLOCK`: enforce OS-level workspace rules (Landlock) on approved

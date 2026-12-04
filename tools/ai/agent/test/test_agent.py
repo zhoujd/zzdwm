@@ -4640,6 +4640,112 @@ class AgentTests(unittest.TestCase):
         )
         self.assertIn("tool rounds: 512", result.stdout)
 
+    def test_thinking_effort_is_sent_when_configured(self):
+        result, endpoint = self.run_agent(
+            [text_response("done")],
+            "diagnose\n\n/exit\n\n",
+            extra_env={"AI_THINKING": "low"},
+        )
+        self.assertIn("thinking: low", result.stdout)
+        self.assertEqual(endpoint.requests[0]["reasoning_effort"], "low")
+
+    def test_thinking_effort_is_absent_by_default(self):
+        result, endpoint = self.run_agent(
+            [text_response("done")],
+            "diagnose\n\n/exit\n\n",
+        )
+        self.assertIn("thinking: auto", result.stdout)
+        self.assertNotIn("reasoning_effort", endpoint.requests[0])
+
+    def test_invalid_thinking_effort_is_rejected(self):
+        process = subprocess.run(
+            [EXECUTABLE],
+            input="diagnose\n\n/exit\n\n",
+            text=True,
+            capture_output=True,
+            env={
+                "AI_API_URL": "http://127.0.0.1:1/v1",
+                "AI_THINKING": "medium",
+            },
+            timeout=5,
+        )
+        self.assertEqual(process.returncode, 2)
+        self.assertIn("AI_THINKING is invalid", process.stdout + process.stderr)
+
+    def test_invalid_wrapup_rounds_is_rejected(self):
+        process = subprocess.run(
+            [EXECUTABLE],
+            input="diagnose\n\n/exit\n\n",
+            text=True,
+            capture_output=True,
+            env={
+                "AI_API_URL": "http://127.0.0.1:1/v1",
+                "AI_WRAPUP_ROUNDS": "-2",
+            },
+            timeout=5,
+        )
+        self.assertEqual(process.returncode, 2)
+        self.assertIn("AI_WRAPUP_ROUNDS is invalid", process.stdout + process.stderr)
+
+    # Every response keeps the round loop alive, so the notices land at
+    # the configured rounds: soft at 2, final at max-1 = 3, stop at 4.
+    def test_wrapup_notice_lands_between_soft_and_final_rounds(self):
+        result, endpoint = self.run_agent(
+            [named_tool_response("list_dir", {"path": "."}) for _ in range(4)],
+            "diagnose\n\n/exit\n\n",
+            tool_rounds="4",
+            extra_env={"AI_WRAPUP_ROUNDS": "2"},
+        )
+        self.assertIn("[wrap-up notice sent after 2 tool rounds]", result.stdout)
+        self.assertIn("[final-round notice sent]", result.stdout)
+        self.assertIn("Stopped after 4 tool rounds", result.stdout)
+        self.assertEqual(len(endpoint.requests), 4)
+        messages = endpoint.requests[2]["messages"]
+        self.assertEqual(messages[-1]["role"], "user")
+        self.assertIn("you have already used 2 tool rounds", messages[-1]["content"])
+        messages = endpoint.requests[3]["messages"]
+        self.assertEqual(messages[-1]["role"], "user")
+        self.assertIn("last response before the 4-round limit", messages[-1]["content"])
+        # Earlier requests carry no notice.
+        for request in endpoint.requests[:2]:
+            for message in request["messages"]:
+                self.assertNotIn("SYSTEM NOTICE", message.get("content") or "")
+
+    # The final-round notice follows the round limit, not the wrapup
+    # threshold: any turn that reaches its last allowed round is warned,
+    # because the model would otherwise be cut off mid-stride. So silence
+    # needs a turn that simply finishes far below both marks.
+    def test_wrapup_notices_stay_silent_below_threshold(self):
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("list_dir", {"path": "."}),
+                named_tool_response("list_dir", {"path": "."}),
+                text_response("done"),
+            ],
+            "diagnose\n\n/exit\n\n",
+        )
+        self.assertNotIn("wrap-up notice", result.stdout)
+        self.assertNotIn("final-round notice", result.stdout)
+        self.assertIn("done", result.stdout)
+        self.assertEqual(len(endpoint.requests), 3)
+        for request in endpoint.requests:
+            for message in request["messages"]:
+                self.assertNotIn("SYSTEM NOTICE", message.get("content") or "")
+
+    def test_wrapup_notices_can_be_disabled(self):
+        result, endpoint = self.run_agent(
+            [named_tool_response("list_dir", {"path": "."}) for _ in range(4)],
+            "diagnose\n\n/exit\n\n",
+            tool_rounds="4",
+            extra_env={"AI_WRAPUP_ROUNDS": "0"},
+        )
+        self.assertNotIn("wrap-up notice", result.stdout)
+        self.assertNotIn("final-round notice", result.stdout)
+        self.assertIn("Stopped after 4 tool rounds", result.stdout)
+        for request in endpoint.requests:
+            for message in request["messages"]:
+                self.assertNotIn("SYSTEM NOTICE", message.get("content") or "")
+
     def make_home(self, text=None, mode=0o600):
         home = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, home, ignore_errors=True)
@@ -4663,6 +4769,12 @@ class AgentTests(unittest.TestCase):
         result, _ = self.run_config_agent(home)
         self.assertIn("Model: quoted model", result.stdout)
         self.assertIn("tool rounds: 7", result.stdout)
+
+    def test_config_file_supplies_thinking_effort(self):
+        home = self.make_home("AI_THINKING=high\n")
+        result, endpoint = self.run_config_agent(home)
+        self.assertIn("thinking: high", result.stdout)
+        self.assertEqual(endpoint.requests[0]["reasoning_effort"], "high")
 
     def test_config_file_duplicate_key_last_wins(self):
         home = self.make_home("AI_MODEL=first\nAI_MODEL=second\n")

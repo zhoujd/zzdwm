@@ -35,6 +35,8 @@
 #define DEFAULT_MODEL "glm-5.3"
 #define DEFAULT_TOOL_ROUNDS 128
 #define MAX_TOOL_ROUNDS 1024
+/* Advisory wrap-up notices fire from this round on; 0 disables them. */
+#define DEFAULT_WRAPUP_ROUNDS 16
 #define MAX_INITIAL_PROMPT (384 * 1024)
 
 static char model[MAX_MODEL] = DEFAULT_MODEL;
@@ -47,6 +49,11 @@ static const char *attachment_paths[MAX_ATTACHMENTS];
 static char attachment_storage[MAX_ATTACHMENTS][MAX_PATH];
 static int attachment_count;
 static int max_tool_rounds = DEFAULT_TOOL_ROUNDS;
+static int wrapup_rounds = DEFAULT_WRAPUP_ROUNDS;
+/* reasoning_effort value sent with every request, or empty to let the
+   model decide. The endpoint accepts low, high, or max; glm models
+   always think, so there is no off position. */
+static char thinking_effort[8];
 static int streaming_enabled = 1;
 static int landlock_enabled = 1;
 /* --no-shell analyst mode: no terminal or job tools, file tools and plan
@@ -366,6 +373,35 @@ configure_environment (void)
         }
       max_tool_rounds = timeout;
     }
+  value = config_value ("AI_WRAPUP_ROUNDS");
+  if (value != NULL && value[0] != 0)
+    {
+      /* Unlike the round limit, 0 is a real value here: it turns the
+         advisory notices off, so the parse cannot reuse the
+         strictly-positive helper. */
+      char *end;
+      long rounds;
+
+      errno = 0;
+      rounds = strtol (value, &end, 10);
+      if (errno == ERANGE || end == value || *end != 0 || rounds < 0 || rounds > MAX_TOOL_ROUNDS)
+        {
+          print_formatted ("error: AI_WRAPUP_ROUNDS is invalid\n");
+          return -1;
+        }
+      wrapup_rounds = (int)rounds;
+    }
+  value = config_value ("AI_THINKING");
+  if (value != NULL && value[0] != 0)
+    {
+      if (strlen (value) >= sizeof (thinking_effort)
+          || (strcmp (value, "low") != 0 && strcmp (value, "high") != 0 && strcmp (value, "max") != 0))
+        {
+          print_formatted ("error: AI_THINKING is invalid (low, high, or max)\n");
+          return -1;
+        }
+      strcpy (thinking_effort, value);
+    }
   value = config_value ("AI_STREAM");
   if (value != NULL)
     streaming_enabled = strcmp (value, "0") != 0;
@@ -497,6 +533,10 @@ build_request (char *request, size_t capacity, size_t *length)
       < 0)
     return -1;
   if (buffer_append_string (&buffer, "],\"tool_choice\":\"auto\"") < 0)
+    return -1;
+  if (thinking_effort[0] != 0
+      && (buffer_append_string (&buffer, ",\"reasoning_effort\":") < 0
+          || append_json_text (&buffer, thinking_effort) < 0))
     return -1;
   if (buffer_append_string (&buffer, streaming_enabled ? ",\"stream\":true}" : "}") < 0)
     return -1;
@@ -1201,6 +1241,40 @@ add_pending_request_steering (void)
   }
 }
 
+/* Reasoning models re-think from scratch every round (prior reasoning is
+   never stored), so a complex task can drift into endless information
+   collection until the hard round limit cuts the model off mid-stride
+   with no answer at all. Two advisory user messages in the harness's
+   voice, like the steering notices, ask it to land instead: once when a
+   turn crosses AI_WRAPUP_ROUNDS, and once on the last round before the
+   stop — a tool call there is wasted, because its result arrives after
+   the model's last chance to read it. */
+static int
+add_wrapup_notice (int round)
+{
+  char message[MAX_LINE];
+
+  if (round == max_tool_rounds - 1)
+    {
+      snprintf (message, sizeof (message),
+                "SYSTEM NOTICE: this is your last response before the %d-round limit stops the "
+                "conversation. Do not call tools now: their results arrive after your last chance "
+                "to read them. Give your final answer in this response.",
+                max_tool_rounds);
+      print_formatted ("[final-round notice sent]\n");
+    }
+  else
+    {
+      snprintf (message, sizeof (message),
+                "SYSTEM NOTICE: you have already used %d tool rounds on this task. Stop collecting "
+                "more information unless a step is genuinely unfinished, and give your final answer "
+                "from what you already have.",
+                round);
+      print_formatted ("[wrap-up notice sent after %d tool rounds]\n", round);
+    }
+  return msg_add_text ("user", message, 0);
+}
+
 static int
 process_response (const char *body)
 {
@@ -1456,7 +1530,11 @@ print_startup_banner (void)
     char timeout_text[16];
 
     snprintf (timeout_text, sizeof (timeout_text), "%ds", command_timeout);
-    print_formatted ("Model: %s; API timeout: %ds; command timeout: %s; tool rounds: %d\n", model,
+    /* "auto" labels the unset knob: the model's own adaptive default,
+       which probes show swings widely (9 to 171 reasoning tokens on the
+       same trivial prompt), unlike the pinned low/high/max values. */
+    print_formatted ("Model: %s; thinking: %s; API timeout: %ds; command timeout: %s; tool rounds: %d\n",
+                     model, thinking_effort[0] != 0 ? thinking_effort : "auto",
                      transport_api_timeout (),
                      command_timeout > 0 ? timeout_text : "none", max_tool_rounds);
   }
@@ -1840,6 +1918,10 @@ ai_main (int argc, char **argv)
         int result;
         int round;
         int pending_round = 0;
+        /* Each notice fires at most once per turn: a failed request that
+           retries (round--) must not send a second copy. */
+        int wrapup_sent = 0;
+        int final_sent = 0;
 
         result = process_response (response_start);
         if (result < 0)
@@ -1857,6 +1939,20 @@ ai_main (int argc, char **argv)
                                  max_tool_rounds);
                 result = 0;
                 break;
+              }
+            /* The final-round notice outranks the soft one when both fall
+               on the same round: one message, the sharper rule. */
+            if (wrapup_rounds > 0 && !final_sent && round == max_tool_rounds - 1)
+              {
+                final_sent = 1;
+                if (add_wrapup_notice (round) < 0)
+                  return 1;
+              }
+            else if (wrapup_rounds > 0 && !wrapup_sent && round == wrapup_rounds)
+              {
+                wrapup_sent = 1;
+                if (add_wrapup_notice (round) < 0)
+                  return 1;
               }
             response_start = NULL;
             reap_jobs ();

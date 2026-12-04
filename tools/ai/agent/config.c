@@ -26,6 +26,7 @@ static const char *const config_keys[] = {
   "AI_API_URL",                  "AI_MODEL",
   "AI_API_KEY",                  "AI_TIMEOUT_SECONDS",
   "AI_COMMAND_TIMEOUT_SECONDS",  "AI_TOOL_ROUNDS",
+  "AI_WRAPUP_ROUNDS",            "AI_THINKING",
   "AI_STREAM",                   "AI_LANDLOCK",
 };
 
@@ -49,6 +50,8 @@ static const char config_template[] =
     "#AI_TIMEOUT_SECONDS=300\n"
     "#AI_COMMAND_TIMEOUT_SECONDS=600\n"
     "#AI_TOOL_ROUNDS=128\n"
+    "#AI_WRAPUP_ROUNDS=16\n"
+    "#AI_THINKING=\n"
     "#AI_STREAM=1\n"
     "#AI_LANDLOCK=1\n";
 
