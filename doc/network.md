@@ -74,8 +74,12 @@ Name=enp0s8
 [Network]
 Address=192.168.56.100/24
 DHCP=no
+
+[Route]
 Gateway=192.168.56.1
-RouteMetric=500
+Metric=500
 
 $ sudo networkctl renew enp0s8
+$ sudo systemctl restart systemd-networkd
+$ ip route show
 ```
