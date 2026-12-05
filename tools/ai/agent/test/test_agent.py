@@ -709,6 +709,28 @@ class AgentTests(unittest.TestCase):
         self.assertIn("[output tail]", status_reply)
         self.assertIn("50000", status_reply)
 
+    def test_job_status_listing_shows_running_tail(self):
+        # The no-id listing carries each running job's last log lines, so
+        # polling it shows progress without remembering the id form — the
+        # failure mode that once read a healthy suite as deadlocked.
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("start_job", {"command": "printf 'alpha\\nbeta\\n'; sleep 30"}),
+                named_tool_response("job_status", {}),
+                named_tool_response("stop_job", {"id": 1}),
+                text_response("done"),
+            ],
+            "watch\n\n/exit\n\n",
+            full_access=True,
+            delay=0.4,
+        )
+        listing_reply = self.tool_replies(endpoint, 2)[-1]["content"]
+        self.assertIn("job 1: running", listing_reply)
+        self.assertIn("beta", listing_reply)
+        self.assertIn("    beta", result.stdout)
+        self.assertIn("[job 1 stopped] status", result.stdout)
+        self.assertIn("[jobs] none", result.stdout)
+
     def test_status_notices_start_on_fresh_line_after_log_tail(self):
         # A log tail without a trailing newline (pytest dots are the real
         # case) leaves the cursor mid-line; the next notice must step below
@@ -2997,6 +3019,79 @@ class AgentTests(unittest.TestCase):
         self.assertIn("Patch refused by the human.", self.tool_replies(endpoint)[0]["content"])
         with open(os.path.join(workspace, "app.txt")) as handle:
             self.assertEqual(handle.read(), "original\n")
+
+    def test_apply_patch_rejects_version_control_markers(self):
+        # A REPLACE line that is itself a conflict marker means the model
+        # copied a conflicted working file into its hunk; the rejection
+        # names the hunk, the patch line, and the marker, and the file
+        # keeps its original content.
+        workspace = self.make_workspace({"app.txt": "keep\nold line\nkeep too\n"})
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "old line\n"
+            "=======\n"
+            "fixed line\n"
+            "<<<<<<< HEAD\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        reply = self.tool_replies(endpoint)[0]["content"]
+        self.assertIn("conflict marker", reply)
+        self.assertIn("hunk 1", reply)
+        self.assertIn("patch line 6", reply)
+        self.assertIn("<<<<<<< HEAD", reply)
+        with open(os.path.join(workspace, "app.txt")) as handle:
+            self.assertEqual(handle.read(), "keep\nold line\nkeep too\n")
+
+    def test_apply_patch_marker_lint_allows_patch_format_lines(self):
+        # The block markers stay legal as content — documentation and
+        # fixtures carry them — while a bare divider line is a marker.
+        # (A literal ">>>>>>> REPLACE" line cannot be content at all: the
+        # parser closes the hunk at the first one.)
+        workspace = self.make_workspace({"app.txt": "keep\nold line\nkeep too\n"})
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "old line\n"
+            "=======\n"
+            "<<<<<<< SEARCH\n"
+            "content\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        self.assertIn(
+            "[patch applied: 1 hunk, +2 -1 lines] to app.txt", result.stdout
+        )
+        with open(os.path.join(workspace, "app.txt")) as handle:
+            self.assertEqual(
+                handle.read(),
+                "keep\n<<<<<<< SEARCH\ncontent\nkeep too\n",
+            )
+        divider_patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "content\n"
+            "=======\n"
+            "=======\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": divider_patch}), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        reply = self.tool_replies(endpoint)[0]["content"]
+        self.assertIn("conflict marker", reply)
+        self.assertIn('"======="', reply)
 
     def test_apply_patch_edits_file_with_multiline_search(self):
         # A SEARCH block spanning several lines must match the consecutive

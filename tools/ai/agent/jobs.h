@@ -55,10 +55,14 @@ const char *job_state_name (const Job *job);
 
 /* The job_status listing for a call without an id: one line per job for
    the human through the labeled-data printers, and the same facts folded
-   into `listing` for the model. `listing` gets the summary text,
+   into `listing` for the model. Each running job also carries the last
+   few lines of its job log, on screen and in `listing` alike, so a poll
+   without an id still shows progress (job_status with the id remains
+   the exact, fuller tail). `listing` gets the summary text,
    NUL-terminated within `capacity` (which must exceed 0 and is expected
-   to size MAX_JOBS entries). Returns the number of listed jobs; 0 means
-   the table is empty and nothing was written but the terminator. */
+   to size MAX_JOBS entries with their tail blocks). Returns the number
+   of listed jobs; 0 means the table is empty and nothing was written
+   but the terminator. */
 int jobs_list (char *listing, size_t capacity);
 
 /* Print the [jobs] status line so the TUI status line and the plain

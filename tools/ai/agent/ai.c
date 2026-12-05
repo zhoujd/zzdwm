@@ -526,9 +526,10 @@ build_request (char *request, size_t capacity, size_t *length)
                                         "\"required\":[\"command\"]}}},"
                                         "{\"type\":\"function\",\"function\":{"
                                         "\"name\":\"job_status\",\"description\":"
-                                        "\"Report background jobs: with no id a one-line-per-job summary, with id "
-                                        "the state (running, paused, exited, or stopped), elapsed time, and the "
-                                        "bounded tail of its log. Read-only, no approval needed.\","
+                                        "\"Report background jobs: with no id a one-line-per-job summary plus the "
+                                        "last few log lines of each running job, with id the state (running, "
+                                        "paused, exited, or stopped), elapsed time, and the bounded tail of its "
+                                        "log. Read-only, no approval needed.\","
                                         "\"parameters\":{\"type\":\"object\",\"properties\":{"
                                         "\"id\":{\"type\":\"integer\",\"description\":"
                                         "\"Job id returned by start_job; omit to list all jobs.\"}}}}},"
@@ -912,7 +913,7 @@ handle_job_status (ToolCall *call, const char *scope_root, char *steer)
   reap_jobs ();
   if (call->job_id == 0)
     {
-      char listing[MAX_JOBS * 192 + 64];
+      char listing[MAX_JOBS * 720 + 64];
 
       if (jobs_list (listing, sizeof (listing)) == 0)
         {

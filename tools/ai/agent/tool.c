@@ -548,6 +548,50 @@ append_path_list (char *list, size_t capacity, const char *path, size_t *length,
   }
 }
 
+/* A REPLACE line that is itself a version control conflict marker means
+   the model copied a conflicted working file or a foreign patch envelope
+   into its hunk. The build's own checks would catch it a full round
+   later; rejecting here answers in the same round. The block markers
+   themselves ("<<<<<<< SEARCH", ">>>>>>> REPLACE") stay legal as
+   content — documentation and test fixtures legitimately carry them —
+   and `=======` is flagged only as an exact line, since it is the block
+   divider shape. Returns the offending line start and its length, or
+   NULL. */
+static const char *
+conflict_marker_line (const char *block, size_t length, size_t *line_length)
+{
+  static const char open_marker[] = "<<<<<<< SEARCH";
+  static const char close_marker[] = ">>>>>>> REPLACE";
+  const char *cursor = block;
+  const char *end = block + length;
+
+  while (cursor < end)
+    {
+      const char *line_end = memchr (cursor, '\n', (size_t) (end - cursor));
+      size_t span = line_end != NULL ? (size_t) (line_end - cursor) : (size_t) (end - cursor);
+
+      if (span >= 7
+          && (memcmp (cursor, "<<<<<<<", 7) == 0 || memcmp (cursor, ">>>>>>>", 7) == 0))
+        {
+          if (!((span == sizeof (open_marker) - 1 && memcmp (cursor, open_marker, span) == 0)
+                || (span == sizeof (close_marker) - 1 && memcmp (cursor, close_marker, span) == 0)))
+            {
+              *line_length = span;
+              return cursor;
+            }
+        }
+      else if (span == 7 && memcmp (cursor, "=======", 7) == 0)
+        {
+          *line_length = span;
+          return cursor;
+        }
+      if (line_end == NULL)
+        break;
+      cursor = line_end + 1;
+    }
+  return NULL;
+}
+
 int
 tool_apply_patch (const char *root, const char *patch, ToolResult *result)
 {
@@ -648,6 +692,28 @@ tool_apply_patch (const char *root, const char *patch, ToolResult *result)
               failed = 1;
               break;
             }
+          {
+            size_t marker_length = 0;
+            const char *marker = conflict_marker_line (replace, replace_length, &marker_length);
+
+            if (marker != NULL)
+              {
+                char rendered[96];
+                long patch_line = 1;
+                const char *walk;
+
+                for (walk = patch; walk < marker; walk++)
+                  if (*walk == '\n')
+                    patch_line++;
+                escape_line (marker, marker_length, rendered, sizeof (rendered));
+                snprintf (result->status, sizeof (result->status),
+                          "Error: hunk %zu adds a version control conflict marker at patch line %ld: "
+                          "\"%s\"; resolve the conflict and resend the hunk without the marker lines.",
+                          hunks + 1, patch_line, rendered);
+                failed = 1;
+                break;
+              }
+          }
           if (!loaded || strcmp (resolved, loaded_path) != 0)
             {
               if (loaded && dirty)

@@ -1,9 +1,23 @@
 # Loop Guardrails From The Export Run
 
-Status: proposed (2026-12-05) — evidence from the supervised run that
+Status: done (2026-12-05) — evidence from the supervised run that
 implemented add-markdown-export.md: 90 model rounds, ~2.5 h wall,
 687k in / 347k out tokens, 5 applied patches, 2 rejected patches,
 20 compactions, and a green 267-test suite afterwards.
+
+All five proposals shipped, two refined on contact with the code:
+
+- The conflict-marker lint allows the exact `<<<<<<< SEARCH` and
+  `>>>>>>> REPLACE` lines as content (documentation and fixtures
+  legitimately carry them) and flags any other `<<<<<<<` / `>>>>>>>`
+  prefix plus a bare `=======` line; the rejection names the hunk, the
+  patch line, and the rendered marker.
+- The job output tail reads the last 1 KiB of the job log file each
+  job already spools (job_spawn appends combined stdout/stderr there)
+  instead of an in-memory ring — the same bounded tail with no new
+  state to age out. `job_status` without an id folds the last four
+  lines of each running job into the listing for the model and onto
+  the screen; with an id it keeps the fuller tail it always had.
 
 Goal:
 

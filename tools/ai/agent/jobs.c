@@ -40,6 +40,105 @@ job_state_name (const Job *job)
                                      : "exited";
 }
 
+/* The last few lines of a running job's log, folded into the listing
+   so a poll without an id still shows progress: a supervised suite run
+   polled the listing form only and, with output invisible there, read
+   a healthy sleep-heavy suite as deadlocked and killed it. Bytes
+   outside printable ASCII become spaces in this summary; job_status
+   with the id shows the exact tail. Fills `text` with one indented
+   line per captured log line, each newline-terminated, and returns the
+   filled length; 0 means nothing recent to show. */
+#define JOB_TAIL_WINDOW 1024
+#define JOB_TAIL_LINES 4
+
+static size_t
+job_running_tail (const Job *job, char *text, size_t capacity)
+{
+  char window[JOB_TAIL_WINDOW];
+  const char *line_starts[JOB_TAIL_LINES];
+  const char *line_ends[JOB_TAIL_LINES];
+  size_t line_count = 0;
+  const char *start;
+  const char *cursor;
+  const char *end;
+  size_t used = 0;
+  size_t got = 0;
+  size_t index;
+  FILE *log;
+
+  text[0] = 0;
+  log = fopen (job->log_path, "rb");
+  if (log == NULL)
+    return 0;
+  if (fseek (log, 0, SEEK_END) == 0)
+    {
+      long size = ftell (log);
+
+      if (size > (long)sizeof (window))
+        fseek (log, -(long)sizeof (window), SEEK_END);
+      else
+        fseek (log, 0, SEEK_SET);
+      got = fread (window, 1, sizeof (window), log);
+    }
+  fclose (log);
+  if (got == 0)
+    return 0;
+  end = window + got;
+  start = window;
+  if (got == sizeof (window))
+    {
+      /* The clipped window begins mid-line; that partial fragment is
+         not recent output. */
+      const char *first_newline = memchr (window, '\n', got);
+
+      if (first_newline != NULL)
+        start = first_newline + 1;
+    }
+  /* Keep only the last JOB_TAIL_LINES lines; a trailing unterminated
+     line still counts, since a running command's newest output is
+     often exactly that. */
+  cursor = start;
+  while (cursor < end)
+    {
+      const char *line_end = memchr (cursor, '\n', (size_t) (end - cursor));
+
+      if (line_end == NULL)
+        line_end = end;
+      if (line_count == JOB_TAIL_LINES)
+        {
+          memmove (line_starts, line_starts + 1, sizeof (line_starts) - sizeof (line_starts[0]));
+          memmove (line_ends, line_ends + 1, sizeof (line_ends) - sizeof (line_ends[0]));
+        }
+      else
+        line_count++;
+      line_starts[line_count - 1] = cursor;
+      line_ends[line_count - 1] = line_end;
+      cursor = line_end < end ? line_end + 1 : end;
+    }
+  for (index = 0; index < line_count; index++)
+    {
+      const char *line = line_starts[index];
+      size_t length = (size_t) (line_ends[index] - line);
+      size_t position = 0;
+
+      if (used + 8 >= capacity)
+        break;
+      text[used++] = ' ';
+      text[used++] = ' ';
+      text[used++] = ' ';
+      text[used++] = ' ';
+      while (position < length && used + 2 < capacity)
+        {
+          unsigned char byte = (unsigned char)line[position++];
+
+          text[used++] = (byte >= 32 && byte != 127) ? (char)byte : ' ';
+        }
+      text[used++] = '\n';
+    }
+  text[used < capacity ? used : capacity - 1] = 0;
+  return used;
+}
+
 int
 jobs_list (char *listing, size_t capacity)
 {
@@ -62,10 +161,17 @@ jobs_list (char *listing, size_t capacity)
         }
         if (jobs[index].state == JOB_RUNNING)
           {
+            char tail[JOB_TAIL_LINES * 128 + 16];
+            size_t tail_used = job_running_tail (&jobs[index], tail, sizeof (tail));
+
+            if (tail_used > 0)
+              print_formatted ("%s", tail);
             if (buffer_append_formatted (&summary, "%sjob %d: running for %lds: %s",
                                          printed == 1 ? "" : "\n", jobs[index].id, elapsed,
                                          jobs[index].command)
                 < 0)
+              break;
+            if (tail_used > 0 && buffer_append_string (&summary, tail) < 0)
               break;
           }
         else if (jobs[index].state == JOB_PAUSED)

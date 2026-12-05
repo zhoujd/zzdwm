@@ -15,12 +15,7 @@ trusts that command's first word for the rest of the session —
 something between per-command `a` and whole-run `f`; compound
 commands never match, the sandbox still runs); add-session-listing.md
 (`--list` prints every session newest first, `--prune <days>` removes
-stale ones after a y/n — the cleanup add-named-sessions.md deferred);
-add-loop-guardrails.md (conflict-marker lint in apply_patch, prompt
-sentences for workspace-relative SEARCH/REPLACE form and small
-build-verified patches, a bounded job output tail in job_status, and
-a documented suite baseline — evidence from the supervised
-add-markdown-export.md run).
+stale ones after a y/n — the cleanup add-named-sessions.md deferred).
 
 Done: add-named-sessions.md (`-S, --session <name>` writes
 `<workspace>/.ai/<name>.jsonl`; the default is ephemeral — no transcript
@@ -53,7 +48,13 @@ path and the -C caveat); add-markdown-export.md (`/export [file]`
 walks the live `messages[]` and writes readable Markdown — `## User` /
 `## Assistant` sections, one fenced block per tool call with its
 result, default beside the transcript or `conversation.md`, empty
-conversations say so and write nothing).
+conversations say so and write nothing); add-loop-guardrails.md
+(conflict-marker lint in apply_patch naming hunk, line, and marker;
+prompt sentences for workspace-relative SEARCH/REPLACE form and small
+build-verified patches; the job_status listing carrying the last few
+log lines of each running job, read from the log file every job
+already spools; a README suite baseline — evidence from the supervised
+add-markdown-export.md run).
 
 ## Tier 2 — bigger bets
 

@@ -20,8 +20,10 @@
   "working directory or shell environment persists across calls. Never conceal or misrepresent command "               \
   "output. Prefer the purpose-built file tools over shell equivalents: read_file for viewing file "                    \
   "contents, list_dir for inspecting directories, and apply_patch with unique exact SEARCH/REPLACE "                   \
-  "blocks for creating, editing, or deleting files; use terminal commands for builds, searches, and "                  \
-  "everything else. For any multi-step task, first declare the task list with the task_state tool, "                   \
+  "blocks (paths relative to the workspace root) for creating, editing, or deleting files; use terminal "              \
+  "commands for builds, searches, and everything else. Prefer the smallest patch that completes one "                  \
+  "coherent change, and run the build before writing the tests and documentation around it. "                          \
+  "For any multi-step task, first declare the task list with the task_state tool, "                                    \
   "then keep it current with updates as steps start, complete, or fail: the agent validates the "                      \
   "structured list (statuses, dependencies, blocked and next-actionable tasks) and pins it into "                      \
   "every later request, so the task thread survives context pruning across rounds. "                                   \

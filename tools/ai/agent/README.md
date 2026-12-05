@@ -68,6 +68,14 @@ Run the integration and binary checks with:
 make -C tools/ai/agent test
 ```
 
+The suite is long and mostly waits: expect roughly twenty to twenty-five
+minutes for the full run, with a `[progress]` line every tenth of the way —
+visible progress is the sign of a healthy run, so watch the counter rather
+than CPU time before calling one slow. Prefer this makefile target over
+invoking `python3 -m unittest` directly (the harness relies on its working
+directory), and give the run a plain log file rather than a pipe like
+`| tail`, which hides the progress lines until exit.
+
 `build.sh test` (or `make test-ai`) runs the session-replay suite, kept out
 of `make test` because it compiles patched files with `cc`.
 
