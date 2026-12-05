@@ -15,9 +15,7 @@ trusts that command's first word for the rest of the session —
 something between per-command `a` and whole-run `f`; compound
 commands never match, the sandbox still runs); add-session-listing.md
 (`--list` prints every session newest first, `--prune <days>` removes
-stale ones after a y/n — the cleanup add-named-sessions.md deferred);
-add-markdown-export.md (`/export [file]` renders the live messages[]
-as readable Markdown, ephemeral runs included).
+stale ones after a y/n — the cleanup add-named-sessions.md deferred).
 
 Done: add-named-sessions.md (`-S, --session <name>` writes
 `<workspace>/.ai/<name>.jsonl`; the default is ephemeral — no transcript
@@ -46,7 +44,11 @@ commented 600 template inside a 700 `~/.ai`);
 add-global-skills.md (`~/.ai/skills/<name>/SKILL.md` user-level
 skills beside the project's `.agents/skills`, project wins on name
 collision, skills system message names both bases with the real home
-path and the -C caveat).
+path and the -C caveat); add-markdown-export.md (`/export [file]`
+walks the live `messages[]` and writes readable Markdown — `## User` /
+`## Assistant` sections, one fenced block per tool call with its
+result, default beside the transcript or `conversation.md`, empty
+conversations say so and write nothing).
 
 ## Tier 2 — bigger bets
 

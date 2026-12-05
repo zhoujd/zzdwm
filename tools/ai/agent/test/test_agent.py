@@ -1493,6 +1493,74 @@ class AgentTests(unittest.TestCase):
         self.assertIn("model name must be shorter than", result.stdout)
         self.assertEqual(endpoint.requests[0]["model"], "starting-model")
 
+    def test_help_lists_export_command(self):
+        result, endpoint = self.run_agent(
+            [text_response("unused")],
+            "/help\n\n/exit\n\n",
+        )
+        self.assertIn(
+            "/export [file]  write the conversation as Markdown", result.stdout
+        )
+        self.assertEqual(endpoint.requests, [])
+
+    def test_export_command_writes_markdown_conversation(self):
+        export_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, export_dir, ignore_errors=True)
+        export_path = os.path.join(export_dir, "notes.md")
+        result, endpoint = self.run_agent(
+            [tool_response("printf 'tool-out\\n'"), text_response("done")],
+            "list files\n\n/export " + export_path + "\n\n/exit\n\n",
+            full_access=True,
+        )
+        self.assertIn("[export] wrote 4 messages to " + export_path, result.stdout)
+        with open(export_path) as handle:
+            content = handle.read()
+        self.assertIn("## User", content)
+        self.assertIn("list files", content)
+        self.assertIn("## Assistant", content)
+        self.assertIn("done", content)
+        self.assertIn("### run_terminal_command", content)
+        self.assertIn("tool-out", content)
+        self.assertEqual(content.count("```"), 2)
+
+    def test_export_defaults_to_conversation_md_without_session(self):
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir, ignore_errors=True)
+        result, endpoint = self.run_agent_raw(
+            [text_response("hi reply")],
+            [],
+            cwd=workdir,
+            input=b"say hi\n\n/export\n\n/exit\n\n",
+        )
+        self.assertIn(
+            b"[export] wrote 2 messages to conversation.md", result.stdout
+        )
+        with open(os.path.join(workdir, "conversation.md")) as handle:
+            content = handle.read()
+        self.assertIn("## User", content)
+        self.assertIn("say hi", content)
+        self.assertIn("## Assistant", content)
+        self.assertIn("hi reply", content)
+
+    def test_export_without_conversation_writes_no_file(self):
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir, ignore_errors=True)
+        result, endpoint = self.run_agent_raw(
+            [],
+            [],
+            cwd=workdir,
+            input=b"/export\n\n/exit\n\n",
+        )
+        self.assertIn(b"[export] nothing to export yet", result.stdout)
+        self.assertFalse(os.path.exists(os.path.join(workdir, "conversation.md")))
+
+    def test_export_after_new_reports_empty_conversation(self):
+        result, endpoint = self.run_agent(
+            [text_response("done")],
+            "say hi\n\n/new\n\n/export\n\n/exit\n\n",
+        )
+        self.assertIn("[export] nothing to export yet", result.stdout)
+
     def test_live_steering_during_command(self):
         result, endpoint = self.run_agent_later(
             [tool_response("sleep 1"), text_response("done")],

@@ -195,6 +195,14 @@ saved session starts fresh — still recording when `-S` named one, ephemeral
 otherwise. `/new` restarts the transcript, so a later
 `--continue` replays what was on screen rather than replaced context.
 
+`/export [file]` writes the live conversation as readable Markdown:
+user and assistant turns as `## User` / `## Assistant` sections, each
+tool call and its result in one fenced block. The default target is
+the session's stem with a `.md` suffix under `.ai`, a `.md` beside an
+external `--resume` transcript, or `conversation.md` in the working
+directory; an explicit path is used verbatim and an existing file is
+overwritten. An empty conversation writes no file and says so.
+
 Configuration is read from four layers in decreasing precedence:
 command-line flags, the environment, `~/.ai/config`, and built-in
 defaults. The environment carries the same keys either way:

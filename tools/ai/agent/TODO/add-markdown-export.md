@@ -1,6 +1,21 @@
 # Add Markdown Conversation Export
 
-Status: proposed (2026-12-04)
+Status: done (2026-12-05); C implementation, tests, and documentation
+complete. `/export [file]` walks the in-memory `messages[]` from
+msg.c, so ephemeral no-`-S` runs export too: `## User` / `## Assistant`
+sections, and assistant tool turns render one fenced block per call
+with the matching tool result inside the same fence. The default
+target is the session stem plus `.md` under `.ai/`, a `.md` beside an
+external `--resume` file, or `conversation.md` in the working
+directory; an explicit argument is used verbatim and an existing file
+is overwritten. An empty conversation writes no file and prints
+`[export] nothing to export yet`; success prints `[export] wrote N
+messages to <path>`. Open questions resolved: plan and compaction
+summary sections are not included (the JSONL transcript keeps them for
+`--continue`), and existing files are overwritten silently as
+proposed. Five export tests in `test/test_agent.py` cover the scripted
+conversation, the empty-conversation and post-`/new` cases, and the
+`/help` listing.
 
 Goal:
 
