@@ -613,6 +613,59 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(result.stdout.count("[a]llow"), 1)
         self.assertEqual(len(endpoint.requests), 3)
 
+    def test_trust_answer_approves_matching_commands_for_the_session(self):
+        result, endpoint = self.run_agent(
+            [
+                tool_response("printf 'first\\n'"),
+                tool_response("printf 'second\\n'"),
+                text_response("done"),
+            ],
+            "diagnose\n\nt\n/exit\n\n",
+        )
+        self.assertIn("[trust] printf for this session", result.stdout)
+        self.assertIn("[trusted] printf 'second\\n'", result.stdout)
+        self.assertIn("first", result.stdout)
+        self.assertIn("second", result.stdout)
+        self.assertEqual(result.stdout.count("[a]llow"), 1)
+        self.assertEqual(len(endpoint.requests), 3)
+
+    def test_trusted_word_does_not_cover_compound_commands(self):
+        result, endpoint = self.run_agent(
+            [
+                tool_response("printf 'first\\n'"),
+                tool_response("printf 'second\\n'; printf 'third\\n'"),
+                text_response("done"),
+            ],
+            "diagnose\n\nt\nn\n/exit\n\n",
+        )
+        self.assertIn("[trust] printf for this session", result.stdout)
+        self.assertIn("first", result.stdout)
+        self.assertEqual(result.stdout.count("[a]llow"), 2)
+        self.assertEqual(len(endpoint.requests), 3)
+
+    def test_untrust_clears_trusted_words(self):
+        result, endpoint = self.run_agent(
+            [
+                tool_response("printf 'first\\n'"),
+                tool_response("printf 'second\\n'"),
+                text_response("done"),
+            ],
+            "diagnose\n\nt\n/untrust\n\n/exit\n\n",
+        )
+        self.assertIn("[trust] printf for this session", result.stdout)
+        self.assertIn("[trusted] printf 'second\\n'", result.stdout)
+        self.assertIn("[trust] list cleared; commands prompt for approval again", result.stdout)
+        self.assertIn("second", result.stdout)
+        self.assertEqual(len(endpoint.requests), 3)
+
+    def test_untrust_without_trusted_words_reports_empty_list(self):
+        result, endpoint = self.run_agent(
+            [text_response("unused")],
+            "/untrust\n\n/exit\n\n",
+        )
+        self.assertIn("[trust] nothing is trusted this session", result.stdout)
+        self.assertEqual(len(endpoint.requests), 0)
+
     def test_shell_mode_runs_command_and_records_context(self):
         result, endpoint = self.run_agent(
             [text_response("noted")],

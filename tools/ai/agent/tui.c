@@ -161,7 +161,7 @@ line_style (const char *line)
       || strncmp (line, "[command", 8) == 0 || strncmp (line, "[context", 8) == 0 || strncmp (line, "[skill]", 7) == 0
       || strncmp (line, "[shell", 6) == 0 || strncmp (line, "[job", 4) == 0
       || strncmp (line, "[Task state", 11) == 0 || strncmp (line, "[force mode", 11) == 0
-      || strncmp (line, "[quiet mode", 11) == 0
+      || strncmp (line, "[quiet mode", 11) == 0 || strncmp (line, "[trust", 6) == 0
       || strncmp (line, "[file read", 10) == 0 || strncmp (line, "[dir listing", 12) == 0
       || strncmp (line, "[patch applied", 14) == 0)
     return COLOR_PAIR (4) | A_BOLD;
@@ -858,7 +858,7 @@ is_agent_prompt (const char *line)
 {
   return strcmp (line, "[You]: ") == 0 || strcmp (line, "[...]: ") == 0 || strcmp (line, "[steer]: ") == 0
          || strcmp (line, "[.....]: ") == 0
-         || strcmp (line, "[a]llow, [e]dit, [s]teer without running, [n]o, [f]orce, [q]uit: ") == 0
+         || strcmp (line, "[a]llow, [e]dit, [s]teer without running, [n]o, [t]rust, [f]orce, [q]uit: ") == 0
          || strcmp (line, "[a]llow, [s]teer without applying, [n]o, [f]orce, [q]uit: ") == 0
          || strcmp (line, "[edited command]: ") == 0
          || strcmp (line, "[s]teer before next AI request, Enter to continue, q quit: ") == 0;
@@ -867,8 +867,8 @@ is_agent_prompt (const char *line)
 static const char *
 agent_prompt_hint (const char *line)
 {
-  if (strcmp (line, "[a]llow, [e]dit, [s]teer without running, [n]o, [f]orce, [q]uit: ") == 0)
-    return "Command decision: a allow, e edit, s steer, n no, f force all, q quit";
+  if (strcmp (line, "[a]llow, [e]dit, [s]teer without running, [n]o, [t]rust, [f]orce, [q]uit: ") == 0)
+    return "Command decision: a allow, e edit, s steer, n no, t trust, f force all, q quit";
   if (strcmp (line, "[a]llow, [s]teer without applying, [n]o, [f]orce, [q]uit: ") == 0)
     return "Patch decision: a allow, s steer, n no, f force all, q quit";
   if (strcmp (line, "[edited command]: ") == 0)
@@ -965,7 +965,7 @@ display_agent_line (const char *line)
            || strncmp (line, "[a]llow", 7) == 0 || strncmp (line, "[edited command]", 16) == 0
            || strncmp (line, "[steer]", 7) == 0 || strncmp (line, "[s]teer", 7) == 0
            || strncmp (line, "[force mode", 11) == 0 || strncmp (line, "[quiet mode", 11) == 0
-           || strncmp (line, "[context", 8) == 0)
+          || strncmp (line, "[trust", 6) == 0 || strncmp (line, "[context", 8) == 0)
     {
       output_mode = PANE_THOUGHTS;
       routed = 1;
@@ -1280,7 +1280,7 @@ handle_agent_prompt (const char *line)
   if (strcmp (line, "[You]: ") == 0 || strcmp (line, "[...]: ") == 0 || strcmp (line, "[steer]: ") == 0
       || strcmp (line, "[.....]: ") == 0)
     multiline = 1;
-  else if (strcmp (line, "[a]llow, [e]dit, [s]teer without running, [n]o, [f]orce, [q]uit: ") == 0
+  else if (strcmp (line, "[a]llow, [e]dit, [s]teer without running, [n]o, [t]rust, [f]orce, [q]uit: ") == 0
            || strcmp (line, "[a]llow, [s]teer without applying, [n]o, [f]orce, [q]uit: ") == 0
            || strcmp (line, "[a]llow, [s]teer without stopping, [n]o, [f]orce, [q]uit: ") == 0
            || strcmp (line, "[edited command]: ") == 0

@@ -47,4 +47,22 @@ extern int one_shot;
 extern int ui_mode;
 extern bool full_access;
 
+/* Trust list: the session-scoped set of command first words the human
+   answered 't' to at the approval prompt. A command whose first word is
+   trusted runs without the prompt — the workspace check and the
+   sandbox still apply, and compound lines (anything holding ';', '&',
+   or "||") always prompt, so trusting `grep` can never launder `rm`.
+   Sixteen words of 63 characters is a working set, not a whitelist. In
+   memory only: nothing persists across a restart, a subagent child
+   re-execs with an empty list, and /untrust clears or drops entries. */
+#define TRUSTED_PREFIX_MAX 16
+#define TRUSTED_PREFIX_LENGTH 63
+
+int trusted_prefix_count (void);
+void trusted_prefix_add (const char *word);
+void trusted_prefix_remove (const char *word);
+void trusted_prefix_clear (void);
+int trusted_prefix_find (const char *word);
+const char *trusted_prefix_matches (const char *command);
+
 #endif

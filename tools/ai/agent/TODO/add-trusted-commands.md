@@ -1,6 +1,16 @@
 # Add Trusted Command Prefixes
 
-Status: proposed (2026-12-04)
+Status: done (2026-12-05) — implemented by a supervised agent run
+(six patches, ~275 lines with tests); its own verification was cut
+short when a foreground suite command hit the 600 s timeout and ended
+the one-shot run (TODO/keep-one-shot-alive-after-command-timeout.md),
+but a supervised verification confirmed the green build, all four new
+tests, and the full 274-test suite in 1362 s. Both open questions
+resolved as proposed: first-word matching, and steering (`e`/`s`)
+cannot add trust — only a deliberate `t` does. The shipped version
+also handles two edges the sketch left open: a first word longer
+than the entry limit runs that command once without recording it,
+and a full list does the same.
 
 Goal:
 

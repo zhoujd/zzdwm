@@ -16,6 +16,8 @@
 #include "def.h"
 #include "landlock.h"
 #include "run.h"
+#include <string.h>
+
 #include "state.h"
 #include "steering.h"
 #include "util.h"
@@ -554,12 +556,26 @@ int
 run_command_decision (ToolCall *call, int *run, char *steer, size_t steer_capacity)
 {
   char choice[MAX_LINE];
+  char trust_word[TRUSTED_PREFIX_LENGTH + 1];
+  const char *trust_cursor;
+  size_t trust_length;
 
   *run = 0;
   steer[0] = 0;
+  /* The trust list first, before any prompt: a command whose first word
+     the human already answered 't' to runs at once, with one line
+     saying so. The caller's workspace check and the sandbox still run —
+     trust skips the human, never the sandbox. Under full access this
+     function is never reached, so the two cannot disagree. */
+  if (trusted_prefix_matches (call->command) != NULL)
+    {
+      print_formatted ("[trusted] %s\n", call->command);
+      *run = 1;
+      return 0;
+    }
   for (;;)
     {
-      if (steering_read_interactive_line ("[a]llow, [e]dit, [s]teer without running, [n]o, [f]orce, [q]uit: ", choice,
+      if (steering_read_interactive_line ("[a]llow, [e]dit, [s]teer without running, [n]o, [t]rust, [f]orce, [q]uit: ", choice,
                                  sizeof (choice))
           < 0)
         return -1;
@@ -584,6 +600,43 @@ run_command_decision (ToolCall *call, int *run, char *steer, size_t steer_capaci
           *run = 1;
           return 0;
         }
+      /* Between per-command `a` and all-or-nothing `f`: `t` records this
+         command's first word and runs it now; later commands starting
+         with that word — and nothing compound — run without prompting
+         for the rest of the session. */
+      if (choice[0] == 't' && choice[1] == 0)
+        {
+          trust_cursor = call->command;
+          while (*trust_cursor == ' ' || *trust_cursor == '\t')
+            trust_cursor++;
+          trust_length = 0;
+          while (trust_cursor[trust_length] != 0 && trust_cursor[trust_length] != ' '
+                 && trust_cursor[trust_length] != '\t' && trust_length < TRUSTED_PREFIX_LENGTH)
+            trust_length++;
+          if (trust_length == 0)
+            continue;
+          if (trust_length == TRUSTED_PREFIX_LENGTH && trust_cursor[trust_length] != 0
+              && trust_cursor[trust_length] != ' ' && trust_cursor[trust_length] != '\t')
+            {
+              print_formatted ("[trust] first word is too long; allowed this command only\n");
+              *run = 1;
+              return 0;
+            }
+          memcpy (trust_word, trust_cursor, trust_length);
+          trust_word[trust_length] = 0;
+          if (trusted_prefix_find (trust_word) >= 0)
+            print_formatted ("[trust] %s is already trusted; running without prompting\n", trust_word);
+          else if (trusted_prefix_count () >= TRUSTED_PREFIX_MAX)
+            print_formatted ("[trust] list is full; allowed this command without adding\n");
+          else
+            {
+              trusted_prefix_add (trust_word);
+              print_formatted ("[trust] %s for this session; matching commands run without prompting\n",
+                               trust_word);
+            }
+          *run = 1;
+          return 0;
+        }
       if (choice[0] == 's' && choice[1] == 0)
         {
           print_formatted (steering_multiline_keys_active () ? "Steering: C-J newline, Enter submit.\n"
@@ -594,7 +647,7 @@ run_command_decision (ToolCall *call, int *run, char *steer, size_t steer_capaci
         }
       if ((choice[0] == 'n' || choice[0] == 'q') && choice[1] == 0)
         return choice[0] == 'q' ? -1 : 0;
-      print_formatted ("Please answer a, e, s, n, f, or q.\n");
+     print_formatted ("Please answer a, e, s, n, t, f, or q.\n");
     }
 }
 

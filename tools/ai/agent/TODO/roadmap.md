@@ -10,10 +10,7 @@ compaction; default 128 rounds.
 
 ## Tier 1 — high value, small diffs
 
-Proposed: add-trusted-commands.md (a `t` answer at the command prompt
-trusts that command's first word for the rest of the session —
-something between per-command `a` and whole-run `f`; compound
-commands never match, the sandbox still runs); add-session-listing.md
+Proposed: add-session-listing.md
 (`--list` prints every session newest first, `--prune <days>` removes
 stale ones after a y/n — the cleanup add-named-sessions.md deferred).
 
@@ -54,7 +51,12 @@ prompt sentences for workspace-relative SEARCH/REPLACE form and small
 build-verified patches; the job_status listing carrying the last few
 log lines of each running job, read from the log file every job
 already spools; a README suite baseline — evidence from the supervised
-add-markdown-export.md run).
+add-markdown-export.md run); add-trusted-commands.md (a `t` answer at
+the command prompt trusts that command's first word for the rest of
+the session — between per-command `a` and whole-run `f`; compound
+commands never match, pipes do; `[trusted]` runs still go through
+workspace validation and Landlock; `/untrust` clears one entry or the
+list; under full access the list is not consulted).
 
 ## Tier 2 — bigger bets
 

@@ -2086,6 +2086,7 @@ ai_main (int argc, char **argv)
                            "/compact        fold old context into a summary\n"
                            "/export [file]  write the conversation as Markdown\n"
                            "/force          no need allow\n"
+                           "/untrust [word] remove trusted command words\n"
                            "/quiet          hide command output, keep lines and statuses\n"
                            "/refresh        restore terminal charset\n"
                            "/model <name>   switch model\n"
@@ -2123,6 +2124,48 @@ ai_main (int argc, char **argv)
                      || argument[length - 1] == '\t'))
             argument[--length] = 0;
           export_conversation (length > 0 ? argument : NULL);
+          continue;
+        }
+      /* /untrust edits the session trust list: the bare form forgets
+         every trusted word, /untrust <word> forgets one entry. Words
+         that were never trusted say so instead of failing silently. */
+      if (!one_shot && strncmp (prompt, "/untrust", 8) == 0
+          && (prompt[8] == 0 || prompt[8] == ' ' || prompt[8] == '\t'))
+        {
+          char untrust_word[MAX_PATH];
+          const char *untrust_cursor = prompt + 8;
+          size_t untrust_length;
+
+          while (*untrust_cursor == ' ' || *untrust_cursor == '\t')
+            untrust_cursor++;
+          untrust_length = strlen (untrust_cursor);
+          if (untrust_length >= sizeof (untrust_word))
+            {
+              print_formatted ("[trust] word is too long\n");
+              continue;
+            }
+          memcpy (untrust_word, untrust_cursor, untrust_length + 1);
+          while (untrust_length > 0
+                 && (untrust_word[untrust_length - 1] == ' '
+                     || untrust_word[untrust_length - 1] == '\t'))
+            untrust_word[--untrust_length] = 0;
+          if (untrust_word[0] == 0)
+            {
+              if (trusted_prefix_count () == 0)
+                print_formatted ("[trust] nothing is trusted this session\n");
+              else
+                {
+                  trusted_prefix_clear ();
+                  print_formatted ("[trust] list cleared; commands prompt for approval again\n");
+                }
+            }
+          else if (trusted_prefix_find (untrust_word) < 0)
+            print_formatted ("[trust] %s is not in the trust list\n", untrust_word);
+          else
+            {
+              trusted_prefix_remove (untrust_word);
+              print_formatted ("[trust] %s removed; matching commands prompt again\n", untrust_word);
+            }
           continue;
         }
       /* Lisp-defined commands run after every built-in, so /new, /model,
