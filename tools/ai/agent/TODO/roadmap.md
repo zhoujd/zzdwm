@@ -15,7 +15,12 @@ trusts that command's first word for the rest of the session —
 something between per-command `a` and whole-run `f`; compound
 commands never match, the sandbox still runs); add-session-listing.md
 (`--list` prints every session newest first, `--prune <days>` removes
-stale ones after a y/n — the cleanup add-named-sessions.md deferred).
+stale ones after a y/n — the cleanup add-named-sessions.md deferred);
+add-loop-guardrails.md (conflict-marker lint in apply_patch, prompt
+sentences for workspace-relative SEARCH/REPLACE form and small
+build-verified patches, a bounded job output tail in job_status, and
+a documented suite baseline — evidence from the supervised
+add-markdown-export.md run).
 
 Done: add-named-sessions.md (`-S, --session <name>` writes
 `<workspace>/.ai/<name>.jsonl`; the default is ephemeral — no transcript
