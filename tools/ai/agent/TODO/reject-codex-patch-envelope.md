@@ -1,11 +1,17 @@
 # Reject The Codex Patch Envelope By Name
 
-Status: proposed (2026-12-05) — evidence from the supervised run that
-implemented add-trusted-commands.md: the first two patch requests
-(rounds 43 and 45) both carried the Codex patch envelope and were
-rejected with messages that never named it, so the model resent the
-identical malformed patch before dropping the envelope on the third
-attempt.
+Status: done (2026-12-05) — shipped with one deliberate deviation
+from the proposal's placement: detection runs in `handle_apply_patch`
+through a grammar-aware scan (`tool_patch_codex_markers` in tool.c)
+before the path preflight, not inside the `tool_apply_patch` parser —
+the preflight would otherwise mask the envelope as an unresolvable
+path, which is the exact confusion the evidence run documented. Lines
+inside SEARCH/REPLACE blocks are exempt, so markers quoted as content
+(docs, the reference script) still apply. The preflight's path
+rejection now carries the offending line, per proposal 2. Full suite
+green: 277/277 agent tests plus 16 lisp tests; the replay suite
+(`make test-ai`) covers the evidence run's two identical envelope
+resends converting to SEARCH/REPLACE on the third send.
 
 Goal:
 

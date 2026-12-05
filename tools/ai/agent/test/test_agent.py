@@ -3146,6 +3146,85 @@ class AgentTests(unittest.TestCase):
         self.assertIn("conflict marker", reply)
         self.assertIn('"======="', reply)
 
+    def test_apply_patch_rejects_codex_envelope(self):
+        # The Codex patch envelope (*** Begin/End Patch, *** Update File:)
+        # is rejected before the path preflight can mask it as an
+        # unresolvable path: the error names the envelope and the
+        # accepted SEARCH/REPLACE form, on screen and in the tool result
+        # the model reads, and the file keeps its content. The rejection
+        # happens before the approval gate, so no `a` answer is needed.
+        workspace = self.make_workspace({"app.txt": "keep\nold line\nkeep too\n"})
+        patch = (
+            "*** Begin Patch\n"
+            "*** Update File: app.txt\n"
+            "@@\n"
+            "-old line\n"
+            "+fixed line\n"
+            "*** End Patch\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        self.assertIn("Patch rejected: the Codex envelope", result.stdout)
+        reply = self.tool_replies(endpoint)[0]["content"]
+        self.assertIn("Codex patch format", reply)
+        self.assertIn('"*** Begin Patch"', reply)
+        self.assertIn("SEARCH/REPLACE", reply)
+        with open(os.path.join(workspace, "app.txt")) as handle:
+            self.assertEqual(handle.read(), "keep\nold line\nkeep too\n")
+
+    def test_apply_patch_codex_lint_allows_quoted_content(self):
+        # Lines inside SEARCH/REPLACE blocks are content: a patch may
+        # quote the Codex markers as data — documentation and the
+        # reference script carry them — and still apply.
+        workspace = self.make_workspace({"doc.md": "before\nquote here\nafter\n"})
+        patch = (
+            "doc.md\n"
+            "<<<<<<< SEARCH\n"
+            "quote here\n"
+            "=======\n"
+            "*** Begin Patch\n"
+            "*** Update File: doc.md\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        self.assertIn("[patch applied: 1 hunk, +2 -1 lines] to doc.md", result.stdout)
+        with open(os.path.join(workspace, "doc.md")) as handle:
+            self.assertEqual(
+                handle.read(),
+                "before\n*** Begin Patch\n*** Update File: doc.md\nafter\n",
+            )
+
+    def test_apply_patch_preflight_error_names_offending_path(self):
+        # When the preflight blocks a path, the tool result the model
+        # reads carries the offending line — an error the model cannot
+        # localize is an error it resends verbatim.
+        workspace = self.make_workspace({"app.txt": "keep\n"})
+        patch = (
+            "../outside.txt\n"
+            "<<<<<<< SEARCH\n"
+            "anything\n"
+            "=======\n"
+            "something\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        self.assertIn("Patch blocked: ../outside.txt resolves outside", result.stdout)
+        reply = self.tool_replies(endpoint)[0]["content"]
+        self.assertIn("Error: ../outside.txt resolves outside", reply)
+        with open(os.path.join(workspace, "app.txt")) as handle:
+            self.assertEqual(handle.read(), "keep\n")
+
     def test_apply_patch_edits_file_with_multiline_search(self):
         # A SEARCH block spanning several lines must match the consecutive
         # file lines byte for byte, not just the first line.
@@ -3367,7 +3446,8 @@ class AgentTests(unittest.TestCase):
         self.assertIn("Patch blocked:", result.stdout)
         replies = self.tool_replies(endpoint)
         self.assertIn(
-            "patch references a path outside the workspace scope", replies[0]["content"]
+            "Error: ../outside.txt resolves outside the workspace scope",
+            replies[0]["content"],
         )
         with open(os.path.join(outer, "outside.txt")) as handle:
             self.assertEqual(handle.read(), "untouched\n")
@@ -3644,7 +3724,15 @@ class AgentTests(unittest.TestCase):
         register_reap_cleanup(self, process)
         output, _ = process.communicate(timeout=5)
         self.assertIn("command timed out after 1 seconds", output)
-        self.assertEqual(process.returncode, 124)
+        # A command timeout is a recoverable tool result, not a run
+        # failure: the model sees it, answers, and the one-shot run
+        # continues to a normal exit instead of dying at 124.
+        self.assertIn("done", output)
+        self.assertIn(
+            "command timed out after 1 seconds",
+            endpoint.requests[1]["messages"][-1]["content"],
+        )
+        self.assertEqual(process.returncode, 0)
 
     def test_command_timeout(self):
         result, _ = self.run_agent(

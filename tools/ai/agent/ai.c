@@ -789,15 +789,41 @@ handle_apply_patch (ToolCall *call, const char *scope_root, char *steer)
 
   print_formatted ("\n[AI requests patch]\n");
   print_patch_text (call->patch);
+  {
+    char codex_offender[PATH_MAX];
+
+    if (tool_patch_codex_markers (call->patch, codex_offender, sizeof (codex_offender)) == 1)
+      {
+        char safe[PATH_MAX];
+        char message[PATH_MAX + 320];
+
+        sanitize_data_text (safe, sizeof (safe), codex_offender, strlen (codex_offender));
+        print_formatted ("Patch rejected: the Codex envelope (\"%s\") is not accepted here; "
+                         "resend as SEARCH/REPLACE blocks: a path line relative to the "
+                         "workspace root, '<<<<<<< SEARCH', the exact current lines, '=======', "
+                         "the replacement lines, '>>>>>>> REPLACE'.\n",
+                         safe);
+        snprintf (message, sizeof (message),
+                  "Error: the patch uses the Codex patch format (\"%s\"); this tool applies "
+                  "SEARCH/REPLACE blocks only: a path line relative to the workspace root, "
+                  "'<<<<<<< SEARCH', the exact current lines, '=======', the replacement lines, "
+                  "'>>>>>>> REPLACE'. Resend the change in that form.",
+                  safe);
+        if (toolcall_append_result (call, message) < 0)
+          return -1;
+        return 0;
+      }
+  }
   if (tool_patch_confined (scope_root, call->patch, offender, sizeof (offender)) < 0)
     {
       char safe[PATH_MAX];
+      char message[PATH_MAX + 128];
 
       sanitize_data_text (safe, sizeof (safe), offender, strlen (offender));
       print_formatted ("Patch blocked: %s resolves outside the workspace scope %s.\n", safe, scope_root);
-      if (toolcall_append_result (call,
-                              "Error: the patch references a path outside the workspace scope.")
-          < 0)
+      snprintf (message, sizeof (message), "Error: %s resolves outside the workspace scope %s.",
+                safe, scope_root);
+      if (toolcall_append_result (call, message) < 0)
         return -1;
       return 0;
     }

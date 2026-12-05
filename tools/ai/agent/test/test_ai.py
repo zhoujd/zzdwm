@@ -123,7 +123,7 @@ class AITests(unittest.TestCase):
         )
         replies = self.tool_replies(endpoint, 2)
         self.assertIn(
-            "Error: the patch references a path outside the workspace scope.",
+            "Error: --- a/test.c resolves outside the workspace scope",
             replies[0]["content"],
         )
         self.assertIn(
@@ -173,6 +173,52 @@ class AITests(unittest.TestCase):
             [os.path.join(workspace, "test")], capture_output=True, text=True
         )
         self.assertEqual(run.stdout, "total: 15\nover the limit\n")
+
+    def test_apply_patch_recovers_from_codex_envelope(self):
+        # Replays the trusted-commands run: the model sends the Codex
+        # envelope, gets the rejection naming the envelope and the
+        # accepted form, resends it identically anyway, is rejected
+        # again with the same localized error, and then converts the
+        # change to SEARCH/REPLACE blocks, which apply.
+        workspace = self.make_workspace({"notes.md": "intro line\noutro line\n"})
+        codex_patch = (
+            "*** Begin Patch\n"
+            "*** Update File: notes.md\n"
+            "@@\n"
+            "-intro line\n"
+            "+introduction line\n"
+            "*** End Patch\n"
+        )
+        search_replace = (
+            "notes.md\n"
+            "<<<<<<< SEARCH\n"
+            "intro line\n"
+            "=======\n"
+            "introduction line\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("apply_patch", {"patch": codex_patch}),
+                named_tool_response("apply_patch", {"patch": codex_patch}),
+                named_tool_response("apply_patch", {"patch": search_replace}),
+                text_response("done"),
+            ],
+            "diagnose\n\n/exit\n\n",
+            full_access=True,
+            workspace=workspace,
+        )
+        self.assertIn("Patch rejected: the Codex envelope", result.stdout)
+        replies = self.tool_replies(endpoint, 3)
+        for reply in replies[:2]:
+            self.assertIn("Codex patch format", reply["content"])
+            self.assertIn('"*** Begin Patch"', reply["content"])
+            self.assertIn("SEARCH/REPLACE", reply["content"])
+        self.assertIn(
+            "[patch applied: 1 hunk, +1 -1 lines] to notes.md", replies[2]["content"]
+        )
+        with open(os.path.join(workspace, "notes.md")) as handle:
+            self.assertEqual(handle.read(), "introduction line\noutro line\n")
 
 
 if __name__ == "__main__":

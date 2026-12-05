@@ -12,16 +12,7 @@ compaction; default 128 rounds.
 
 Proposed: add-session-listing.md
 (`--list` prints every session newest first, `--prune <days>` removes
-stale ones after a y/n — the cleanup add-named-sessions.md deferred);
-reject-codex-patch-envelope.md (name the Codex `*** Update File:`
-envelope in the rejection and carry the offending line to the model —
-evidence from the supervised add-trusted-commands.md run, where two
-identical envelope rejections were resent verbatim because the model
-facing error named nothing); keep-one-shot-alive-after-command-timeout.md
-(a command timeout is a recoverable tool result, not a process exit:
-run.c:254 currently sets EXIT_TIMEOUT and ai.c:1439 ends a one-shot run
-on it, which killed the add-trusted-commands run at its suite step with
-exit 124 and no model round to recover).
+stale ones after a y/n — the cleanup add-named-sessions.md deferred).
 
 Done: add-named-sessions.md (`-S, --session <name>` writes
 `<workspace>/.ai/<name>.jsonl`; the default is ephemeral — no transcript
@@ -65,7 +56,18 @@ the command prompt trusts that command's first word for the rest of
 the session — between per-command `a` and whole-run `f`; compound
 commands never match, pipes do; `[trusted]` runs still go through
 workspace validation and Landlock; `/untrust` clears one entry or the
-list; under full access the list is not consulted).
+list; under full access the list is not consulted);
+reject-codex-patch-envelope.md (a grammar-aware scan of lines outside
+SEARCH/REPLACE blocks — `tool_patch_codex_markers` in tool.c — rejects
+the Codex envelope before the path preflight can mask it as an
+unresolvable path, naming the marker line and the accepted form for
+both screen and model; the preflight's path rejection now carries the
+offending line too, and markers quoted inside SEARCH/REPLACE blocks
+still apply as content); keep-one-shot-alive-after-command-timeout.md
+(a command timeout no longer touches agent_exit_status: it is a
+recoverable tool result the model answers — `start_job` is exempt from
+`-t` — so a one-shot run survives a timed-out command and exits with
+its real status; EXIT_TIMEOUT remains the API-timeout status).
 
 ## Tier 2 — bigger bets
 

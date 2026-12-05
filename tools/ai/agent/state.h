@@ -25,8 +25,9 @@
    and read on the main thread only.
 
    agent_exit_status: the process's exit status while it runs — EXIT_SUCCESS
-   normally, EXIT_CANCELLED after SIGINT, EXIT_TIMEOUT after an API or
-   command timeout. ai_main returns it at exit.
+   normally, EXIT_CANCELLED after SIGINT, EXIT_TIMEOUT after an API
+   timeout (a command timeout is a recoverable tool result and never
+   sets this). ai_main returns it at exit.
 
    one_shot: this run answers a single -e prompt and exits; set once in
    ai_main from the argument and never changed afterwards. Gates piped

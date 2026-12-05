@@ -251,7 +251,12 @@ run_command (const char *command, char *output, size_t capacity, size_t *output_
           *timed_out = 1;
           print_line_break ();
           print_formatted ("[command timed out after %d seconds]\n", command_timeout);
-          agent_exit_status = EXIT_TIMEOUT;
+          /* A command timeout is a recoverable tool result, not a run
+             failure: the model can retry as a job (start_job is exempt
+             from -t), so this must not touch agent_exit_status — a
+             one-shot run would otherwise end here without the model
+             ever seeing the timeout it is positioned to recover from.
+             API timeouts stay fatal through the transport path. */
           break;
         }
     }

@@ -956,7 +956,7 @@ display_agent_line (const char *line)
            || strncmp (line, "[AI reads file]", 15) == 0 || strncmp (line, "[AI lists dir]", 14) == 0
            || strncmp (line, "[AI requests patch]", 19) == 0 || strncmp (line, "[file read", 10) == 0
            || strncmp (line, "[dir listing", 12) == 0 || strncmp (line, "[patch applied", 14) == 0
-           || strncmp (line, "Patch blocked:", 14) == 0)
+           || strncmp (line, "Patch blocked:", 14) == 0 || strncmp (line, "Patch rejected:", 15) == 0)
     {
       output_mode = PANE_COMMANDS;
       routed = 1;

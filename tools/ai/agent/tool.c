@@ -888,6 +888,98 @@ tool_apply_patch (const char *root, const char *patch, ToolResult *result)
   return 0;
 }
 
+/* Helper for tool_patch_codex_markers: the remainder after a full
+   Begin/End marker must be blank, so ordinary path lines that merely
+   start like the envelope are not flagged. */
+static int
+rest_is_blank (const char *text, size_t length)
+{
+  size_t index;
+
+  for (index = 0; index < length; index++)
+    if (text[index] != ' ' && text[index] != '\r')
+      return 0;
+  return 1;
+}
+
+/* Codex-format detection: walk the patch's outside-block lines with
+   the same marker rules the preflight uses and report the first line
+   carrying the Codex envelope markers. Only lines outside SEARCH and
+   REPLACE blocks are examined — the block bodies are content, and
+   documentation or fixtures may legitimately quote the Codex markers
+   as data. Returns 1 with `offender` holding the marker line
+   (truncated to fit); 0 when no envelope marker is present. */
+int
+tool_patch_codex_markers (const char *patch, char *offender, size_t offender_capacity)
+{
+  static const char search_marker[] = "<<<<<<< SEARCH";
+  static const char divide_marker[] = "=======";
+  static const char replace_marker[] = ">>>>>>> REPLACE";
+  static const char begin_marker[] = "*** Begin Patch";
+  static const char end_marker[] = "*** End Patch";
+  static const char add_marker[] = "*** Add File: ";
+  static const char update_marker[] = "*** Update File: ";
+  static const char delete_marker[] = "*** Delete File: ";
+  const char *line = patch;
+
+  while (*line != 0)
+    {
+      const char *end = strchr (line, '\n');
+      size_t length = end != NULL ? (size_t)(end - line) : strlen (line);
+      int codex = 0;
+
+      if (length == sizeof (search_marker) - 1 && memcmp (line, search_marker, length) == 0)
+        {
+          const char *search_begin = end != NULL ? end + 1 : line + length;
+          const char *divide = find_marker_line (search_begin, divide_marker);
+
+          if (divide == NULL)
+            return 0; /* malformed: the applier or preflight reports it */
+          {
+            const char *replace_begin = divide + sizeof (divide_marker) - 1;
+            const char *closing;
+
+            if (*replace_begin == '\r')
+              replace_begin++;
+            if (*replace_begin == '\n')
+              replace_begin++;
+            closing = find_marker_line (replace_begin, replace_marker);
+            if (closing == NULL)
+              return 0;
+            line = closing + sizeof (replace_marker) - 1;
+            if (*line == '\r')
+              line++;
+            if (*line == '\n')
+              line++;
+            continue;
+          }
+        }
+      if (length >= 4 && memcmp (line, "*** ", 4) == 0)
+        {
+          if (length >= sizeof (begin_marker) - 1 && memcmp (line, begin_marker, sizeof (begin_marker) - 1) == 0)
+            codex = rest_is_blank (line + sizeof (begin_marker) - 1, length - (sizeof (begin_marker) - 1));
+          else if (length >= sizeof (end_marker) - 1 && memcmp (line, end_marker, sizeof (end_marker) - 1) == 0)
+            codex = rest_is_blank (line + sizeof (end_marker) - 1, length - (sizeof (end_marker) - 1));
+          else if (length >= sizeof (add_marker) - 1 && memcmp (line, add_marker, sizeof (add_marker) - 1) == 0)
+            codex = 1;
+          else if (length >= sizeof (update_marker) - 1 && memcmp (line, update_marker, sizeof (update_marker) - 1) == 0)
+            codex = 1;
+          else if (length >= sizeof (delete_marker) - 1 && memcmp (line, delete_marker, sizeof (delete_marker) - 1) == 0)
+            codex = 1;
+        }
+      if (codex)
+        {
+          if (length >= offender_capacity)
+            length = offender_capacity - 1;
+          memcpy (offender, line, length);
+          offender[length] = 0;
+          return 1;
+        }
+      line = end != NULL ? end + 1 : line + length;
+    }
+  return 0;
+}
+
 /* Pre-approval scope check: walk the patch's path lines with the same
    marker rules the applier uses and report the first path that escapes
    the workspace, so the human is never asked to approve a patch that

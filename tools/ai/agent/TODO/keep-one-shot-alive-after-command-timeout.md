@@ -1,9 +1,12 @@
 # Keep One-Shot Runs Alive After A Command Timeout
 
-Status: proposed (2026-12-05) — evidence from the supervised run that
-implemented add-trusted-commands.md: the run died at round 53 with
-exit 124 the moment its one foreground command exceeded the default
-`-t` 600s, with the suite unverified.
+Status: done (2026-12-05) — shipped as proposed: the command-timeout
+branch in run.c no longer touches `agent_exit_status` (a comment there
+records why, and state.h now documents EXIT_TIMEOUT as the API-timeout
+status only), the one-shot timeout test asserts the recovery — the
+timeout result reaches the next model request, the run finishes on its
+scripted response, exit 0 — and the API-retry-failure path still exits
+124. Full suite green: 277/277 agent tests plus 16 lisp tests.
 
 Goal:
 

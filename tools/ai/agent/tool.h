@@ -77,4 +77,10 @@ int tool_confine_path (const char *root, const char *path, char *resolved, size_
    `offender` holds the first escaping path. */
 int tool_patch_confined (const char *root, const char *patch, char *offender, size_t offender_capacity);
 
+/* Return 1 with `offender` holding the first Codex envelope marker
+   line (*** Begin Patch, *** End Patch, *** Add/Update/Delete File:)
+   found outside SEARCH/REPLACE blocks, so the caller can reject naming
+   the envelope instead of an unresolvable path; 0 when absent. */
+int tool_patch_codex_markers (const char *patch, char *offender, size_t offender_capacity);
+
 #endif
