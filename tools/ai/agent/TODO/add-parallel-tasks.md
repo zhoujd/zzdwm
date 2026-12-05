@@ -51,3 +51,24 @@ Open questions:
   no tool result can be lost between phases.
 - Should `job_status` see running tasks too? Not bundled — jobs stay
   shells, tasks stay re-execs; two tables, two verbs.
+
+## Evidence (2026-12-05)
+
+- Endpoint concurrency, measured with minimal one-shot smoke tests: a
+  solo trivial request takes ~2.7 s (1.8k tokens in, one round); two
+  launched simultaneously finish in ~2.1 s and ~1.8 s each. The
+  gateway overlaps concurrent requests rather than queueing them, so
+  overlapping children genuinely overlaps wall time.
+- Round latency scales with context and generation size, not fixed
+  cost: the supervised add-markdown-export.md run averaged ~100 s a
+  round over ~7k-token parent contexts, while an empty-context child
+  starts at 1.8k. Delegation moves rounds onto the cheap end of both
+  axes at once — and fan-out removes the back-to-back child waits that
+  currently make that trade unattractive.
+- The same run used zero `task` calls: the table only pays where the
+  model chooses to delegate. Its recon phase (47 reads across ~40
+  minutes) is exactly the shape fan-out compresses; the build-fail-fix
+  repair loop is serial by nature and unaffected (that cost belongs to
+  add-loop-guardrails.md). Adoption therefore needs a system-prompt
+  sentence suggesting several independent `task` calls in one response
+  for read-heavy fan-out — without it the slots stay empty.
