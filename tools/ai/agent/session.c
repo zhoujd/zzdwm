@@ -170,6 +170,22 @@ session_log_plan (const char *checklist)
   session_write_line (line, buffer.length);
 }
 
+void
+session_log_tasks (const char *state_json)
+{
+  /* The escaped record can reach twice the canonical state size, which
+     is far past a sane stack frame, so the line is a static. */
+  static char line[2 * MAX_TASK_JSON + 40];
+  Buffer buffer = { line, sizeof (line), 0 };
+
+  if (replaying || session_save_failed)
+    return;
+  if (buffer_append_string (&buffer, "{\"role\":\"_tasks\",\"content\":") < 0
+      || append_json_text (&buffer, state_json) < 0 || buffer_append_string (&buffer, "}") < 0)
+    return;
+  session_write_line (line, buffer.length);
+}
+
 int
 session_log_summary (const char *text)
 {

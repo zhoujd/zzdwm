@@ -43,6 +43,12 @@ typedef unsigned long ulong;
 #define MAX_NAME 128
 #define MAX_PATH 384
 #define MAX_PLAN 4096
+#define MAX_TASKS 64
+#define MAX_TASK_TITLE 128
+#define MAX_TASK_DEPS 8
+#define MAX_TASK_ARGS (16 * 1024)
+#define MAX_TASK_JSON (64 * 1024)
+#define MAX_TASK_RENDER (24 * 1024)
 #define MAX_SUMMARY (8 * 1024)
 #define MAX_ID 256
 #define MAX_TOOL_CALLS 8

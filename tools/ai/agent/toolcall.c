@@ -66,44 +66,49 @@ toolcall_append_call_arguments (Buffer *buffer, const ToolCall *call)
   /* Re-encode the argument keys of the called built-in tool. The arguments
      are a JSON string nested inside the message JSON, so each value is
      escaped for the argument object and the whole argument text is escaped
-     again for the enclosing message string. */
-  if (call->kind == TOOL_PLAN)
+     again for the enclosing message string. The task_state arguments are
+     already a validated JSON object, so they ride verbatim as the argument
+     text instead of being rebuilt field by field. */
+  if (call->kind == TOOL_TASK_STATE)
     {
-      key = "checklist";
-      value = call->checklist;
-    }
-  else if (call->kind == TOOL_READ_FILE || call->kind == TOOL_LIST_DIR)
-    {
-      key = "path";
-      value = call->path;
-    }
-  else if (call->kind == TOOL_APPLY_PATCH)
-    {
-      key = "patch";
-      value = call->patch;
+      if (buffer_append_string (&inner, call->task_args) < 0)
+        return -1;
     }
   else
     {
-      key = "command";
-      value = call->command;
-    }
-  if (buffer_append_string (&inner, "{\"") < 0 || buffer_append_string (&inner, key) < 0
-      || buffer_append_string (&inner, "\":\"") < 0
-      || append_json_string_body (&inner, value, strlen (value)) < 0
-      || buffer_append_string (&inner, "\"") < 0)
-    return -1;
-  if (call->kind == TOOL_READ_FILE)
-    {
-      char optionals[96];
+      if (call->kind == TOOL_READ_FILE || call->kind == TOOL_LIST_DIR)
+        {
+          key = "path";
+          value = call->path;
+        }
+      else if (call->kind == TOOL_APPLY_PATCH)
+        {
+          key = "patch";
+          value = call->patch;
+        }
+      else
+        {
+          key = "command";
+          value = call->command;
+        }
+      if (buffer_append_string (&inner, "{\"") < 0 || buffer_append_string (&inner, key) < 0
+          || buffer_append_string (&inner, "\":\"") < 0
+          || append_json_string_body (&inner, value, strlen (value)) < 0
+          || buffer_append_string (&inner, "\"") < 0)
+        return -1;
+      if (call->kind == TOOL_READ_FILE)
+        {
+          char optionals[96];
 
-      if (snprintf (optionals, sizeof (optionals), ",\"offset\":%ld,\"limit\":%ld", call->offset, call->limit)
-          >= (int)sizeof (optionals))
-        return -1;
-      if (buffer_append_string (&inner, optionals) < 0)
+          if (snprintf (optionals, sizeof (optionals), ",\"offset\":%ld,\"limit\":%ld", call->offset, call->limit)
+              >= (int)sizeof (optionals))
+            return -1;
+          if (buffer_append_string (&inner, optionals) < 0)
+            return -1;
+        }
+      if (buffer_append_string (&inner, "}") < 0)
         return -1;
     }
-  if (buffer_append_string (&inner, "}") < 0)
-    return -1;
   return buffer_append_string (buffer, "\"") < 0
          || append_json_string_body (buffer, arguments, inner.length) < 0
          || buffer_append_string (buffer, "\"") < 0;
@@ -114,8 +119,8 @@ toolcall_append_call_arguments (Buffer *buffer, const ToolCall *call)
 static void
 classify_tool_call (ToolCall *call)
 {
-  if (strcmp (call->name, "plan") == 0)
-    call->kind = TOOL_PLAN;
+  if (strcmp (call->name, "task_state") == 0)
+    call->kind = TOOL_TASK_STATE;
   else if (strcmp (call->name, "run_terminal_command") == 0)
     call->kind = TOOL_TERMINAL;
   else if (strcmp (call->name, "read_file") == 0)
@@ -141,13 +146,19 @@ classify_tool_call (ToolCall *call)
    object - it deletes it before returning - and sets call->valid;
    -1 is only for a value that cannot be carried at all. */
 static int
-parse_plan_arguments (ToolCall *call, cJSON *argument_object)
+parse_task_state_arguments (ToolCall *call, cJSON *argument_object, const cJSON *raw_arguments)
 {
-  const cJSON *checklist = cJSON_GetObjectItemCaseSensitive (argument_object, "checklist");
-
-  /* A missing or oversized checklist stays visible as a rejected plan
-     call instead of being replaced by a shell tool call. */
-  call->valid = copy_json_string (checklist, call->checklist, sizeof (call->checklist)) == 0;
+  /* The task_state arguments ride as their raw JSON text: every rule for
+     them - shape, ids, statuses, dependencies, cycles - lives in tasks.c,
+     so each rejection reaches the model as a specific error result instead
+     of the generic malformed-arguments reply. A raw text that cannot be
+     carried at all stays -1. */
+  if (copy_json_string (raw_arguments, call->task_args, sizeof (call->task_args)) < 0)
+    {
+      cJSON_Delete (argument_object);
+      return -1;
+    }
+  call->valid = cJSON_IsObject (argument_object);
   cJSON_Delete (argument_object);
   return 0;
 }
@@ -283,8 +294,8 @@ toolcall_parse (const cJSON *tool_call, ToolCall *call)
   if (argument_object == NULL)
     return -1;
 
-  if (call->kind == TOOL_PLAN)
-    return parse_plan_arguments (call, argument_object);
+  if (call->kind == TOOL_TASK_STATE)
+    return parse_task_state_arguments (call, argument_object, arguments);
   if (call->kind == TOOL_READ_FILE || call->kind == TOOL_LIST_DIR)
     return parse_path_arguments (call, argument_object);
   if (call->kind == TOOL_APPLY_PATCH)

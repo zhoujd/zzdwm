@@ -43,7 +43,7 @@ usage (FILE *stream)
                    "Options:\n"
                    "-C, --cwd <dir>      set the workspace directory\n"
                    "--full-access        run commands without approval\n"
-                   "--no-shell           file tools and plan only; no terminal or job tools\n"
+                   "--no-shell           file tools and task_state only; no terminal or job tools\n"
                    "--quiet              fold AI command output on screen (same as /quiet)\n"
                    "-S, --session <name> save the transcript to .ai/<name>.jsonl\n"
                    "--continue           resume the newest saved session, or -S <name>'s\n"

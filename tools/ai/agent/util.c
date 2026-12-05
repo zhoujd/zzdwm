@@ -328,7 +328,7 @@ terminal_style (const char *text)
       || strncmp (text, "[context", 8) == 0 || strncmp (text, "[skill]", 7) == 0
       || strncmp (text, "[shell", 6) == 0
       || strncmp (text, "[job", 4) == 0
-      || strncmp (text, "[Plan", 5) == 0 || strncmp (text, "[force mode", 11) == 0
+      || strncmp (text, "[Task state", 11) == 0 || strncmp (text, "[force mode", 11) == 0
       || strncmp (text, "[quiet mode", 11) == 0
       || strncmp (text, "[retrying", 9) == 0 || strncmp (text, "[usage]", 7) == 0
       || strncmp (text, "[session]", 9) == 0 || strncmp (text, "[file read", 10) == 0

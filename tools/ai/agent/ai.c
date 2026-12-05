@@ -15,6 +15,7 @@
 #include "tool.h"
 #include "skill.h"
 #include "msg.h"
+#include "tasks.h"
 #include "toolcall.h"
 #include "landlock.h"
 #include "config.h"
@@ -56,9 +57,9 @@ static int wrapup_rounds = DEFAULT_WRAPUP_ROUNDS;
 static char thinking_effort[8];
 static int streaming_enabled = 1;
 static int landlock_enabled = 1;
-/* --no-shell analyst mode: no terminal or job tools, file tools and plan
-   only. Also forced onto TUI-mode subagents, whose approvals cannot be
-   routed anywhere safe. */
+/* --no-shell analyst mode: no terminal or job tools, file tools and
+   task_state only. Also forced onto TUI-mode subagents, whose approvals
+   cannot be routed anywhere safe. */
 /* Set in a delegated subagent (AI_SUBAGENT=1 in the environment): the
    task tool is not registered and transcripts stay off, so delegation
    never nests and never writes a second session file. */
@@ -466,14 +467,39 @@ build_request (char *request, size_t capacity, size_t *length)
                                      "\"The full SEARCH/REPLACE patch text.\"}},"
                                      "\"required\":[\"patch\"]}}},"
                                      "{\"type\":\"function\",\"function\":{"
-                                     "\"name\":\"plan\",\"description\":"
-                                     "\"Record the full current task checklist. The latest plan is pinned into every "
-                                     "later request, so it survives context pruning. Send the complete checklist each "
-                                     "time, not a delta; an empty checklist clears the plan.\","
+                                     "\"name\":\"task_state\",\"description\":"
+                                     "\"Maintain the session's structured task list: declare the full list once with "
+                                     "replace, then keep it current with updates as each step starts, completes, or "
+                                     "fails. The agent validates ids, statuses, and dependencies (cycles are "
+                                     "rejected), computes which tasks are blocked, and pins the current list into "
+                                     "every later request, so it survives context pruning across long tasks. Give "
+                                     "exactly one of replace or updates per call: replace swaps the whole list (an "
+                                     "empty array clears it), updates change tasks in order - an existing id edits "
+                                     "the fields given, a fresh id with a title adds a task.\","
                                      "\"parameters\":{\"type\":\"object\",\"properties\":{"
-                                     "\"checklist\":{\"type\":\"string\",\"description\":"
-                                     "\"The complete checklist text.\"}},"
-                                     "\"required\":[\"checklist\"]}}}")
+                                     "\"replace\":{\"type\":\"array\",\"description\":"
+                                     "\"The complete task list.\","
+                                     "\"items\":{\"type\":\"object\",\"properties\":{"
+                                     "\"id\":{\"type\":\"integer\",\"description\":"
+                                     "\"Stable task id, 1-9999.\"},"
+                                     "\"title\":{\"type\":\"string\",\"description\":"
+                                     "\"One-line task description.\"},"
+                                     "\"status\":{\"type\":\"string\",\"enum\":[\"pending\",\"in_progress\",\"done\",\"failed\"],"
+                                     "\"description\":\"Initial status; default pending.\"},"
+                                     "\"depends\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},"
+                                     "\"description\":\"Ids of tasks that must be done before this one.\"}},"
+                                     "\"required\":[\"id\",\"title\"]}},"
+                                     "\"updates\":{\"type\":\"array\",\"description\":"
+                                     "\"Incremental changes applied in order.\","
+                                     "\"items\":{\"type\":\"object\",\"properties\":{"
+                                     "\"id\":{\"type\":\"integer\",\"description\":"
+                                     "\"Existing task id to edit, or a fresh id to add when a title is given.\"},"
+                                     "\"title\":{\"type\":\"string\",\"description\":"
+                                     "\"New title for the task.\"},"
+                                     "\"status\":{\"type\":\"string\",\"enum\":[\"pending\",\"in_progress\",\"done\",\"failed\"]},"
+                                     "\"depends\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},"
+                                     "\"description\":\"Replaces the task's dependencies.\"}},"
+                                     "\"required\":[\"id\"]}}}}}}")
       < 0)
     return -1;
   /* The shell-touching tools disappear under --no-shell, leaving the
@@ -643,8 +669,36 @@ append_bounded_output (const ToolCall *call, const char *prefix, const char *out
     }
 }
 
-/* The plan tool only moves agent-held state, so it needs no command
-   approval; printing the new plan keeps the human watching. */
+/* The task_state tool only moves agent-held state, so it needs no
+   command approval; the echo and transcript record keep the human
+   watching. The result carries the committed list back to the model,
+   so a delta update is confirmed without waiting for the next pinned
+   request. */
+static int
+handle_task_state (ToolCall *call, const char *scope_root, char *steer)
+{
+  char error[MAX_LINE];
+  char result[MAX_TASK_RENDER + MAX_LINE];
+  const char *body;
+
+  (void) scope_root;
+  (void) steer;
+  if (tasks_apply (call->task_args, error, sizeof (error)) < 0)
+    {
+      /* The error text names ids and rules, never model text, so it
+         needs no display escape. */
+      print_formatted ("Error: %s\n", error);
+      if (toolcall_append_result (call, error) < 0)
+        return -1;
+      return 0;
+    }
+  if (!tasks_active ())
+    return toolcall_append_result (call, "Task state cleared.") < 0 ? -1 : 0;
+  body = tasks_render_body ();
+  snprintf (result, sizeof (result), "Task state updated; the pinned list now reads:\n%s", body != NULL ? body : "");
+  return toolcall_append_result (call, result) < 0 ? -1 : 0;
+}
+
 /* Echo the patch text so the human can review the exact hunks before
    deciding; print_formatted handles the pager-style flow control and
    print_data_line keeps control bytes from reprogramming the terminal. */
@@ -677,21 +731,6 @@ print_patch_text (const char *patch)
 typedef int (*ToolHandler) (ToolCall *call, const char *scope_root, char *steer);
 
 static char output[CAPTURE_SIZE + 1];
-
-static int
-handle_plan (ToolCall *call, const char *scope_root, char *steer)
-{
-  (void) scope_root;
-  (void) steer;
-
-  msg_set_plan (call->checklist);
-  if (toolcall_append_result (call,
-                          msg_plan_active () ? "Plan recorded; it stays pinned in every later request."
-                                      : "Plan cleared.")
-      < 0)
-    return -1;
-  return 0;
-}
 
 static int
 handle_read_file (ToolCall *call, const char *scope_root, char *steer)
@@ -1098,7 +1137,7 @@ handle_terminal (ToolCall *call, const char *scope_root, char *steer)
     {
       if (toolcall_append_result (call,
                               "Error: the terminal tool is disabled by --no-shell; use read_file, list_dir, "
-                              "or apply_patch.")
+                              "apply_patch, or task_state.")
           < 0)
         return -1;
       return 0;
@@ -1155,7 +1194,7 @@ static const struct
 } tool_handlers[] =
 {
   {TOOL_TERMINAL, handle_terminal},
-  {TOOL_PLAN, handle_plan},
+  {TOOL_TASK_STATE, handle_task_state},
   {TOOL_READ_FILE, handle_read_file},
   {TOOL_LIST_DIR, handle_list_dir},
   {TOOL_APPLY_PATCH, handle_apply_patch},
@@ -1203,7 +1242,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
         {
           if (toolcall_append_result (call,
                                       "Error: unsupported tool; use run_terminal_command, read_file, list_dir, "
-                                      "apply_patch, plan, task, start_job, job_status, or stop_job.")
+                                      "apply_patch, task_state, task, start_job, job_status, or stop_job.")
               < 0)
             return -1;
         }
@@ -1558,7 +1597,7 @@ print_startup_banner (void)
      of this banner, so an extra line here scrolls the model/timeout
      line out of view. */
   if (cli_no_shell ())
-    print_formatted ("Shell tools disabled by --no-shell: file tools and plan only; @ <path> still attaches.\n");
+    print_formatted ("Shell tools disabled by --no-shell: file tools and task_state only; @ <path> still attaches.\n");
   else
     print_formatted ("Shell mode: ! <command> runs it here; @ <path> attaches a file to the next prompt.\n");
   if (full_access)

@@ -357,7 +357,8 @@ def reasoning_storm(count):
     ]
 
 
-def plan_response(checklist, call_id="call-plan"):
+def task_state_response(arguments, call_id="call-tasks"):
+    """A task_state tool call; the arguments ride as their JSON text."""
     return {
         "choices": [
             {
@@ -369,8 +370,8 @@ def plan_response(checklist, call_id="call-plan"):
                             "type": "function",
                             "id": call_id,
                             "function": {
-                                "name": "plan",
-                                "arguments": json.dumps({"checklist": checklist}),
+                                "name": "task_state",
+                                "arguments": json.dumps(arguments),
                             },
                         }
                     ],
@@ -2494,14 +2495,18 @@ class AgentTests(unittest.TestCase):
             "malformed", endpoint.requests[1]["messages"][-1]["content"]
         )
 
-    def test_plan_tool_records_and_pins_checklist(self):
-        checklist = "goal: fix the build\n1. [ ] reproduce\n2. [ ] patch"
+    def test_task_state_records_and_pins_list(self):
+        tasks = [
+            {"id": 1, "title": "Reproduce the failure", "status": "done"},
+            {"id": 2, "title": "Patch the parser"},
+            {"id": 3, "title": "Run the suite", "depends": [2]},
+        ]
         result, endpoint = self.run_agent(
-            [plan_response(checklist), text_response("done")],
+            [task_state_response({"replace": tasks}), text_response("done")],
             "diagnose\n\n\n/exit\n\n",
         )
-        self.assertIn("[Plan updated]:", result.stdout)
-        self.assertIn("2. [ ] patch", result.stdout)
+        self.assertIn("[Task state updated]:", result.stdout)
+        self.assertIn("Patch the parser", result.stdout)
         self.assertNotIn("[AI requests command]", result.stdout)  # no approval boundary
         tool_names = {tool["function"]["name"] for tool in endpoint.requests[0]["tools"]}
         self.assertEqual(
@@ -2511,44 +2516,203 @@ class AgentTests(unittest.TestCase):
                 "read_file",
                 "list_dir",
                 "apply_patch",
-                "plan",
+                "task_state",
                 "task",
                 "start_job",
                 "job_status",
                 "stop_job",
             },
         )
+        messages = endpoint.requests[1]["messages"]
         pinned = [
-            message for message in endpoint.requests[1]["messages"]
-            if message["role"] == "system" and message["content"].startswith("CURRENT TASK PLAN")
+            message for message in messages
+            if message["role"] == "system" and message["content"].startswith("TASK STATE")
         ]
         self.assertEqual(len(pinned), 1)
-        self.assertIn("1. [ ] reproduce", pinned[0]["content"])
+        # The pinned block rides last, after the window and every other
+        # pinned block, so it stays the most current truth.
+        self.assertIs(messages[-1], pinned[0])
+        self.assertIn("2. pending     Patch the parser", pinned[0]["content"])
+        self.assertIn("3. pending     Run the suite (blocked by: 2)", pinned[0]["content"])
+        self.assertIn("Next actionable: 2", pinned[0]["content"])
+        self.assertIn("(3 tasks: 1 done, 0 failed, 1 blocked)", pinned[0]["content"])
         calls = [
             call
-            for message in endpoint.requests[1]["messages"]
+            for message in messages
             if message.get("tool_calls")
             for call in message["tool_calls"]
         ]
-        self.assertEqual(calls[0]["function"]["name"], "plan")
-        self.assertEqual(json.loads(calls[0]["function"]["arguments"])["checklist"], checklist)
+        self.assertEqual(calls[0]["function"]["name"], "task_state")
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"replace": tasks})
         replies = [
-            message for message in endpoint.requests[1]["messages"]
+            message for message in messages
             if message["role"] == "tool"
         ]
-        self.assertIn("Plan recorded", replies[0]["content"])
+        self.assertIn("Task state updated; the pinned list now reads:", replies[0]["content"])
+        self.assertIn("Run the suite", replies[0]["content"])
 
-    def test_plan_tool_clears_with_empty_checklist(self):
+    def test_task_state_clears_with_empty_replace(self):
         result, endpoint = self.run_agent(
-            [plan_response("1. [ ] only step"), plan_response(""), text_response("done")],
+            [
+                task_state_response({"replace": [{"id": 1, "title": "Only step"}]}),
+                task_state_response({"replace": []}),
+                text_response("done"),
+            ],
             "diagnose\n\n\n/exit\n\n",
         )
-        self.assertIn("[Plan updated]:", result.stdout)
-        self.assertIn("[Plan cleared]", result.stdout)
+        self.assertIn("[Task state updated]:", result.stdout)
+        self.assertIn("[Task state cleared]", result.stdout)
         self.assertNotIn(
-            "CURRENT TASK PLAN",
+            "TASK STATE",
             json.dumps(endpoint.requests[2]["messages"]),
         )
+        replies = self.tool_replies(endpoint, 2)
+        self.assertIn("Task state cleared.", replies[-1]["content"])
+
+    def test_task_state_updates_mark_progress_and_add_tasks(self):
+        initial = [
+            {"id": 1, "title": "Reproduce the failure"},
+            {"id": 2, "title": "Patch the parser", "depends": [1]},
+        ]
+        updates = [
+            {"id": 1, "status": "done"},
+            {"id": 3, "title": "Run the suite", "depends": [2]},
+        ]
+        result, endpoint = self.run_agent(
+            [
+                task_state_response({"replace": initial}),
+                task_state_response({"updates": updates}),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+        )
+        self.assertIn("[Task state updated]:", result.stdout)
+        pinned = [
+            message for message in endpoint.requests[2]["messages"]
+            if message["role"] == "system" and message["content"].startswith("TASK STATE")
+        ]
+        self.assertEqual(len(pinned), 1)
+        body = pinned[0]["content"]
+        self.assertIn("1. done        Reproduce the failure", body)
+        self.assertIn("2. pending     Patch the parser", body)
+        self.assertIn("3. pending     Run the suite (blocked by: 2)", body)
+        self.assertIn("Next actionable: 2", body)
+        self.assertIn("(3 tasks: 1 done, 0 failed, 1 blocked)", body)
+
+    def test_task_state_rejects_dependency_cycle(self):
+        tasks = [
+            {"id": 1, "title": "First", "depends": [2]},
+            {"id": 2, "title": "Second", "depends": [1]},
+        ]
+        result, endpoint = self.run_agent(
+            [task_state_response({"replace": tasks}), text_response("done")],
+            "diagnose\n\n\n/exit\n\n",
+        )
+        self.assertIn("Error: task_state: dependency cycle through task 1", result.stdout)
+        self.assertNotIn("TASK STATE", json.dumps(endpoint.requests[1]["messages"]))
+        replies = self.tool_replies(endpoint)
+        self.assertIn("dependency cycle through task 1", replies[0]["content"])
+
+    def test_task_state_rejects_unknown_dependency(self):
+        tasks = [{"id": 1, "title": "First", "depends": [9]}]
+        result, endpoint = self.run_agent(
+            [task_state_response({"replace": tasks}), text_response("done")],
+            "diagnose\n\n\n/exit\n\n",
+        )
+        self.assertIn(
+            "Error: task_state: task 1: dependency 9 does not exist; "
+            "add that task first or use replace",
+            result.stdout,
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn("dependency 9 does not exist", replies[0]["content"])
+
+    def test_task_state_rejects_unknown_status(self):
+        tasks = [{"id": 1, "title": "First", "status": "cancelled"}]
+        result, endpoint = self.run_agent(
+            [task_state_response({"replace": tasks}), text_response("done")],
+            "diagnose\n\n\n/exit\n\n",
+        )
+        self.assertIn(
+            "Error: task_state: task 1: status must be pending, in_progress, done, or failed",
+            result.stdout,
+        )
+        self.assertNotIn("TASK STATE", json.dumps(endpoint.requests[1]["messages"]))
+
+    def test_task_state_is_logged_to_the_transcript(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            self.run_agent(
+                [
+                    task_state_response(
+                        {
+                            "replace": [
+                                {"id": 1, "title": "First"},
+                                {"id": 2, "title": "Second", "depends": [1], "status": "in_progress"},
+                            ]
+                        }
+                    ),
+                    text_response("done"),
+                ],
+                "diagnose\n\n/exit\n\n",
+                cwd=workspace,
+                flags=("-S", "state"),
+            )
+            with open(
+                os.path.join(workspace, ".ai", "state.jsonl"), encoding="utf-8"
+            ) as handle:
+                saved = handle.read()
+        records = [json.loads(line) for line in saved.splitlines()]
+        tasks_records = [record for record in records if record.get("role") == "_tasks"]
+        self.assertEqual(len(tasks_records), 1)
+        self.assertEqual(
+            json.loads(tasks_records[0]["content"]),
+            {
+                "tasks": [
+                    {"id": 1, "title": "First", "status": "pending"},
+                    {"id": 2, "title": "Second", "status": "in_progress", "depends": [1]},
+                ]
+            },
+        )
+
+    def test_resume_replays_task_state_last_record_wins(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            path = os.path.join(workspace, "custom.jsonl")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(
+                    '{"role":"user","content":"start"}\n'
+                    '{"role":"_tasks","content":"{\\"tasks\\":[{\\"id\\":1,\\"title\\":\\"First\\",'
+                    '\\"status\\":\\"pending\\"},{\\"id\\":2,\\"title\\":\\"Second\\",'
+                    '\\"status\\":\\"pending\\"}]}"}\n'
+                    '{"role":"_tasks","content":"{\\"tasks\\":[{\\"id\\":1,\\"title\\":\\"First\\",'
+                    '\\"status\\":\\"done\\"}]}"}\n'
+                    '{"role":"assistant","content":"recorded"}\n'
+                )
+            result, endpoint = self.run_agent(
+                [text_response("done")],
+                "next\n\n/exit\n\n",
+                cwd=workspace,
+                flags=("--resume", "custom.jsonl"),
+            )
+        self.assertIn("[session] resumed 2 messages from custom.jsonl", result.stdout)
+        self.assertIn("[session] restored task state: 1 task(s)", result.stdout)
+        system = self.system_content(endpoint)
+        self.assertIn("TASK STATE", system)
+        self.assertIn("1. done        First", system)
+        self.assertIn("All tasks are settled: 1 done, 0 failed.", system)
+        self.assertNotIn("Second", system)
+
+    def test_new_command_clears_task_state(self):
+        result, endpoint = self.run_agent(
+            [
+                task_state_response({"replace": [{"id": 1, "title": "Only step"}]}),
+                text_response("a"),
+                text_response("b"),
+            ],
+            "go\n\n/new\n\nagain\n\n/exit\n\n",
+        )
+        self.assertIn("[context reset]", result.stdout)
+        self.assertIn("[Task state updated]:", result.stdout)
+        self.assertNotIn("TASK STATE", json.dumps(endpoint.requests[2]["messages"]))
 
     def test_read_file_returns_numbered_lines_without_approval(self):
         workspace = self.make_workspace({"notes.txt": "alpha\nbeta\ngamma\n"})
@@ -3058,11 +3222,11 @@ class AgentTests(unittest.TestCase):
         replies = self.tool_replies(endpoint)
         self.assertIn(
             "Error: unsupported tool; use run_terminal_command, read_file, list_dir, "
-            "apply_patch, plan, task, start_job, job_status, or stop_job.",
+            "apply_patch, task_state, task, start_job, job_status, or stop_job.",
             replies[0]["content"],
         )
 
-    def test_plan_without_checklist_is_rejected_visibly(self):
+    def test_task_state_without_object_arguments_is_rejected_visibly(self):
         response = {
             "choices": [
                 {
@@ -3072,8 +3236,8 @@ class AgentTests(unittest.TestCase):
                         "tool_calls": [
                             {
                                 "type": "function",
-                                "id": "call-plan",
-                                "function": {"name": "plan", "arguments": "{}"},
+                                "id": "call-tasks",
+                                "function": {"name": "task_state", "arguments": "[]"},
                             }
                         ],
                     }
@@ -3085,12 +3249,12 @@ class AgentTests(unittest.TestCase):
             "diagnose\n\n\n/exit\n\n",
         )
         self.assertIn("malformed or missing tool arguments", result.stdout)
-        self.assertNotIn("CURRENT TASK PLAN", json.dumps(endpoint.requests[1]["messages"]))
+        self.assertNotIn("TASK STATE", json.dumps(endpoint.requests[1]["messages"]))
         replies = [
             message for message in endpoint.requests[1]["messages"]
             if message["role"] == "tool"
         ]
-        self.assertEqual(replies[0]["name"], "plan")
+        self.assertEqual(replies[0]["name"], "task_state")
         self.assertIn("malformed", replies[0]["content"])
 
     def test_one_shot_exit_codes(self):
@@ -3920,7 +4084,7 @@ class AgentTests(unittest.TestCase):
         self.assertNotIn("stop_job", tool_names)
         self.assertIn("read_file", tool_names)
         self.assertIn("apply_patch", tool_names)
-        self.assertIn("plan", tool_names)
+        self.assertIn("task_state", tool_names)
         tool_reply = self.tool_replies(endpoint, 1)[-1]
         self.assertIn("disabled by --no-shell", tool_reply["content"])
         self.assertIn("done", result.stdout)
@@ -4435,16 +4599,23 @@ class AgentTests(unittest.TestCase):
         self.assertNotIn("\n7\n8\n9\n", output, "command output reached the TUI screen")
         self.assertNotIn("199\n200", output, "the fold peeked at the output tail")
 
-    def test_tui_plan_updates_replace_previous_block(self):
+    def test_tui_task_state_updates_replace_previous_block(self):
         if shutil.which("tmux") is None:
-            self.skipTest("tmux is required for TUI plan rendering")
+            self.skipTest("tmux is required for TUI task-state rendering")
 
-        first = "goal: two steps\n1. [ ] echo alpha\n2. [ ] echo beta"
-        second = "goal: two steps\n1. [x] echo alpha\n2. [ ] echo beta"
-        endpoint = Endpoint([plan_response(first), plan_response(second), text_response("done")])
+        first = {"replace": [{"id": 1, "title": "echo alpha"}, {"id": 2, "title": "echo beta"}]}
+        second = {
+            "replace": [
+                {"id": 1, "title": "echo alpha", "status": "done"},
+                {"id": 2, "title": "echo beta"},
+            ]
+        }
+        endpoint = Endpoint(
+            [task_state_response(first), task_state_response(second), text_response("done")]
+        )
         self.addCleanup(endpoint.thread.join, timeout=2)
         self.addCleanup(endpoint.close)
-        server = f"ai-tui-plan-{os.getpid()}"
+        server = f"ai-tui-tasks-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
         environment = os.environ.copy()
@@ -4468,8 +4639,8 @@ class AgentTests(unittest.TestCase):
         time.sleep(0.5)
         subprocess.run(["tmux", "send-keys", "-t", server, "run it"], check=True)
         subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
-        # Poll for the final response instead of a fixed sleep: the two plan
-        # updates must both land before the single-block assertions read.
+        # Poll for the final response instead of a fixed sleep: the two task
+        # state updates must both land before the single-block assertions read.
         deadline = time.monotonic() + 10
         output = ""
         while time.monotonic() < deadline:
@@ -4480,23 +4651,25 @@ class AgentTests(unittest.TestCase):
                 text=True,
                 timeout=5,
             ).stdout
-            if "done" in output:
+            if "Next actionable: 2 (2 tasks: 1 done, 0 failed, 0 blocked)" in output:
                 break
             time.sleep(0.2)
         thoughts = output.split("AI Command Status")[0]
-        self.assertEqual(thoughts.count("[Plan updated]:"), 1)
-        self.assertIn("1. [x] echo alpha", thoughts)   # the latest checklist is shown
-        self.assertIn("done", thoughts)
+        self.assertEqual(thoughts.count("[Task state updated]:"), 1)
+        self.assertIn("1. done        echo alpha", thoughts)  # the latest state is shown
+        self.assertIn("Next actionable: 2 (2 tasks: 1 done, 0 failed, 0 blocked)", thoughts)
 
-    def test_tui_plan_cleared_removes_block(self):
+    def test_tui_task_state_cleared_removes_block(self):
         if shutil.which("tmux") is None:
-            self.skipTest("tmux is required for TUI plan rendering")
+            self.skipTest("tmux is required for TUI task-state rendering")
 
-        checklist = "goal: one step\n1. [ ] echo alpha"
-        endpoint = Endpoint([plan_response(checklist), plan_response(""), text_response("done")])
+        tasks = {"replace": [{"id": 1, "title": "echo alpha"}]}
+        endpoint = Endpoint(
+            [task_state_response(tasks), task_state_response({"replace": []}), text_response("done")]
+        )
         self.addCleanup(endpoint.thread.join, timeout=2)
         self.addCleanup(endpoint.close)
-        server = f"ai-tui-plan-clear-{os.getpid()}"
+        server = f"ai-tui-tasks-clear-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
         environment = os.environ.copy()
@@ -4529,9 +4702,9 @@ class AgentTests(unittest.TestCase):
             timeout=5,
         ).stdout
         thoughts = output.split("AI Command Status")[0]
-        self.assertIn("[Plan cleared]", thoughts)
-        self.assertNotIn("[Plan updated]:", thoughts)
-        self.assertNotIn("goal: one step", thoughts)
+        self.assertIn("[Task state cleared]", thoughts)
+        self.assertNotIn("[Task state updated]:", thoughts)
+        self.assertNotIn("echo alpha", thoughts)
 
     def test_tui_enter_submits_prompt_and_clears_input(self):
         if shutil.which("tmux") is None:
@@ -5591,7 +5764,7 @@ class AgentTests(unittest.TestCase):
         ]
         self.assertEqual(users, ["beta", "gamma"])
 
-    def test_resume_replays_tools_plan_and_skips_torn_line(self):
+    def test_resume_replays_tools_legacy_plan_and_skips_torn_line(self):
         with tempfile.TemporaryDirectory() as workspace:
             path = os.path.join(workspace, "custom.jsonl")
             with open(path, "w", encoding="utf-8") as handle:

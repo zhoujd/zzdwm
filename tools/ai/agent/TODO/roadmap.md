@@ -1,7 +1,7 @@
 # Roadmap
 
 Proposals for the next features. Grounded in the current set: tools =
-`terminal` + `read_file`/`list_dir`/`apply_patch` + `plan` +
+`terminal` + `read_file`/`list_dir`/`apply_patch` + `task_state` +
 `start_job`/`job_status`/`stop_job` + `task`; flags `-C`, `--full-access`,
 `--no-shell`, `--ui`, `-f` (up to 8), `-m`, `-e`, `-t`; skills support;
 sessions with `-S` (ephemeral default) and `--continue`/`--resume`;

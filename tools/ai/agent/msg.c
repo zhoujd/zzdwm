@@ -1,9 +1,10 @@
 /* The conversation store: the bounded message window (MAX_MESSAGES) plus
-   the plan and summary pinned into every request, the context-compaction
-   machinery, and the usage counters. Producers outside the module go
-   through msg_add/msg_add_text; ai.c reads the window via msg_count and
-   msg_at, and steers the pinned state through msg_set_plan and
-   msg_compact. */
+   the summary, the legacy plan, and the structured task state pinned
+   into every request, the context-compaction machinery, and the usage
+   counters. Producers outside the module go through msg_add/msg_add_text;
+   ai.c reads the window via msg_count and msg_at, and steers the pinned
+   summary through msg_compact while the task_state tool drives the task
+   state through tasks.c. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +12,7 @@
 #include "def.h"
 #include "msg.h"
 #include "session.h"
+#include "tasks.h"
 #include "util.h"
 #include "json.h"
 #include "transport.h"
@@ -21,11 +23,14 @@
 
 static Message messages[MAX_MESSAGES];
 static size_t message_count;
+/* Only transcripts saved before the structured task state exist: the
+   retired plan tool's checklist, restored read-only so an old session
+   keeps its context; a task_state replace supersedes it. */
 static char current_plan[MAX_PLAN];
 static int plan_active;
-static const char plan_header[] = "CURRENT TASK PLAN (recorded with the plan tool; follow it, "
-                                  "tick steps only once command output confirms them, and "
-                                  "rewrite it when the approach changes):\n";
+static const char plan_header[] = "CURRENT TASK PLAN (recorded with the retired plan tool; read-only "
+                                  "here - supersede it with a task_state replace when the approach "
+                                  "changes):\n";
 static char context_summary[MAX_SUMMARY];
 static int summary_active;
 static long compaction_round = -COMPACTION_MIN_ROUNDS;
@@ -166,6 +171,8 @@ session_rewrite_compacted (void)
     return;
   if (plan_active)
     session_log_plan (current_plan);
+  if (tasks_active ())
+    session_log_tasks (tasks_state_json ());
   for (index = 0; index < message_count; index++)
     if (messages[index].role != ROLE_SYSTEM)
       session_write_line (messages[index].json, messages[index].length);
@@ -255,6 +262,14 @@ msg_resume (const char *path)
               == 0)
             plan_active = current_plan[0] != 0;
         }
+      else if (strcmp (role, "_tasks") == 0)
+        {
+          char state[MAX_TASK_JSON];
+
+          if (copy_json_string (cJSON_GetObjectItemCaseSensitive (item, "content"), state, sizeof (state)) < 0
+              || tasks_restore (state) < 0)
+            skipped++;
+        }
       else if (strcmp (role, "_summary") == 0)
         {
           if (copy_json_string (cJSON_GetObjectItemCaseSensitive (item, "content"), context_summary,
@@ -287,29 +302,15 @@ msg_resume (const char *path)
   session_replay_end ();
   fclose (file);
   print_formatted ("[session] resumed %zu messages from %s\n", restored, path);
-  return 0;
-}
-
-void
-msg_set_plan (const char *checklist)
-{
-  char trimmed[MAX_PLAN];
-
-  snprintf (trimmed, sizeof (trimmed), "%s", checklist);
-  trim_spaces (trimmed);
-  if (trimmed[0] == 0)
+  if (tasks_active ())
     {
-      plan_active = 0;
-      current_plan[0] = 0;
-      session_log_plan ("");
-      print_formatted ("[Plan cleared]\n");
-      return;
+      const char *body = tasks_render_body ();
+
+      print_formatted ("[session] restored task state: %d task(s)\n", tasks_count ());
+      if (body != NULL)
+        print_data_line (body, strlen (body));
     }
-  snprintf (current_plan, sizeof (current_plan), "%s", trimmed);
-  plan_active = 1;
-  session_log_plan (current_plan);
-  print_formatted ("[Plan updated]:\n");
-  print_data_line (current_plan, strlen (current_plan));
+  return 0;
 }
 
 void
@@ -475,19 +476,20 @@ msg_clear (void)
   message_count = 0;
   plan_active = 0;
   current_plan[0] = 0;
+  tasks_clear ();
   summary_active = 0;
   context_summary[0] = 0;
 }
 
 int
-msg_plan_active (void)
-{
-  return plan_active;
-}
-
-int
 msg_append_context (Buffer *buffer)
 {
+  /* Whether anything rides in the messages array yet - the window's own
+     messages or an earlier pinned block - so each block separates
+     itself with a comma even when the window is empty and several
+     blocks are active at once. */
+  int appended = msg_count () != 0;
+
   /* The compacted summary rides ahead of the plan so the folded turns
      outlive pruning, exactly like the plan itself. */
   if (summary_active)
@@ -500,10 +502,11 @@ msg_append_context (Buffer *buffer)
           || append_json_string_body (&summary_buffer, context_summary, strlen (context_summary)) < 0
           || buffer_append_string (&summary_buffer, "\"}") < 0)
         return -1;
-      if (msg_count () != 0 && buffer_append_string (buffer, ",") < 0)
+      if (appended && buffer_append_string (buffer, ",") < 0)
         return -1;
       if (buffer_append (buffer, summary_json, summary_buffer.length) < 0)
         return -1;
+      appended = 1;
     }
   /* The plan rides as a fresh trailing system message so it never goes
      stale and survives context pruning of older turns. */
@@ -517,10 +520,32 @@ msg_append_context (Buffer *buffer)
           || append_json_string_body (&plan_buffer, current_plan, strlen (current_plan)) < 0
           || buffer_append_string (&plan_buffer, "\"}") < 0)
         return -1;
-      if (msg_count () != 0 && buffer_append_string (buffer, ",") < 0)
+      if (appended && buffer_append_string (buffer, ",") < 0)
         return -1;
       if (buffer_append (buffer, plan_json, plan_buffer.length) < 0)
         return -1;
+      appended = 1;
+    }
+  /* The structured task state rides last, as the most current truth:
+     every request carries it whole, so rounds and pruning cannot lose
+     the thread of a long task. */
+  if (tasks_active ())
+    {
+      char task_json[2 * MAX_TASK_RENDER + 256];
+      Buffer task_buffer = { task_json, sizeof (task_json), 0 };
+      const char *render = tasks_render ();
+
+      if (render != NULL)
+        {
+          if (buffer_append_string (&task_buffer, "{\"role\":\"system\",\"content\":\"") < 0
+              || append_json_string_body (&task_buffer, render, strlen (render)) < 0
+              || buffer_append_string (&task_buffer, "\"}") < 0)
+            return -1;
+          if (appended && buffer_append_string (buffer, ",") < 0)
+            return -1;
+          if (buffer_append (buffer, task_json, task_buffer.length) < 0)
+            return -1;
+        }
     }
   return 0;
 }

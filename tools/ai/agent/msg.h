@@ -57,14 +57,6 @@ void msg_drop_oldest (void);
    the next turn. No-op when the last message is not a user message. */
 void msg_shed_last_user (void);
 
-/* Record or clear the pinned plan (the plan tool's checklist); the
-   cleared form prints [Plan cleared], the recorded form prints
-   [Plan updated] and the checklist. */
-void msg_set_plan (const char *checklist);
-
-/* The pinned plan state, for the plan tool's result text. */
-int msg_plan_active (void);
-
 /* Record usage numbers from an endpoint response and print the final
    [usage] summary line. */
 void msg_record_usage (const cJSON *response);
@@ -79,15 +71,15 @@ int msg_compact (size_t start, size_t end);
    automatic compaction attempt waits for the usual quiet rounds. */
 void msg_note_compaction (void);
 
-/* Append the pinned summary and plan as trailing system messages to a
-   request's message array being built into `buffer` (a comma must
-   already separate them from the stored messages when the window is
-   non-empty; when it is empty no comma precedes them). Returns -1 on a
-   buffer error. */
+/* Append the pinned summary, legacy plan, and structured task state as
+   trailing system messages to a request's message array being built
+   into `buffer` (blocks separate themselves with commas as needed).
+   Returns -1 on a buffer error. */
 int msg_append_context (Buffer *buffer);
 
-/* Clear the window and the plan/summary state (a fresh conversation);
-   transcript rewrite of a compacted conversation is handled inside. */
+/* Clear the window and the plan/summary/task state (a fresh
+   conversation); transcript rewrite of a compacted conversation is
+   handled inside. */
 void msg_clear (void);
 
 /* Replay a saved session transcript into the window (skips system

@@ -64,6 +64,11 @@ void session_replay_end (void);
    Skipped while replaying or after a save failure. */
 void session_log_plan (const char *checklist);
 
+/* Append the structured task-state record: {"role":"_tasks","content":...}
+   where content is the canonical state JSON. The latest record wins on
+   replay. Skipped while replaying or after a save failure. */
+void session_log_tasks (const char *state_json);
+
 /* Append the CONVERSATION SUMMARY record the compacted transcript
    restarts with: {"role":"_summary","content":...}. Returns 0, or -1
    when the record cannot be represented in the bounded line; the caller

@@ -21,8 +21,10 @@
   "output. Prefer the purpose-built file tools over shell equivalents: read_file for viewing file "                    \
   "contents, list_dir for inspecting directories, and apply_patch with unique exact SEARCH/REPLACE "                   \
   "blocks for creating, editing, or deleting files; use terminal commands for builds, searches, and "                  \
-  "everything else. For any multi-step task, first record a checklist with the plan tool and keep it current "         \
-  "as steps complete; the latest plan stays pinned in every later request. "                                           \
+  "everything else. For any multi-step task, first declare the task list with the task_state tool, "                   \
+  "then keep it current with updates as steps start, complete, or fail: the agent validates the "                      \
+  "structured list (statuses, dependencies, blocked and next-actionable tasks) and pins it into "                      \
+  "every later request, so the task thread survives context pruning across rounds. "                                   \
   "Stop and ask the human before using sudo, modifying system paths (/etc, /usr, /var), "                              \
   "restarting services, or performing any destructive, ambiguous, or out-of-scope action."
 

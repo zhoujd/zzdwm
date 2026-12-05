@@ -2,8 +2,8 @@
 
 `ai` is a compact, static Linux agent for OpenAI-compatible chat
 completion endpoints. It keeps a multi-turn conversation, exposes a shell
-tool, file tools, and a plan tool to the model, and keeps a human at every
-command boundary.
+tool, file tools, and a structured task-state tool to the model, and keeps
+a human at every command boundary.
 
 ## Build
 
@@ -177,7 +177,7 @@ Sessions are opt-in: a plain run is ephemeral — no transcript is written and
 no `.ai/` directory is ever created, so scratch workspaces, read-only trees,
 and `git status` stay clean. `-S <name>` (or `--session <name>`) persists the
 conversation to `<workspace>/.ai/<name>.jsonl`: non-system messages
-(including bounded tool results and plan updates) are appended one JSON
+(including bounded tool results and task-state records) are appended one JSON
 object per line, flushed and synced per message. The name must be a plain
 filename part of 1 to 128 bytes — anything containing `/`, or the entries
 `.` and `..`, is a usage error, since the name becomes a file under `.ai/`.
@@ -187,8 +187,9 @@ under `.ai` (a legacy `session.jsonl` counts) — and `--resume <file>` resumes
 a specific transcript and keeps appending to it; both work in one-shot mode
 and are forwarded by the TUI. `-S` and `--resume` are mutually exclusive: a
 path already names a session. Replayed messages re-enter the conversation
-verbatim through the usual `MAX_MESSAGES` pruning window, the active plan and
-a compacted summary are restored, a torn final
+verbatim through the usual `MAX_MESSAGES` pruning window, the active task
+state (plus a legacy plan recorded by the retired `plan` tool, replayed
+read-only) and a compacted summary are restored, a torn final
 line from a crash is skipped rather than fatal, and `--continue` with no
 saved session starts fresh — still recording when `-S` named one, ephemeral
 otherwise. `/new` restarts the transcript, so a later
@@ -321,7 +322,7 @@ and the latest request's context size, so prompt growth and the
 Before pruning would delete the oldest message, the agent tries to fold it
 into a running summary instead: one buffered, non-streamed summarize request
 to the same endpoint, whose reply is pinned as a system message ahead of the
-plan so the task thread survives the window. Tool-call pairs still fold and
+task state so the task thread survives the window. Tool-call pairs still fold and
 drop whole. The attempt is rate-limited to roughly once per few rounds, its
 tokens join the usage totals, the exit line notes `compacted ×N`, and any
 failure falls back to the plain drop-with-a-note — compaction never costs
@@ -381,14 +382,32 @@ SEARCH block that matches only apart from its whitespace gets an error
 that names the line and quotes it with tabs rendered as `\t`, so a
 tab-versus-space slip is fixed in one retry.
 
-The `plan` tool records the current task checklist. Each update prints
-`[Plan updated]:` with the new plan, and the latest plan is pinned into
-every later request as a system message, so long tasks survive context
-pruning without re-reading a file. Recording or clearing a plan runs
-nothing and touches no files, so it needs no approval; an empty checklist
-clears the plan, as does `/new`. In the TUI a new plan block replaces the
-previous one in the thoughts pane, so the pane shows only the latest
-checklist; the tty still echoes every update.
+The `task_state` tool maintains structured task state across rounds: a
+bounded list of tasks, each with an id, a title, a status — `pending`,
+`in_progress`, `done`, or `failed` — and `depends` edges naming the ids
+that must be `done` first. Two argument forms cover the two moments of a
+task: `{"replace": [...]}` swaps in the whole list when the plan itself
+changes, and `{"updates": [...]}` applies incremental changes — a field
+an update carries is the field it edits, an update on a fresh id with a
+title adds the task, and an empty `replace` clears the state, as does
+`/new`. The agent validates every change before committing it: ids,
+duplicates, statuses, unknown dependencies, and dependency cycles are
+each rejected with a specific error the model can act on, and a rejected
+call leaves the previous state untouched. Each committed change prints
+`[Task state updated]:` with the rendered list — statuses in a column,
+open tasks with unfinished dependencies annotated `(blocked by: ...)`,
+and a footer naming what is actionable now — and the result carries the
+same list back to the model. The latest state is pinned into every later
+request as the last system message, so the task thread survives context
+pruning without re-reading a file, and it is recorded in the session
+transcript (role `_tasks`) so `--continue`/`--resume` restore it; when a
+transcript holds several records the latest wins. The tool moves only
+agent-held state — it runs nothing and touches no files, so it needs no
+approval. In the TUI a new task-state block replaces the previous one in
+the thoughts pane, so the pane shows only the latest list; the tty still
+echoes every update. Transcripts saved before the structured state carry
+the retired `plan` tool's checklist (role `_plan`); those replay read-only
+with their own header, and a `task_state replace` supersedes one.
 
 While an AI request or command is running, input is accepted as live steering.
 Use one line per steering line and a blank line to queue the completed
@@ -469,7 +488,7 @@ command timeout like a foreground command, but a timeout or crash is reported
 in the tool result rather than failing the parent session.
 
 `--no-shell` is a flag in its own right, not just the TUI fallback: it
-registers no terminal or job tools (file tools and `plan` only) and refuses
+registers no terminal or job tools (file tools and `task_state` only) and refuses
 `!` shell mode, giving a read-only analyst agent that can read, list, and
 patch inside the workspace but never spawn a shell.
 

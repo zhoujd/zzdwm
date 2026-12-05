@@ -91,11 +91,12 @@ static int terminal_width;
 static volatile sig_atomic_t interrupted;
 static pid_t agent_pid;
 static PaneId output_mode = PANE_THOUGHTS;
-/* The latest plan replaces its predecessor in the thoughts pane; these
-   track where the recorded block starts and how many pad rows it spans. */
-static int plan_capture;
-static int plan_start;
-static int plan_rows;
+/* The latest task state replaces its predecessor in the thoughts pane;
+   these track where the recorded block starts and how many pad rows it
+   spans. */
+static int state_capture;
+static int state_start;
+static int state_rows;
 static PaneId selected_pane = PANE_THOUGHTS;
 static PaneLayout pane_layout = PANE_LAYOUT_EQUAL;
 /* The line currently streaming from the agent is painted into its pane as it
@@ -104,7 +105,7 @@ static PaneLayout pane_layout = PANE_LAYOUT_EQUAL;
 static int partial_row;      /* first pad row the paint occupies */
 static int partial_rows;     /* pad rows the paint currently spans */
 static int partial_pane = -1; /* pane holding the paint; -1 when there is none */
-static int partial_in_plan;  /* the paint sits inside the plan block */
+static int partial_in_state;  /* the paint sits inside the task-state block */
 static InputMode input_mode = INPUT_MULTILINE;
 static int full_access;
 /* --quiet, forwarded verbatim: the backend owns the fold, and hiding
@@ -159,7 +160,7 @@ line_style (const char *line)
   if (strncmp (line, "[AI request", 12) == 0 || strncmp (line, "[live steering", 14) == 0
       || strncmp (line, "[command", 8) == 0 || strncmp (line, "[context", 8) == 0 || strncmp (line, "[skill]", 7) == 0
       || strncmp (line, "[shell", 6) == 0 || strncmp (line, "[job", 4) == 0
-      || strncmp (line, "[Plan", 5) == 0 || strncmp (line, "[force mode", 11) == 0
+      || strncmp (line, "[Task state", 11) == 0 || strncmp (line, "[force mode", 11) == 0
       || strncmp (line, "[quiet mode", 11) == 0
       || strncmp (line, "[file read", 10) == 0 || strncmp (line, "[dir listing", 12) == 0
       || strncmp (line, "[patch applied", 14) == 0)
@@ -712,7 +713,7 @@ discard_partial_line (void)
 {
   partial_rows = 0;
   partial_pane = -1;
-  partial_in_plan = 0;
+  partial_in_state = 0;
 }
 
 static void
@@ -725,14 +726,14 @@ append_pane_line (PaneId pane_id, const char *text, size_t length)
     {
       wscrl (pane->pad, 1);
       pane->line_count = MAX_PANE_LINES - 1;
-      /* The scroll shifts every row up; keep the recorded plan block
-         covering the same text. */
-      if (pane_id == PANE_THOUGHTS && plan_rows > 0)
+      /* The scroll shifts every row up; keep the recorded task-state
+         block covering the same text. */
+      if (pane_id == PANE_THOUGHTS && state_rows > 0)
         {
-          if (plan_start > 0)
-            plan_start--;
+          if (state_start > 0)
+            state_start--;
           else
-            plan_rows--;
+            state_rows--;
         }
       /* ...and the live paint covering the same text. */
       if (partial_rows > 0 && partial_pane == (int)pane_id)
@@ -829,14 +830,14 @@ erase_partial_line (void)
   for (index = 0; index < partial_rows; index++)
     wdeleteln (pane->pad);
   pane->line_count -= partial_rows;
-  if (partial_in_plan)
-    plan_rows -= partial_rows;
+  if (partial_in_state)
+    state_rows -= partial_rows;
   discard_partial_line ();
 }
 
 /* Paint the still-incomplete line into the pane streamed text belongs to.
-   Marker routing, prompts, and plan replacement wait for the finished line,
-   so they still run exactly once per line. */
+   Marker routing, prompts, and task-state replacement wait for the finished
+   line, so they still run exactly once per line. */
 static void
 paint_partial_line (const char *text)
 {
@@ -844,12 +845,12 @@ paint_partial_line (const char *text)
 
   erase_partial_line ();
   partial_pane = (int)pane_id;
-  partial_in_plan = pane_id == PANE_THOUGHTS && plan_capture;
+  partial_in_state = pane_id == PANE_THOUGHTS && state_capture;
   partial_row = panes[pane_id].line_count;
   write_line (pane_id, text);
   partial_rows = panes[pane_id].line_count - partial_row;
-  if (partial_in_plan)
-    plan_rows += partial_rows;
+  if (partial_in_state)
+    state_rows += partial_rows;
 }
 
 static int
@@ -884,40 +885,40 @@ agent_prompt_hint (const char *line)
 }
 
 static void
-drop_plan_block (void)
+drop_state_block (void)
 {
   Pane *pane = &panes[PANE_THOUGHTS];
   int index;
 
-  plan_capture = 0;
-  if (plan_rows <= 0)
+  state_capture = 0;
+  if (state_rows <= 0)
     return;
-  wmove (pane->pad, plan_start, 0);
-  for (index = 0; index < plan_rows; index++)
+  wmove (pane->pad, state_start, 0);
+  for (index = 0; index < state_rows; index++)
     wdeleteln (pane->pad);
-  pane->line_count -= plan_rows;
+  pane->line_count -= state_rows;
   pane->view_offset = 0;
-  plan_rows = 0;
+  state_rows = 0;
   /* A live paint always sat inside the block it was captured under. */
-  if (partial_in_plan)
+  if (partial_in_state)
     discard_partial_line ();
 }
 
 static void
-replace_plan_block (const char *line)
+replace_state_block (const char *line)
 {
   Pane *pane = &panes[PANE_THOUGHTS];
 
-  drop_plan_block ();
-  if (strcmp (line, "[Plan cleared]") == 0)
+  drop_state_block ();
+  if (strcmp (line, "[Task state cleared]") == 0)
     {
       write_line (PANE_THOUGHTS, line);
       return;
     }
-  plan_start = pane->line_count;
+  state_start = pane->line_count;
   write_line (PANE_THOUGHTS, line);
-  plan_rows = pane->line_count - plan_start;
-  plan_capture = 1;
+  state_rows = pane->line_count - state_start;
+  state_capture = 1;
 }
 
 static void
@@ -926,16 +927,16 @@ display_agent_line (const char *line)
   const char *hint;
   int routed = 0;
 
-  if (strncmp (line, "[Plan", 5) == 0)
+  if (strncmp (line, "[Task state", 11) == 0)
     {
       output_mode = PANE_THOUGHTS;
-      replace_plan_block (line);
+      replace_state_block (line);
       return;
     }
   if (strcmp (line, "[context reset]") == 0)
     {
       output_mode = PANE_THOUGHTS;
-      drop_plan_block ();
+      drop_state_block ();
       write_line (PANE_THOUGHTS, line);
       return;
     }
@@ -972,16 +973,16 @@ display_agent_line (const char *line)
   hint = agent_prompt_hint (line);
   if (routed || hint != NULL || is_agent_prompt (line) || strncmp (line, "[context]", 9) == 0
       || strncmp (line, "error:", 6) == 0 || strncmp (line, "Error:", 6) == 0)
-    plan_capture = 0;
+    state_capture = 0;
   if (strncmp (line, "[jobs] ", 7) == 0)
     {
-      plan_capture = 0;
+      state_capture = 0;
       update_jobs_status (line + 7);
       return;
     }
   if (strcmp (line, "[AI request active]") == 0)
     {
-      plan_capture = 0;
+      state_capture = 0;
       set_input_mode (INPUT_MULTILINE);
       ai_request_started = time (NULL);
       set_pane_status (PANE_COMMANDS, 1);
@@ -989,7 +990,7 @@ display_agent_line (const char *line)
     }
   if (strcmp (line, "[AI request inactive]") == 0)
     {
-      plan_capture = 0;
+      state_capture = 0;
       set_pane_status (PANE_COMMANDS, 0);
       return;
     }
@@ -1011,12 +1012,12 @@ display_agent_line (const char *line)
       handle_agent_prompt (line);
       return;
     }
-  if (plan_capture)
+  if (state_capture)
     {
       int before = panes[PANE_THOUGHTS].line_count;
 
       write_line (PANE_THOUGHTS, line);
-      plan_rows += panes[PANE_THOUGHTS].line_count - before;
+      state_rows += panes[PANE_THOUGHTS].line_count - before;
       return;
     }
   write_line (output_mode, line);
