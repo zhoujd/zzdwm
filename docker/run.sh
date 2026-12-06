@@ -1,5 +1,7 @@
 #!/bin/bash
 
+set -eu
+
 SCRIPT_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 TOP=$(cd "$SCRIPT_ROOT/.." && pwd)
 
@@ -59,7 +61,7 @@ run() {
     [ $# -gt 0 ] && shift
 
     local opt=(-it)
-    if [ "$1" = "+++" ]; then
+    if [ "${1:-}" = "+++" ]; then
         shift
         opt+=("$@")
     fi
