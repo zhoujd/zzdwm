@@ -2735,6 +2735,53 @@ class AgentTests(unittest.TestCase):
         self.assertIn("Task state updated; the pinned list now reads:", replies[0]["content"])
         self.assertIn("Run the suite", replies[0]["content"])
 
+    def test_task_state_replaces_the_pinned_render_without_stale_tail(self):
+        # tasks_render_body and tasks_state_json render into static
+        # buffers, and a shorter re-render used to read past its own
+        # end into the previous render's bytes: a long-then-short update
+        # printed the old body's tail after the new one and logged the
+        # old JSON tail into the _tasks record. A live session caught it
+        # as "led, 5 blocked)" - the back half of "failed, 5 blocked)" -
+        # below the new summary, so a shorter state must fully replace
+        # the longer one everywhere it is rendered or recorded.
+        long_state = {
+            "replace": [
+                {"id": 1, "title": "hold alpha", "depends": [7]},
+                {"id": 2, "title": "hold beta", "depends": [1]},
+                {"id": 3, "title": "hold gamma", "depends": [1]},
+                {"id": 4, "title": "hold delta", "depends": [1]},
+                {"id": 5, "title": "hold epsilon", "depends": [1]},
+                {"id": 6, "title": "hold zeta", "depends": [1]},
+                {"id": 7, "title": "finished", "status": "failed"},
+            ]
+        }
+        short_state = {
+            "replace": [
+                {"id": 1, "title": "echo alpha", "status": "done"},
+                {"id": 2, "title": "echo beta"},
+            ]
+        }
+        workspace = self.make_workspace({})
+        result, endpoint = self.run_agent(
+            [task_state_response(long_state), task_state_response(short_state), text_response("done")],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+            flags=("-S", "session"),
+            timeout=30,
+        )
+        self.assertIn("Next actionable: 2 (2 tasks: 1 done, 0 failed, 0 blocked)", result.stdout)
+        # The first state prints its own body once; a stale tail would
+        # print the old summary a second time after the new one.
+        self.assertEqual(result.stdout.count("every open task is blocked"), 1)
+        self.assertEqual(result.stdout.count("(blocked by: 1)"), 5)
+        records = [line for line in self.read_session(workspace) if line.get("role") == "_tasks"]
+        self.assertEqual(len(records), 2)
+        for record in records:
+            parsed = json.loads(record["content"])
+            self.assertIsInstance(parsed["tasks"], list)
+        self.assertEqual(len(parsed["tasks"]), 2)
+        self.assertEqual(parsed["tasks"][1]["title"], "echo beta")
+
     def test_task_state_clears_with_empty_replace(self):
         result, endpoint = self.run_agent(
             [
@@ -5421,6 +5468,88 @@ class AgentTests(unittest.TestCase):
         self.assertIn("[Task state cleared]", thoughts)
         self.assertNotIn("[Task state updated]:", thoughts)
         self.assertNotIn("echo alpha", thoughts)
+
+    def test_tui_task_state_wrapped_tail_is_erased_on_replace(self):
+        # A long task-state summary wraps onto extra pad rows; when the
+        # next state replaces the block those rows must go with it. A
+        # live session kept the wrapped tail of the old summary ("led,
+        # 5 blocked)" - the back half of "failed, 5 blocked)") on the
+        # row below the new one, so the pane showed counts from a state
+        # that no longer existed.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI task-state rendering")
+
+        first = {
+            "replace": [
+                {"id": 1, "title": "hold alpha", "depends": [7]},
+                {"id": 2, "title": "hold beta", "depends": [1]},
+                {"id": 3, "title": "hold gamma", "depends": [1]},
+                {"id": 4, "title": "hold delta", "depends": [1]},
+                {"id": 5, "title": "hold epsilon", "depends": [1]},
+                {"id": 6, "title": "hold zeta", "depends": [1]},
+                {"id": 7, "title": "finished", "status": "failed"},
+            ]
+        }
+        second = {
+            "replace": [
+                {"id": 1, "title": "echo alpha", "status": "done"},
+                {"id": 2, "title": "echo beta"},
+            ]
+        }
+        endpoint = Endpoint(
+            [task_state_response(first), task_state_response(second), text_response("done")]
+        )
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-tasks-wrap-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "3",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+            }
+        )
+        # 62 columns: the pane holds 60, so the first summary ("Next
+        # actionable: none - every open task is blocked (7 tasks: 0 done,
+        # 1 failed, 6 blocked)", 90 columns) wraps to two rows while the
+        # second (57 columns) fits on one. Task 1 depends on a failed
+        # task, so it counts as blocked alongside the five waiting on it.
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "62", "-y", "24",
+                "-n", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        time.sleep(0.5)
+        subprocess.run(["tmux", "send-keys", "-t", server, "run it"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 10
+        output = ""
+        while time.monotonic() < deadline:
+            output = subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout
+            if "Next actionable: 2 (2 tasks: 1 done, 0 failed, 0 blocked)" in output:
+                break
+            time.sleep(0.2)
+        thoughts = output.split("AI Command Status")[0]
+        self.assertEqual(thoughts.count("[Task state updated]:"), 1)
+        self.assertIn("Next actionable: 2 (2 tasks: 1 done, 0 failed, 0 blocked)", thoughts)
+        self.assertNotIn("every open task is blocked", thoughts)
+        self.assertNotIn("6 blocked)", thoughts)
+        self.assertNotIn("(blocked by", thoughts)
+        self.assertNotIn("hold ", thoughts)
 
     def test_tui_enter_submits_prompt_and_clears_input(self):
         if shutil.which("tmux") is None:

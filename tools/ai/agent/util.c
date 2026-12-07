@@ -62,10 +62,16 @@ sanitize_data_text (char *output, size_t capacity, const char *data, size_t leng
 int
 buffer_append (Buffer *buffer, const char *data, size_t length)
 {
-  if (length > buffer->capacity - buffer->length)
+  /* Keep the terminator's byte and write it: renders land in buffers
+     their callers read as C strings, and a render that fills the
+     buffer to its last byte - or simply a shorter re-render of a
+     buffer an earlier render already filled - would otherwise tail
+     into whatever bytes sit past its end. */
+  if (length >= buffer->capacity - buffer->length)
     return -1;
   memcpy (buffer->data + buffer->length, data, length);
   buffer->length += length;
+  buffer->data[buffer->length] = 0;
   return 0;
 }
 
