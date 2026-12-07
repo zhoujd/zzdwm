@@ -1,6 +1,6 @@
 # Add Session Listing and Cleanup
 
-Status: proposed (2026-12-04)
+Status: done (2026-12-07)
 
 Goal:
 
@@ -46,7 +46,7 @@ Implementation sketch:
 
 Open questions:
 
-- Prune threshold format: days only (proposed) or full `Nm`/`Nh`
+- Prune threshold format: days only — bare `30` or `30d` accepted (resolved; `Nm`/`Nh` rejected)
   durations? Days only — anything finer belongs to `rm`.
 - Should `--list` also show job logs and task transcripts if
   add-child-transcripts.md lands? Proposed no — sessions only; the

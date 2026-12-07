@@ -6674,6 +6674,233 @@ class AgentTests(unittest.TestCase):
         self.assertIn('\n{"role":"user","content":"next"}\n', saved)
         self.assertNotIn("torn line no newline{", saved)
 
+    # -- Session listing and pruning (--list / --prune) ------------------
+
+    def run_session_verb(self, args, workspace):
+        # --list and --prune settle before the endpoint or the TUI is
+        # ever touched, so a bare PATH environment is enough. stdin is
+        # pinned to /dev/null so a stray confirmation prompt can never
+        # camp on whatever terminal this suite runs under.
+        return subprocess.run(
+            [EXECUTABLE, "-C", workspace, *args],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            env={"PATH": os.environ["PATH"]},
+            timeout=10,
+        )
+
+    def make_session_workspace(self, sessions):
+        # Throwaway workspace whose .ai holds the named session files;
+        # each value is (content, mtime). An integer pins the file to
+        # that epoch second so the 30-day cutoff lands strictly between
+        # the stale and fresh entries, and None leaves the creation
+        # time, which is always newer than the cutoff.
+        workspace = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
+        sessions_dir = os.path.join(workspace, ".ai")
+        os.makedirs(sessions_dir)
+        for name, (content, mtime) in sessions.items():
+            path = os.path.join(sessions_dir, name)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(content)
+            if mtime is not None:
+                os.utime(path, (mtime, mtime))
+        return workspace
+
+    def drain_pty(self, master):
+        # Suck the pty dry once the child has exited: leftover bytes
+        # come back, and the read raises after the last slave side
+        # closes, which ends the loop.
+        data = b""
+        while True:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            data += chunk
+        return data
+
+    def prune_on_pty(self, workspace, answer):
+        # The prune confirmation reads the terminal, so the agent runs
+        # on a private pty claimed as its controlling terminal -- the
+        # same handoff the interactive tests make.
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE, "-C", workspace, "--prune", "30d"],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env={"PATH": os.environ["PATH"]},
+            preexec_fn=claim_pty_controlling_terminal,
+        )
+        os.close(slave)
+        register_pty_cleanup(self, process, master)
+        output = read_until(master, b"older than 30 days? [y/N]", 10)
+        if b"older than 30 days? [y/N]" not in output:
+            self.fail(f"prune prompt never appeared; saw {output!r}")
+        os.write(master, answer)
+        process.wait(timeout=10)
+        output += self.drain_pty(master)
+        self.assertEqual(process.returncode, 0)
+        return output
+
+    def test_list_sessions_newest_first_with_line_counts(self):
+        # One row per .jsonl session, newest mtime first, with the
+        # legacy session.jsonl competing on mtime like any other file
+        # and non-jsonl neighbors left out entirely.
+        workspace = self.make_session_workspace({
+            "alpha.jsonl": ("one\n", 1),
+            "session.jsonl": ("legacy\nlegacy2\n", 2000),
+            "beta.jsonl": ("b1\nb2\nb3\n", None),
+        })
+        open(os.path.join(workspace, ".ai", "notes.txt"), "w").close()
+        result = self.run_session_verb(["--list"], workspace)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stderr, "")
+        rows = result.stdout.splitlines()
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(
+            [row.split()[0] for row in rows],
+            ["beta", "session", "alpha"],
+        )
+        by_name = {row.split()[0]: row for row in rows}
+        self.assertIn("3 lines", by_name["beta"])
+        self.assertIn("9 B", by_name["beta"])
+        self.assertIn("2 lines", by_name["session"])
+        self.assertIn("15 B", by_name["session"])
+        self.assertIn("1 lines", by_name["alpha"])
+        self.assertIn("4 B", by_name["alpha"])
+        self.assertNotIn("notes", result.stdout)
+
+    def test_list_without_sessions_reports_empty(self):
+        # A .ai holding only non-session files and a workspace with no
+        # .ai at all are both the same quiet empty listing, not errors.
+        workspace = self.make_session_workspace({})
+        open(os.path.join(workspace, ".ai", "readme.txt"), "w").close()
+        result = self.run_session_verb(["--list"], workspace)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stderr, "")
+        self.assertIn("[session] no sessions in .ai", result.stdout)
+        missing = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, missing, ignore_errors=True)
+        result = self.run_session_verb(["--list"], missing)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("[session] no sessions in .ai", result.stdout)
+
+    def test_prune_accepts_and_removes_only_stale_sessions(self):
+        # Answering y removes exactly the two sessions past the cutoff
+        # (the per-file lines follow scan order, not a sort) and keeps
+        # the fresh one, behind a plural-worded prompt.
+        workspace = self.make_session_workspace({
+            "older-a.jsonl": ("a\n", 1),
+            "older-b.jsonl": ("b\n", 2),
+            "current.jsonl": ("c\n", None),
+        })
+        output = self.prune_on_pty(workspace, b"y\r")
+        self.assertIn(b"prune 2 sessions older than 30 days? [y/N]", output)
+        self.assertIn(b"[session] pruned .ai/older-a.jsonl", output)
+        self.assertIn(b"[session] pruned .ai/older-b.jsonl", output)
+        self.assertEqual(
+            os.listdir(os.path.join(workspace, ".ai")), ["current.jsonl"]
+        )
+
+    def test_prune_decline_keeps_every_session(self):
+        # Answering n keeps every file, reports the cancellation, and
+        # still exits 0.
+        workspace = self.make_session_workspace({
+            "stale.jsonl": ("s\n", 1),
+            "current.jsonl": ("c\n", None),
+        })
+        output = self.prune_on_pty(workspace, b"n\r")
+        self.assertIn(b"prune 1 session older than 30 days? [y/N]", output)
+        self.assertIn(b"[session] prune cancelled", output)
+        self.assertEqual(
+            sorted(os.listdir(os.path.join(workspace, ".ai"))),
+            ["current.jsonl", "stale.jsonl"],
+        )
+
+    def test_prune_without_candidates_is_silent_success(self):
+        # Nothing past the cutoff means no prompt at all: the verb
+        # exits 0 with no output, with or without the d suffix on the
+        # days, and a missing .ai is the same quiet success.
+        workspace = self.make_session_workspace({"current.jsonl": ("c\n", None)})
+        for days in ("30d", "30", "456d"):
+            with self.subTest(days=days):
+                result = self.run_session_verb(["--prune", days], workspace)
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr, "")
+        self.assertTrue(
+            os.path.exists(os.path.join(workspace, ".ai", "current.jsonl"))
+        )
+        missing = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, missing, ignore_errors=True)
+        result = self.run_session_verb(["--prune", "30d"], missing)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr, "")
+
+    def test_prune_without_controlling_terminal_fails_safely(self):
+        # Piped stdin with no controlling terminal cannot confirm, so
+        # the prune refuses with an error on stdout, exits 1, and
+        # leaves the stale session on disk.
+        workspace = self.make_session_workspace({"stale.jsonl": ("s\n", 1)})
+        result = subprocess.run(
+            [EXECUTABLE, "-C", workspace, "--prune", "30d"],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            env={"PATH": os.environ["PATH"]},
+            start_new_session=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(
+            "error: prune confirmation needs /dev/tty when stdin is piped",
+            result.stdout,
+        )
+        self.assertEqual(result.stderr, "")
+        self.assertTrue(
+            os.path.exists(os.path.join(workspace, ".ai", "stale.jsonl"))
+        )
+
+    def test_session_verbs_reject_conflicting_flags(self):
+        # --list and --prune are terminal verbs: every mix with
+        # -S/--continue/--resume, with each other, or with a second or
+        # malformed --prune is a usage error on stderr with exit 2.
+        stands_alone = "error: --list stands alone; it excludes -S, --continue, and --resume"
+        prune_alone = "error: --prune stands alone; it excludes -S, --continue, and --resume"
+        duplicate = "error: --prune may only be supplied once and excludes --list"
+        needs_days = "error: --prune requires a number of days, e.g. --prune 30d"
+        cases = [
+            (["--list", "-S", "w"], stands_alone),
+            (["-S", "w", "--list"], stands_alone),
+            (["--resume", "f.jsonl", "--list"], stands_alone),
+            (["--list", "--resume", "f.jsonl"], stands_alone),
+            (["--continue", "--list"], stands_alone),
+            (["--list", "--continue"], stands_alone),
+            (["-S", "w", "--prune", "30d"], prune_alone),
+            (["--prune", "30d", "-S", "w"], prune_alone),
+            (["--prune", "30d", "--continue"], prune_alone),
+            (["--prune", "30d", "--resume", "f.jsonl"], prune_alone),
+            (["--resume", "f.jsonl", "--prune", "30d"], prune_alone),
+            (["--list", "--prune", "7d"], duplicate),
+            (["--prune", "7d", "--prune", "7d"], duplicate),
+            (["--prune"], needs_days),
+            (["--prune", "abc"], needs_days),
+            (["--prune", "0"], needs_days),
+        ]
+        workspace = self.make_session_workspace({})
+        for args, message in cases:
+            with self.subTest(args=args):
+                result = self.run_session_verb(args, workspace)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(message, result.stderr)
+
     def test_resume_missing_file_is_usage_error(self):
         with tempfile.TemporaryDirectory() as workspace:
             process = subprocess.run(

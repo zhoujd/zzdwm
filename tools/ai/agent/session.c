@@ -6,6 +6,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "def.h"
@@ -20,6 +21,254 @@ static FILE *session_file;
 static int session_save_failed;
 static int replaying;
 static int session_subagent;
+
+/* --list and --prune need a bounded view of .ai/: the newest
+   MAX_SESSION_SCAN transcripts, newest first. A larger directory keeps
+   its newest files and drops the tail; equal mtimes keep first-seen
+   order, the same tie rule find_newest_session always applied. */
+#define MAX_SESSION_SCAN 64
+
+typedef struct
+{
+  char name[MAX_NAME];
+  char path[MAX_PATH];
+  time_t modified;
+  off_t size;
+} SessionEntry;
+
+static SessionEntry scanned_sessions[MAX_SESSION_SCAN];
+static int scanned_session_count;
+
+/* Sorted insert by mtime, newest first: an entry older than the whole
+   kept set is dropped, and one newer than the oldest of a full set
+   evicts that oldest to make room. The path arrives pre-built and
+   length-checked by the caller, so it is copied verbatim rather than
+   reassembled from the name: MAX_NAME alone would overrun MAX_PATH. */
+static void
+keep_session_entry (const char *name, size_t length, const char *path,
+                    time_t modified, off_t size)
+{
+  SessionEntry *slot;
+  int position = 0;
+  int i;
+
+  while (position < scanned_session_count
+         && scanned_sessions[position].modified > modified)
+    position++;
+  if (position == MAX_SESSION_SCAN)
+    return;
+  if (scanned_session_count < MAX_SESSION_SCAN)
+    scanned_session_count++;
+  for (i = scanned_session_count - 1; i > position; i--)
+    scanned_sessions[i] = scanned_sessions[i - 1];
+  slot = &scanned_sessions[position];
+  memcpy (slot->name, name, length);
+  slot->name[length] = 0;
+  snprintf (slot->path, sizeof (slot->path), "%s", path);
+  slot->modified = modified;
+  slot->size = size;
+}
+
+/* Scan .ai/ for *.jsonl transcripts into scanned_sessions, reusing the
+   discovery rules find_newest_session was written against: the suffix
+   is the last .jsonl in the name, only regular files count, and
+   directory order decides ties. Returns the entry count; a missing or
+   unreadable .ai/ is zero entries, never an error, because an empty
+   history is a normal state. */
+static int
+scan_sessions (void)
+{
+  DIR *directory;
+  struct dirent *entry;
+
+  scanned_session_count = 0;
+  directory = opendir (".ai");
+  if (directory == NULL)
+    return 0;
+  while ((entry = readdir (directory)) != NULL)
+    {
+      char path[MAX_PATH];
+      struct stat info;
+      const char *suffix;
+      size_t length;
+
+      suffix = strrchr (entry->d_name, '.');
+      if (suffix == NULL || strcmp (suffix, ".jsonl") != 0)
+        continue;
+      length = (size_t) (suffix - entry->d_name);
+      if (length == 0 || length >= sizeof (scanned_sessions[0].name))
+        continue;
+      if (snprintf (path, sizeof (path), ".ai/%s", entry->d_name) >= (int) sizeof (path))
+        continue;
+      if (stat (path, &info) < 0 || !S_ISREG (info.st_mode))
+        continue;
+      keep_session_entry (entry->d_name, length, path, info.st_mtime, info.st_size);
+    }
+  closedir (directory);
+  return scanned_session_count;
+}
+
+/* YYYY-MM-DD HH:MM in the local timezone, the shape the listing shows.
+   Falls back to the raw seconds when the time cannot be broken down. */
+static void
+format_session_time (time_t when, char *text, size_t capacity)
+{
+  struct tm *broken;
+
+  broken = localtime (&when);
+  if (broken == NULL || strftime (text, capacity, "%Y-%m-%d %H:%M", broken) == 0)
+    snprintf (text, capacity, "@%lld", (long long) when);
+}
+
+/* KiB-rounded sizes, the unit transcripts actually reach; plain bytes
+   only for the tiny ones so the column stays honest. */
+static void
+format_session_size (off_t size, char *text, size_t capacity)
+{
+  if (size < 1024)
+    snprintf (text, capacity, "%ld B", (long) size);
+  else if (size < 1024 * 1024)
+    snprintf (text, capacity, "%ld KiB", (long) ((size + 512) / 1024));
+  else
+    snprintf (text, capacity, "%ld MiB", (long) ((size + 512 * 1024) / (1024 * 1024)));
+}
+
+/* A buffered read tally, deliberately not a JSON parse: the listing
+   reports how big the file is, not whether it is well formed. */
+static long
+count_session_lines (const char *path)
+{
+  FILE *file;
+  char buffer[MAX_LINE];
+  long lines = 0;
+  int in_line = 0;
+
+  file = fopen (path, "r");
+  if (file == NULL)
+    return 0;
+  while (fgets (buffer, sizeof (buffer), file) != NULL)
+    {
+      size_t i;
+
+      for (i = 0; buffer[i] != 0; i++)
+        {
+          if (buffer[i] == '\n')
+            {
+              lines++;
+              in_line = 0;
+            }
+          else
+            in_line = 1;
+        }
+    }
+  if (in_line)
+    lines++;
+  fclose (file);
+  return lines;
+}
+
+int
+session_list (void)
+{
+  int count = scan_sessions ();
+  int i;
+
+  if (count == 0)
+    {
+      print_formatted ("[session] no sessions in .ai\n");
+      return 0;
+    }
+  for (i = 0; i < count; i++)
+    {
+      SessionEntry *entry = &scanned_sessions[i];
+      char stamp[24];
+      char size_text[24];
+
+      format_session_time (entry->modified, stamp, sizeof (stamp));
+      format_session_size (entry->size, size_text, sizeof (size_text));
+      print_formatted ("%-20s  %s  %9s  %6ld lines\n",
+                       entry->name, stamp, size_text,
+                       count_session_lines (entry->path));
+    }
+  return 0;
+}
+
+int
+session_prune (long days)
+{
+  time_t cutoff;
+  char line[MAX_LINE];
+  FILE *terminal = stdin;
+  int from_tty = 0;
+  int count;
+  int doomed = 0;
+  int status = 0;
+  int i;
+  size_t length;
+
+  count = scan_sessions ();
+  cutoff = time (NULL) - (time_t) days * 86400;
+  for (i = 0; i < count; i++)
+    if (scanned_sessions[i].modified < cutoff)
+      doomed++;
+  if (doomed == 0)
+    return 0;
+  /* The answer must come from the human at the keyboard: stdin when it
+     is the terminal, /dev/tty when a pipe carries the prompt instead,
+     so piped input cannot confirm a deletion. */
+  if (!isatty (STDIN_FILENO))
+    {
+      terminal = fopen ("/dev/tty", "r");
+      if (terminal == NULL)
+        {
+          print_formatted ("error: prune confirmation needs /dev/tty when stdin is piped\n");
+          return -1;
+        }
+      from_tty = 1;
+    }
+  if (isatty (STDOUT_FILENO))
+    print_formatted ("prune %d session%s older than %ld day%s? [y/N] ",
+                     doomed, doomed == 1 ? "" : "s", days, days == 1 ? "" : "s");
+  else
+    print_formatted ("prune %d session%s older than %ld day%s? [y/N]\n",
+                     doomed, doomed == 1 ? "" : "s", days, days == 1 ? "" : "s");
+  if (fgets (line, sizeof (line), terminal) == NULL)
+    {
+      if (from_tty)
+        fclose (terminal);
+      print_formatted ("[session] prune cancelled\n");
+      return 0;
+    }
+  length = strlen (line);
+  while (length > 0 && (line[length - 1] == '\n' || line[length - 1] == '\r'
+                        || line[length - 1] == ' ' || line[length - 1] == '\t'))
+    line[--length] = 0;
+  if (length != 1 || (line[0] != 'y' && line[0] != 'Y'))
+    {
+      if (from_tty)
+        fclose (terminal);
+      print_formatted ("[session] prune cancelled\n");
+      return 0;
+    }
+  for (i = 0; i < count; i++)
+    {
+      SessionEntry *entry = &scanned_sessions[i];
+
+      if (entry->modified >= cutoff)
+        continue;
+      if (unlink (entry->path) < 0)
+        {
+          print_formatted ("error: cannot remove %s: %s\n",
+                           entry->path, strerror (errno));
+          status = -1;
+        }
+      else
+        print_formatted ("[session] pruned %s\n", entry->path);
+    }
+  if (from_tty)
+    fclose (terminal);
+  return status;
+}
 
 void
 session_set_name (const char *name)
@@ -243,29 +492,11 @@ session_rewrite_begin (void)
 void
 find_newest_session (void)
 {
-  DIR *directory = opendir (".ai");
-  struct dirent *entry;
-  time_t newest = -1;
-
-  if (directory == NULL)
-    return;
-  while ((entry = readdir (directory)) != NULL)
-    {
-      const char *suffix = strrchr (entry->d_name, '.');
-      char path[MAX_PATH];
-      struct stat info;
-
-      if (suffix == NULL || strcmp (suffix, ".jsonl") != 0)
-        continue;
-      if (snprintf (path, sizeof (path), ".ai/%s", entry->d_name) >= (int)sizeof (path))
-        continue;
-      if (stat (path, &info) < 0 || !S_ISREG (info.st_mode))
-        continue;
-      if (info.st_mtime > newest)
-        {
-          newest = info.st_mtime;
-          snprintf (session_path, sizeof (session_path), "%s", path);
-        }
-    }
-  closedir (directory);
+  /* scanned_sessions[0] is exactly the entry the inline scan selected:
+   the greatest mtime, with first-seen order breaking ties, because a
+   strictly newer entry never displaces an equal one and the newest
+   file is always inside the bounded window. */
+  if (scan_sessions () > 0)
+    snprintf (session_path, sizeof (session_path), "%s",
+              scanned_sessions[0].path);
 }

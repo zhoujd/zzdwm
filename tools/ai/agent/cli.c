@@ -58,6 +58,8 @@ usage (FILE *stream)
                    "-e, -exec <prompt>   run one non-empty one-shot prompt\n"
                    "--init-config        write a commented ~/.ai/config template and exit\n"
                    "--clean              remove stored job logs and exit\n"
+                   "--list               list saved sessions, newest first, and exit\n"
+                   "--prune <days>       remove saved sessions older than <days> (e.g. 30d) and exit\n"
                    "--help               show this help\n"
                    "--version            show version information\n"
                    "\n"
@@ -120,6 +122,69 @@ parse_session_flag (int argc, char **argv, int *index)
       return -1;
     }
   session_set_name (argv[*index]);
+  return 0;
+}
+
+/* --list and --prune are pre-flight verbs: they report on or clean up
+   saved transcripts and exit before any conversation starts. The verb
+   state is parse-time only; ai_main reads it through cli_session_verb
+   after the workspace is entered, because .ai is scanned relative to
+   the workspace root. */
+static int session_verb; /* 0 none, 1 --list, 2 --prune */
+static long session_prune_days;
+
+/* A whole number of days, with or without the trailing d the usage
+   text shows. One day is the floor — a horizon under a day would sweep
+   every session — and a million days is the ceiling, which keeps
+   days * 86400 inside time_t on every build. */
+static int
+parse_prune_days (const char *text, long *days)
+{
+  char *end;
+  long value;
+
+  value = strtol (text, &end, 10);
+  if (end == text)
+    return -1;
+  if (*end == 'd')
+    end++;
+  if (*end != 0 || value < 1 || value > 1000000)
+    return -1;
+  *days = value;
+  return 0;
+}
+
+static int
+parse_list_flag (void)
+{
+  if (session_verb != 0)
+    {
+      fprintf (stderr, "error: --list may only be supplied once and excludes --prune\n");
+      return -1;
+    }
+  session_verb = 1;
+  return 0;
+}
+
+static int
+parse_prune_flag (int argc, char **argv, int *index)
+{
+  if (++*index >= argc || argv[*index][0] == 0)
+    {
+      fprintf (stderr, "error: --prune requires a number of days, e.g. --prune 30d\n");
+      return -1;
+    }
+  if (session_verb != 0)
+    {
+      fprintf (stderr, "error: --prune may only be supplied once and excludes --list\n");
+      return -1;
+    }
+  if (parse_prune_days (argv[*index], &session_prune_days) < 0)
+    {
+      fprintf (stderr, "error: --prune requires a number of days, e.g. --prune 30d\n");
+      return -1;
+    }
+  session_verb = 2;
   return 0;
 }
 
@@ -427,11 +492,31 @@ cli_parse_arguments (int argc, char **argv)
           jobs_clean_logs ();
           exit (0);
         }
+      else if (strcmp (argv[index], "--list") == 0)
+        {
+          if (parse_list_flag () < 0)
+            return -1;
+        }
+      else if (strcmp (argv[index], "--prune") == 0)
+        {
+          if (parse_prune_flag (argc, argv, &index) < 0)
+            return -1;
+        }
       else
         {
           usage (stderr);
           return -1;
         }
+    }
+  /* The verbs stand alone whatever the argument order: a session
+     named, continued, or resumed alongside --list or --prune would
+     describe a run the verb never starts. */
+  if (session_verb != 0
+      && (session_named () || session_continue || session_resume_path != NULL))
+    {
+      fprintf (stderr, "error: %s stands alone; it excludes -S, --continue, and --resume\n",
+               session_verb == 1 ? "--list" : "--prune");
+      return -1;
     }
   return 0;
 }
@@ -488,6 +573,22 @@ const char *
 cli_session_resume_path (void)
 {
   return session_resume_path;
+}
+
+/* The requested pre-flight session verb: 0 for the usual conversational
+   run, 1 after --list, 2 after --prune. */
+int
+cli_session_verb (void)
+{
+  return session_verb;
+}
+
+/* The parsed --prune horizon in days; meaningful only when the verb is
+   prune. */
+long
+cli_session_prune_days (void)
+{
+  return session_prune_days;
 }
 
 int

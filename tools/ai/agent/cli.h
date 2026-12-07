@@ -40,6 +40,14 @@ int cli_no_shell (void);
 int cli_quiet (void);
 int cli_session_continue (void);
 const char *cli_session_resume_path (void);
+
+/* Pre-flight session verbs, parsed here but run by ai_main once the
+   workspace is entered: cli_session_verb returns 0 for the default
+   conversational run, 1 after --list, 2 after --prune, and the days
+   value is the parsed --prune horizon. Both verbs exclude -S,
+   --continue, and --resume in any argument order. */
+int cli_session_verb (void);
+long cli_session_prune_days (void);
 int cli_load_count (void);
 const char *cli_load_path (int index);
 

@@ -2042,6 +2042,21 @@ ai_main (int argc, char **argv)
   session_subagent_set (subagent_depth);
   if (enter_workspace () < 0)
     return 2;
+  /* --list and --prune are pre-flight verbs: they report on or clean up
+     saved transcripts and exit before any conversation, session file, or
+     one-shot prompt exists. They run with the workspace entered so .ai
+     resolves under -C like every other session operation; their failures
+     are file errors, not usage errors. */
+  if (cli_session_verb () != 0)
+    {
+      int verb_status;
+
+      if (cli_session_verb () == 1)
+        verb_status = session_list ();
+      else
+        verb_status = session_prune (cli_session_prune_days ());
+      return verb_status < 0 ? 1 : 0;
+    }
   one_shot = cli_exec_prompt () != NULL;
   if (one_shot && build_one_shot_prompt (prompt, sizeof (prompt)) < 0)
     return 1;

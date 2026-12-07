@@ -44,6 +44,19 @@ const char *session_target (void);
    nothing is saved. */
 void find_newest_session (void);
 
+/* --list: print one line per saved transcript under .ai/, newest first,
+   with mtime, size, and a buffered line count. A missing or empty .ai/
+   prints a no-sessions note. Returns 0: listing is never an error. */
+int session_list (void);
+
+/* --prune <days>: unlink every transcript under .ai/ whose mtime is
+   older than <days> days, printing each removal, after a y/n answer read
+   from stdin when it is a tty and from /dev/tty otherwise, so piped
+   input cannot confirm a deletion. Returns 0 when the files are gone,
+   there was nothing to prune, or the answer declined; -1 when the
+   answer cannot be read or an unlink fails. */
+int session_prune (long days);
+
 /* Mark this run as a delegated subagent: its transcript is the task tool
    result in the parent's session, so a second writer appending to the
    same file would be corruption for no benefit and all saving is
