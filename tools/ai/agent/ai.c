@@ -437,7 +437,9 @@ build_request (char *request, size_t capacity, size_t *length)
   if (buffer_append_string (&buffer, "],\"tools\":[{\"type\":\"function\",\"function\":{"
                                      "\"name\":\"read_file\",\"description\":"
                                      "\"Read one text file inside the workspace and return numbered lines. "
-                                     "Cheaper and safer than cat: no shell quoting and no approval needed.\","
+                                     "Cheaper and safer than cat: no shell quoting and no approval needed. "
+                                     "Files read this session are pinned in the [read this session] ledger "
+                                     "in every request; do not re-read one it lists.\","
                                      "\"parameters\":{\"type\":\"object\",\"properties\":{"
                                      "\"path\":{\"type\":\"string\",\"description\":"
                                      "\"File path relative to the workspace, or absolute inside it.\"},"
@@ -449,7 +451,8 @@ build_request (char *request, size_t capacity, size_t *length)
                                      "{\"type\":\"function\",\"function\":{"
                                      "\"name\":\"list_dir\",\"description\":"
                                      "\"List one directory inside the workspace: sorted entries with type and size. "
-                                     "Cheaper and safer than ls: no approval needed.\","
+                                     "Cheaper and safer than ls: no approval needed. Listings join the [read "
+                                     "this session] ledger.\","
                                      "\"parameters\":{\"type\":\"object\",\"properties\":{"
                                      "\"path\":{\"type\":\"string\",\"description\":"
                                      "\"Directory path relative to the workspace, or absolute inside it.\"}},"
@@ -753,6 +756,10 @@ handle_read_file (ToolCall *call, const char *scope_root, char *steer)
      \xNN, so nothing is concealed and file bytes cannot reprogram
      the terminal. */
   write_sanitized (tool.body, tool.body_length);
+  /* The read succeeded, so it joins the pinned ledger before the reply
+     lands: a compaction triggered while appending the reply cannot then
+     drop the fact that this file was read. */
+  msg_note_read (call->path, call->offset, call->limit, 0);
   if (append_bounded_output (call, tool.status, tool.body, tool.body_length, 0) < 0)
     return -1;
   return 0;
@@ -773,6 +780,9 @@ handle_list_dir (ToolCall *call, const char *scope_root, char *steer)
       return 0;
     }
   write_sanitized (tool.body, tool.body_length);
+  /* Listings join the ledger like reads: a compacted model re-lists
+     directories it already listed just as readily as it re-reads files. */
+  msg_note_read (call->path, call->offset, call->limit, 1);
   if (append_bounded_output (call, tool.status, tool.body, tool.body_length, 0) < 0)
     return -1;
   return 0;

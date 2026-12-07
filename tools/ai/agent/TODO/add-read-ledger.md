@@ -1,6 +1,6 @@
 # Pin A Read Ledger Against Context Compaction
 
-Status: proposed (2026-12-05) — evidence from the supervised run on
+Status: done (2026-12-07) — evidence from the supervised run on
 add-session-listing.md: the first launch spent 105 minutes re-reading
 the repository after every compaction and never wrote a line of code;
 pinning the spec with `-f` fixed the second launch, which read

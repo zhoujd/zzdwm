@@ -135,9 +135,12 @@ def quiet_tmux_kill_server():
 
 
 class Endpoint:
-    def __init__(self, responses, delay=0):
+    def __init__(self, responses, delay=0, summarize_response=None):
         self.responses = list(responses)
         self.delay = delay
+        # A canned reply for the internal compaction request, so a window
+        # that fills mid-script folds without eating a scripted response.
+        self.summarize_response = summarize_response
         self.requests = []
         self.raw_requests = []
         self.lock = threading.Lock()
@@ -187,7 +190,15 @@ class Endpoint:
                     self.raw_requests.append(body)
                     request = json.loads(self.raw_requests[-1])
                     self.requests.append(request)
-                    response = self.responses.pop(0)
+                    if (
+                        self.summarize_response is not None
+                        and request.get("messages")
+                        and request["messages"][0]["role"] == "system"
+                        and "running summary" in request["messages"][0]["content"]
+                    ):
+                        response = self.summarize_response
+                    else:
+                        response = self.responses.pop(0)
             except (ValueError, IndexError):
                 return
             time.sleep(self.delay)
@@ -256,6 +267,35 @@ def named_tool_response(name, arguments, call_id="call-tool"):
                             "id": call_id,
                             "function": {"name": name, "arguments": json.dumps(arguments)},
                         }
+                    ],
+                }
+            }
+        ]
+    }
+
+
+def reads_response(indices):
+    # One assistant message carrying several read_file calls: the agent
+    # bounds a response at MAX_TOOL_CALLS calls, so a long run of scripted
+    # reads arrives in batches of eight.
+    return {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "type": "function",
+                            "id": f"call-{index}",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": json.dumps(
+                                    {"path": f"file-{index:02d}.txt"}
+                                ),
+                            },
+                        }
+                        for index in indices
                     ],
                 }
             }
@@ -392,8 +432,9 @@ class AgentTests(unittest.TestCase):
         timeout=10,
         extra_env=None,
         url_host="127.0.0.1",
+        summarize_response=None,
     ):
-        endpoint = Endpoint(responses, delay)
+        endpoint = Endpoint(responses, delay, summarize_response)
         self.addCleanup(endpoint.thread.join, timeout=2)
         self.addCleanup(endpoint.close)
         if cwd is None:
@@ -3011,6 +3052,180 @@ class AgentTests(unittest.TestCase):
         )
         self.assertIn("[dir listing: ., 3 entries]", replies[0]["content"])
 
+    def pinned_ledger(self, request):
+        for message in request["messages"]:
+            if (
+                message.get("role") == "system"
+                and (message.get("content") or "").startswith("[read this session]")
+            ):
+                return message
+        return None
+
+    def test_read_ledger_pins_served_reads_into_later_requests(self):
+        # Two scripted reads: the block rides every request after the read
+        # it names, never the one before, and renders the ranges the way
+        # the model asked for them.
+        workspace = self.make_workspace(
+            {"notes.txt": "alpha\nbeta\n", "lines.txt": "one\ntwo\nthree\n"}
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("read_file", {"path": "notes.txt"}),
+                named_tool_response(
+                    "read_file", {"path": "lines.txt", "offset": 2, "limit": 2}
+                ),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        self.assertIsNone(self.pinned_ledger(endpoint.requests[0]))
+        first = self.pinned_ledger(endpoint.requests[1])
+        self.assertIsNotNone(first)
+        self.assertIn("notes.txt (full)", first["content"])
+        self.assertNotIn("lines.txt", first["content"])
+        second = self.pinned_ledger(endpoint.requests[2])
+        self.assertIsNotNone(second)
+        self.assertEqual(
+            second["content"],
+            "[read this session] notes.txt (full), lines.txt (offset 2, limit 2)"
+            ". Do not read these again; earlier reads are folded into the summary.",
+        )
+
+    def test_read_ledger_survives_context_compaction(self):
+        # /compact folds the turns away; the ledger block and a one-line
+        # directive pointing the model at it ride the next request.
+        workspace = self.make_workspace(
+            {"notes.txt": "alpha\nbeta\n", "lines.txt": "one\ntwo\nthree\n"}
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("read_file", {"path": "notes.txt"}),
+                named_tool_response(
+                    "read_file", {"path": "lines.txt", "offset": 2, "limit": 2}
+                ),
+                text_response("answer-01"),
+                text_response("answer-02"),
+                text_response("folded ledger state"),
+                text_response("done"),
+            ],
+            "diagnose\n\nturn-02\n\n/compact\n\nturn-03\n\n/exit\n\n",
+            workspace=workspace,
+            timeout=30,
+        )
+        self.assertIn("[context] Compacted", result.stdout)
+        self.assertIn(
+            "[context] The read ledger (2 entries) stays pinned across the fold.",
+            result.stdout,
+        )
+        followup = endpoint.requests[-1]
+        ledger = self.pinned_ledger(followup)
+        self.assertIsNotNone(ledger)
+        self.assertIn("notes.txt (full)", ledger["content"])
+        self.assertIn("lines.txt (offset 2, limit 2)", ledger["content"])
+        # The block rides after the pinned summary.
+        summary = self.pinned_summary(followup)
+        self.assertIsNotNone(summary)
+        self.assertLess(
+            followup["messages"].index(summary),
+            followup["messages"].index(ledger),
+        )
+        # The fold directive rides the window as a user message.
+        directives = [
+            message["content"]
+            for message in followup["messages"]
+            if message.get("role") == "user"
+            and (message.get("content") or "").startswith("SYSTEM NOTICE")
+        ]
+        self.assertEqual(
+            directives,
+            [
+                "SYSTEM NOTICE: earlier conversation was compacted into the "
+                "running summary. The [read this session] ledger pinned into "
+                "every request is authoritative: do not re-read the files it "
+                "lists - re-orient from the summary and the pinned task "
+                "state, then continue the task."
+            ],
+        )
+
+    def test_read_ledger_caps_at_the_newest_48_entries(self):
+        # Sixty scripted reads: the oldest twelve fall off. The window
+        # fills mid-script, so compaction folds from a canned reply
+        # instead of eating scripted responses.
+        workspace = self.make_workspace(
+            {f"file-{index:02d}.txt": "x\n" for index in range(60)}
+        )
+        responses = [
+            reads_response(range(start, min(start + 8, 60)))
+            for start in range(0, 60, 8)
+        ]
+        responses.append(text_response("done"))
+        result, endpoint = self.run_agent(
+            responses,
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+            summarize_response=text_response("folded the early reads"),
+            timeout=30,
+        )
+        self.assertIn("done", result.stdout)
+        ledger = self.pinned_ledger(endpoint.requests[-1])
+        self.assertIsNotNone(ledger)
+        self.assertEqual(ledger["content"].count("(full)"), 48)
+        self.assertIn("file-12.txt (full)", ledger["content"])
+        self.assertIn("file-59.txt (full)", ledger["content"])
+        self.assertNotIn("file-11.txt", ledger["content"])
+
+    def test_read_ledger_stays_absent_without_file_reads(self):
+        # A chat-shaped run pays no ledger overhead: no block in any
+        # request, even after a terminal command and its approval round
+        # ("a" below allows the command).
+        result, endpoint = self.run_agent(
+            [tool_response("true"), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+        )
+        for request in endpoint.requests:
+            self.assertIsNone(self.pinned_ledger(request))
+
+    def test_session_replays_the_read_ledger_on_continue(self):
+        # The ledger rides the transcript as _read lines, so --continue
+        # restores it alongside the folded summary.
+        workspace = self.make_workspace(
+            {"notes.txt": "alpha\nbeta\n", "lines.txt": "one\ntwo\nthree\n"}
+        )
+        self.run_agent(
+            [
+                named_tool_response("read_file", {"path": "notes.txt"}),
+                named_tool_response(
+                    "read_file", {"path": "lines.txt", "offset": 2, "limit": 2}
+                ),
+                text_response("answer-01"),
+                text_response("answer-02"),
+                text_response("folded state"),
+                text_response("answer-03"),
+            ],
+            "diagnose\n\nturn-02\n\n/compact\n\nturn-03\n\n/exit\n\n",
+            cwd=workspace,
+            flags=("-S", "session"),
+            timeout=30,
+        )
+        lines = self.read_session(workspace)
+        self.assertEqual(
+            [line.get("role") for line in lines].count("_read"), 2
+        )
+        result, endpoint = self.run_agent(
+            [text_response("fresh reply")],
+            "turn-04\n\n/exit\n\n",
+            cwd=workspace,
+            flags=("--continue",),
+        )
+        self.assertIn(
+            "[session] restored the read ledger: 2 entries", result.stdout
+        )
+        ledger = self.pinned_ledger(endpoint.requests[0])
+        self.assertIsNotNone(ledger)
+        self.assertIn("notes.txt (full)", ledger["content"])
+        self.assertIn("lines.txt (offset 2, limit 2)", ledger["content"])
+
     def test_apply_patch_edits_file_after_approval(self):
         workspace = self.make_workspace({"app.txt": "keep\nold line\nkeep too\n"})
         patch = (
@@ -5483,12 +5698,18 @@ class AgentTests(unittest.TestCase):
         self.assertIn("[final-round notice sent]", result.stdout)
         self.assertIn("Stopped after 4 tool rounds", result.stdout)
         self.assertEqual(len(endpoint.requests), 4)
+        # The notice rides as the newest user message of the window; the
+        # pinned read ledger block (this session listed ".") trails the
+        # window, so the last message is that block, not the notice.
         messages = endpoint.requests[2]["messages"]
-        self.assertEqual(messages[-1]["role"], "user")
-        self.assertIn("you have already used 2 tool rounds", messages[-1]["content"])
+        self.assertEqual(messages[-1]["role"], "system")
+        self.assertIn("[read this session] . (dir)", messages[-1]["content"])
+        users = [message for message in messages if message["role"] == "user"]
+        self.assertIn("you have already used 2 tool rounds", users[-1]["content"])
         messages = endpoint.requests[3]["messages"]
-        self.assertEqual(messages[-1]["role"], "user")
-        self.assertIn("last response before the 4-round limit", messages[-1]["content"])
+        self.assertEqual(messages[-1]["role"], "system")
+        users = [message for message in messages if message["role"] == "user"]
+        self.assertIn("last response before the 4-round limit", users[-1]["content"])
         # Earlier requests carry no notice.
         for request in endpoint.requests[:2]:
             for message in request["messages"]:

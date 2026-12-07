@@ -69,6 +69,13 @@ void session_log_plan (const char *checklist);
    replay. Skipped while replaying or after a save failure. */
 void session_log_tasks (const char *state_json);
 
+/* Append one read-ledger record: {"role":"_read","content":...} where
+   content is the entry's fields (path, offset, limit, dir) as a JSON
+   object text. Replayed in order, so a ledger beyond the cap evicts its
+   oldest on restore just as it did live. Skipped while replaying or
+   after a save failure. */
+void session_log_read (const char *path, long offset, long limit, int is_dir);
+
 /* Append the CONVERSATION SUMMARY record the compacted transcript
    restarts with: {"role":"_summary","content":...}. Returns 0, or -1
    when the record cannot be represented in the bounded line; the caller

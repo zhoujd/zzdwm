@@ -1,10 +1,11 @@
 /* The conversation store: the bounded message window (MAX_MESSAGES) plus
-   the summary, the legacy plan, and the structured task state pinned
-   into every request, the context-compaction machinery, and the usage
-   counters. Producers outside the module go through msg_add/msg_add_text;
-   ai.c reads the window via msg_count and msg_at, and steers the pinned
-   summary through msg_compact while the task_state tool drives the task
-   state through tasks.c. */
+   the summary, the read ledger, the legacy plan, and the structured task
+   state pinned into every request, the context-compaction machinery, and
+   the usage counters. Producers outside the module go through
+   msg_add/msg_add_text, with the file tools recording reads through
+   msg_note_read; ai.c reads the window via msg_count and msg_at, and
+   steers the pinned summary through msg_compact while the task_state
+   tool drives the task state through tasks.c. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +43,38 @@ static const char summarize_prompt[] =
     "conversation fragments into the existing summary. Keep the task goal, decisions made, "
     "files touched, commands with their outcomes, and open threads; drop settled detail. "
     "Reply with only the updated summary, plain text.";
+
+/* The read ledger: one entry per successful read_file and list_dir, the
+   mechanical memory of what the file tools already returned. Every pinned
+   channel the model had before - summary, plan, task state - is opt-in;
+   this one is recorded by the dispatcher, so a compacted model re-reads
+   its plan, not its inputs. Compaction cannot touch it by construction:
+   the block is synthesized per request and never stored in messages[]. */
+#define MAX_LEDGER 48
+#define MAX_LEDGER_BYTES 4096
+
+typedef struct
+{
+  char path[MAX_PATH];
+  long offset;
+  long limit;
+  int is_dir;
+} ReadEntry;
+
+static ReadEntry read_ledger[MAX_LEDGER];
+static size_t ledger_count;
+/* Running size of the rendered entries plus their separators, so the
+   eviction in ledger_append can hold the pinned block to its byte cap. */
+static size_t ledger_bytes;
+static const char ledger_header[] = "[read this session] ";
+static const char ledger_tail[] = ". Do not read these again; earlier reads are folded into the summary.";
+/* The one-line directive that rides the window right after a fold points
+   the model at the ledger instead of the files it just lost. */
+static const char compaction_directive[] =
+    "SYSTEM NOTICE: earlier conversation was compacted into the running summary. The "
+    "[read this session] ledger pinned into every request is authoritative: do not re-read "
+    "the files it lists - re-orient from the summary and the pinned task state, then "
+    "continue the task.";
 static long total_prompt_tokens;
 static long total_completion_tokens;
 static long last_prompt_tokens;
@@ -173,6 +206,9 @@ session_rewrite_compacted (void)
     session_log_plan (current_plan);
   if (tasks_active ())
     session_log_tasks (tasks_state_json ());
+  for (index = 0; index < ledger_count; index++)
+    session_log_read (read_ledger[index].path, read_ledger[index].offset, read_ledger[index].limit,
+                      read_ledger[index].is_dir);
   for (index = 0; index < message_count; index++)
     if (messages[index].role != ROLE_SYSTEM)
       session_write_line (messages[index].json, messages[index].length);
@@ -227,6 +263,98 @@ msg_add_text (const char *role, const char *content, int system)
   return msg_add (json, buffer.length, system ? ROLE_SYSTEM : ROLE_USER);
 }
 
+/* One ledger entry rendered for the pinned block: the path plus the range
+   as the model asked for it (the tool reply already carried what came
+   back). A plain read is "full"; directories list without a range. */
+static size_t
+format_ledger_entry (const ReadEntry *entry, char *buffer, size_t capacity)
+{
+  if (entry->is_dir)
+    return (size_t) snprintf (buffer, capacity, "%s (dir)", entry->path);
+  if (entry->offset <= 1 && entry->limit == 0)
+    return (size_t) snprintf (buffer, capacity, "%s (full)", entry->path);
+  if (entry->offset <= 1)
+    return (size_t) snprintf (buffer, capacity, "%s (lines 1-%ld)", entry->path, entry->limit);
+  if (entry->limit == 0)
+    return (size_t) snprintf (buffer, capacity, "%s (from line %ld)", entry->path, entry->offset);
+  return (size_t) snprintf (buffer, capacity, "%s (offset %ld, limit %ld)", entry->path, entry->offset,
+                            entry->limit);
+}
+
+/* Append one entry, evicting the oldest until both caps hold: the newest
+   MAX_LEDGER entries and roughly MAX_LEDGER_BYTES of rendered text. A
+   repeat of the immediately previous entry - a retried call, not new
+   information - is skipped. `log` writes the transcript line for live
+   reads; replayed entries restore without logging. */
+static void
+ledger_append (const char *path, long offset, long limit, int is_dir, int log)
+{
+  char text[MAX_PATH + 64];
+
+  if (path[0] == 0 || strlen (path) >= sizeof (read_ledger[0].path))
+    return;
+  if (offset < 1)
+    offset = 1;
+  if (limit < 0)
+    limit = 0;
+  if (ledger_count != 0)
+    {
+      const ReadEntry *last = &read_ledger[ledger_count - 1];
+
+      if (last->is_dir == is_dir && last->offset == offset && last->limit == limit
+          && strcmp (last->path, path) == 0)
+        return;
+    }
+  strcpy (read_ledger[ledger_count].path, path);
+  read_ledger[ledger_count].offset = offset;
+  read_ledger[ledger_count].limit = limit;
+  read_ledger[ledger_count].is_dir = is_dir;
+  ledger_count++;
+  ledger_bytes += format_ledger_entry (&read_ledger[ledger_count - 1], text, sizeof (text)) + 2;
+  while (ledger_count > MAX_LEDGER || ledger_bytes > MAX_LEDGER_BYTES)
+    {
+      ledger_bytes -= format_ledger_entry (&read_ledger[0], text, sizeof (text)) + 2;
+      memmove (read_ledger, read_ledger + 1, (ledger_count - 1) * sizeof (read_ledger[0]));
+      ledger_count--;
+    }
+  if (log)
+    session_log_read (path, offset, limit, is_dir);
+}
+
+/* Restore one _read transcript line into the ledger; the content is the
+   entry's fields as a JSON object text. Returns 0, or -1 for a malformed
+   record the resume then counts as skipped. */
+static int
+ledger_restore (const char *record)
+{
+  cJSON *entry = cJSON_Parse (record);
+  const cJSON *path;
+  const cJSON *offset;
+  const cJSON *limit;
+  const cJSON *dir;
+  char path_text[MAX_PATH];
+  int ok;
+
+  if (entry == NULL)
+    return -1;
+  path = cJSON_GetObjectItemCaseSensitive (entry, "path");
+  offset = cJSON_GetObjectItemCaseSensitive (entry, "offset");
+  limit = cJSON_GetObjectItemCaseSensitive (entry, "limit");
+  dir = cJSON_GetObjectItemCaseSensitive (entry, "dir");
+  ok = copy_json_string (path, path_text, sizeof (path_text)) == 0 && cJSON_IsNumber (offset)
+       && cJSON_IsNumber (limit) && cJSON_IsNumber (dir);
+  if (ok)
+    ledger_append (path_text, (long)offset->valuedouble, (long)limit->valuedouble, dir->valuedouble != 0, 0);
+  cJSON_Delete (entry);
+  return ok ? 0 : -1;
+}
+
+void
+msg_note_read (const char *path, long offset, long limit, int is_dir)
+{
+  ledger_append (path, offset, limit, is_dir, 1);
+}
+
 int
 msg_resume (const char *path)
 {
@@ -277,6 +405,16 @@ msg_resume (const char *path)
               == 0)
             summary_active = context_summary[0] != 0;
         }
+      else if (strcmp (role, "_read") == 0)
+        {
+          char record[2 * MAX_PATH + 128];
+
+          if (copy_json_string (cJSON_GetObjectItemCaseSensitive (item, "content"), record,
+                                sizeof (record))
+              < 0
+              || ledger_restore (record) < 0)
+            skipped++;
+        }
       else
         {
           size_t quoted_length;
@@ -310,6 +448,9 @@ msg_resume (const char *path)
       if (body != NULL)
         print_data_line (body, strlen (body));
     }
+  if (ledger_count != 0)
+    print_formatted ("[session] restored the read ledger: %zu entr%s\n", ledger_count,
+                     ledger_count == 1 ? "y" : "ies");
   return 0;
 }
 
@@ -443,11 +584,21 @@ msg_compact (size_t start, size_t end)
   compaction_count++;
   memmove (messages + start, messages + end, (message_count - end) * sizeof (messages[0]));
   message_count -= end - start;
+  /* The fold is the moment a model loses its bearings, so one user-role
+     line lands in the window right where the folded turns were, pointing
+     it back at the ledger and the pinned state instead of the files it
+     just lost. A failure is ignored: the ledger itself still rides every
+     request, and compaction must never cost the session. */
+  if (ledger_count != 0)
+    (void) msg_add_text ("user", compaction_directive, 0);
   session_rewrite_compacted ();
   /* Same mid-line hazard as the plain drop: compaction can fire right
      after streamed output or a raw log tail. */
   print_line_break ();
   print_formatted ("[context] Compacted %zu message(s) into the running summary.\n", end - start);
+  if (ledger_count != 0)
+    print_formatted ("[context] The read ledger (%zu entr%s) stays pinned across the fold.\n", ledger_count,
+                     ledger_count == 1 ? "y" : "ies");
   return (int) (end - start);
 }
 
@@ -479,6 +630,8 @@ msg_clear (void)
   tasks_clear ();
   summary_active = 0;
   context_summary[0] = 0;
+  ledger_count = 0;
+  ledger_bytes = 0;
 }
 
 int
@@ -505,6 +658,37 @@ msg_append_context (Buffer *buffer)
       if (appended && buffer_append_string (buffer, ",") < 0)
         return -1;
       if (buffer_append (buffer, summary_json, summary_buffer.length) < 0)
+        return -1;
+      appended = 1;
+    }
+  /* The read ledger rides between the summary and the plan: what the file
+     tools already returned this session, as a mechanical fact the model
+     cannot forget and does not have to maintain. */
+  if (ledger_count != 0)
+    {
+      char ledger_json[2 * (MAX_LEDGER_BYTES + 256) + 256];
+      Buffer ledger_buffer = { ledger_json, sizeof (ledger_json), 0 };
+      size_t read_index;
+
+      if (buffer_append_string (&ledger_buffer, "{\"role\":\"system\",\"content\":\"") < 0
+          || append_json_string_body (&ledger_buffer, ledger_header, sizeof (ledger_header) - 1) < 0)
+        return -1;
+      for (read_index = 0; read_index < ledger_count; read_index++)
+        {
+          char text[MAX_PATH + 64];
+
+          if (read_index != 0 && buffer_append_string (&ledger_buffer, ", ") < 0)
+            return -1;
+          format_ledger_entry (&read_ledger[read_index], text, sizeof (text));
+          if (append_json_string_body (&ledger_buffer, text, strlen (text)) < 0)
+            return -1;
+        }
+      if (append_json_string_body (&ledger_buffer, ledger_tail, sizeof (ledger_tail) - 1) < 0
+          || buffer_append_string (&ledger_buffer, "\"}") < 0)
+        return -1;
+      if (appended && buffer_append_string (buffer, ",") < 0)
+        return -1;
+      if (buffer_append (buffer, ledger_json, ledger_buffer.length) < 0)
         return -1;
       appended = 1;
     }

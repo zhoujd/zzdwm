@@ -3,7 +3,12 @@ import subprocess
 import unittest
 
 import test_agent
-from test_agent import ProgressTestRunner, named_tool_response, text_response
+from test_agent import (
+    ProgressTestRunner,
+    named_tool_response,
+    text_response,
+    tool_response,
+)
 
 
 class AITests(unittest.TestCase):
@@ -14,6 +19,8 @@ class AITests(unittest.TestCase):
     run_agent = test_agent.AgentTests.run_agent
     make_workspace = test_agent.AgentTests.make_workspace
     tool_replies = test_agent.AgentTests.tool_replies
+    pinned_ledger = test_agent.AgentTests.pinned_ledger
+    pinned_summary = test_agent.AgentTests.pinned_summary
 
     def test_apply_patch_fixes_broken_c_program(self):
         # Replays a real GLM session end to end: a tab-indented C file with
@@ -219,6 +226,147 @@ class AITests(unittest.TestCase):
         )
         with open(os.path.join(workspace, "notes.md")) as handle:
             self.assertEqual(handle.read(), "introduction line\noutro line\n")
+
+    def test_read_ledger_carries_multi_file_reads_through_compaction(self):
+        # Replays the supervised-run failure shape as one complex task: a
+        # multi-file build fix whose window fills mid-task, firing the
+        # automatic compaction and then pruning the oldest read turns -
+        # the exact moment the real session restarted its exploration.
+        # The ledger keeps every served read pinned into the later
+        # requests, the fold directive points the model back at it, and
+        # the session continues from what it already read to a working
+        # binary. The internal summarize request is served from a canned
+        # reply so the scripted responses stay aligned across the fold.
+        workspace = self.make_workspace(
+            {
+                "Makefile": "app: main.c calc.c util.c\n\tcc -o app main.c calc.c util.c\n",
+                "calc.h": "/* calc.h: integer addition. */\nint add(int a, int b);\n",
+                "calc.c": (
+                    "/* calc.c: integer addition, deliberately broken. */\n"
+                    "#include \"calc.h\"\n"
+                    "\n"
+                    "int\n"
+                    "add(int a, int b)\n"
+                    "{\n"
+                    "\tretrun a + b;\n"
+                    "}\n"
+                ),
+                "util.h": "/* util.h: integer squaring. */\nint square(int value);\n",
+                "util.c": (
+                    "/* util.c: integer squaring. */\n"
+                    "#include \"util.h\"\n"
+                    "\n"
+                    "int\n"
+                    "square(int value)\n"
+                    "{\n"
+                    "\treturn value * value;\n"
+                    "}\n"
+                ),
+                "main.c": (
+                    "/* main.c: demonstrate the math helpers, deliberately\n"
+                    "   missing the util.h include. */\n"
+                    "#include <stdio.h>\n"
+                    "#include \"calc.h\"\n"
+                    "\n"
+                    "int\n"
+                    "main(void)\n"
+                    "{\n"
+                    "\tprintf(\"total: %d\\n\", add(2, 3));\n"
+                    "\tprintf(\"square: %d\\n\", square(3));\n"
+                    "\treturn 0;\n"
+                    "}\n"
+                ),
+            }
+        )
+        fix_calc = (
+            "calc.c\n"
+            "<<<<<<< SEARCH\n"
+            "\tretrun a + b;\n"
+            "=======\n"
+            "\treturn a + b;\n"
+            ">>>>>>> REPLACE\n"
+        )
+        fix_main = (
+            "main.c\n"
+            "<<<<<<< SEARCH\n"
+            "#include \"calc.h\"\n"
+            "=======\n"
+            "#include \"calc.h\"\n"
+            "#include \"util.h\"\n"
+            ">>>>>>> REPLACE\n"
+        )
+        responses = [
+            tool_response("make"),  # both compile errors at once
+            named_tool_response("read_file", {"path": "calc.c"}),
+            named_tool_response("read_file", {"path": "calc.h"}),
+            named_tool_response("read_file", {"path": "main.c"}),
+            named_tool_response("read_file", {"path": "util.c"}),
+            named_tool_response("read_file", {"path": "util.h"}),
+            named_tool_response("read_file", {"path": "Makefile"}),
+            named_tool_response("list_dir", {"path": "."}),
+            named_tool_response("apply_patch", {"patch": fix_calc}),
+            tool_response("make"),  # calc.c fixed; the main.c error remains
+            named_tool_response("apply_patch", {"patch": fix_main}),
+            tool_response("make && ./app"),  # builds and runs, after the fold
+            text_response("done"),
+        ]
+        result, endpoint = self.run_agent(
+            responses,
+            exec_prompt="fix the program so make succeeds and ./app prints the results",
+            full_access=True,
+            workspace=workspace,
+            summarize_response=text_response(
+                "folded: the first build failed with two compile errors; the"
+                " sources have been read and the first fix is applied"
+            ),
+            timeout=60,
+        )
+        # The task landed: the model saw the error, both fixes, and the run.
+        self.assertIn("cc -o app main.c calc.c util.c", result.stdout)
+        self.assertIn("total: 5", result.stdout)
+        self.assertIn("square: 9", result.stdout)
+        run = subprocess.run(
+            [os.path.join(workspace, "app")], capture_output=True, text=True
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout, "total: 5\nsquare: 9\n")
+        # The window filled mid-task: the automatic pass folded the first
+        # turn at the second patch and the plain drops started eating the
+        # read turns after it - calc.c's is already gone from the final
+        # request while main.c's still rides the window, and only one fold
+        # fits inside the rate limit before the session ends, so
+        # requests[-1] is the final chat request.
+        self.assertEqual(result.stdout.count("[context] Compacted"), 1)
+        self.assertIn(
+            "[context] Compacted 2 message(s) into the running summary.", result.stdout
+        )
+        self.assertIn(
+            "[context] The read ledger (7 entries) stays pinned across the fold.",
+            result.stdout,
+        )
+        followup = endpoint.requests[-1]
+        summary = self.pinned_summary(followup)
+        self.assertIsNotNone(summary)
+        self.assertIn("folded: the first build failed", summary["content"])
+        ledger = self.pinned_ledger(followup)
+        self.assertIsNotNone(ledger)
+        self.assertEqual(
+            ledger["content"],
+            "[read this session] calc.c (full), calc.h (full), main.c (full), "
+            "util.c (full), util.h (full), Makefile (full), . (dir). "
+            "Do not read these again; earlier reads are folded into the summary.",
+        )
+        contents = [message.get("content") or "" for message in followup["messages"]]
+        self.assertFalse(any("[file read: calc.c" in content for content in contents))
+        self.assertTrue(any("[file read: main.c" in content for content in contents))
+        # The fold directive rode the window pointing at the ledger.
+        self.assertTrue(
+            any(
+                message.get("role") == "user"
+                and (message.get("content") or "").startswith("SYSTEM NOTICE")
+                for message in followup["messages"]
+            )
+        )
 
 
 if __name__ == "__main__":

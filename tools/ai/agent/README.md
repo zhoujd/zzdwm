@@ -347,6 +347,21 @@ and the summary itself is recorded in the session transcript (role
 `_summary`) so `--continue` resumes the compacted conversation instead of
 the bloat.
 
+A compaction cannot make the model forget what it has already read: every
+successful `read_file` and `list_dir` appends one entry to a read ledger
+(path and range), capped at the newest 48 entries or ~4 KiB, and the
+rendered block rides every later request as a pinned system message after
+the summary — `[read this session] cli.c (full), msg.c (lines 1-210),
+test_agent.py (offset 3000, limit 450). Do not read these again; earlier
+reads are folded into the summary.` It is synthesized per request, never
+stored in the window, so pruning and folding cannot drop it by
+construction; when a fold does fire, one `SYSTEM NOTICE` line joins the
+window pointing the model at the ledger instead of the files it just
+lost. The entries are recorded in the session transcript (role `_read`)
+so `--continue` restores the ledger alongside the summary, and runs that
+never touch the file tools carry no block at all. Terminal commands are
+not tracked — `cat`/`sed` output is the model's own budget to manage.
+
 At each requested command, choose `a` to allow, `e` to edit it, `s` to supply a
 steering instruction without running it, `n` to refuse it, or `f` to allow it
 and enable full access for the rest of the session. With

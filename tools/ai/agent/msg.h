@@ -71,10 +71,18 @@ int msg_compact (size_t start, size_t end);
    automatic compaction attempt waits for the usual quiet rounds. */
 void msg_note_compaction (void);
 
-/* Append the pinned summary, legacy plan, and structured task state as
-   trailing system messages to a request's message array being built
-   into `buffer` (blocks separate themselves with commas as needed).
-   Returns -1 on a buffer error. */
+/* Record one successful read_file or list_dir in the read ledger: the
+   path as the model addressed it, the requested range for a file read,
+   and whether the entry is a directory listing. The dispatcher calls
+   this per served file-tool access, the entry rides the session
+   transcript as a _read line, and the rendered block is pinned into
+   every later request — a mechanical record compaction cannot drop. */
+void msg_note_read (const char *path, long offset, long limit, int is_dir);
+
+/* Append the pinned summary, read ledger, legacy plan, and structured
+   task state as trailing system messages to a request's message array
+   being built into `buffer` (blocks separate themselves with commas as
+   needed). Returns -1 on a buffer error. */
 int msg_append_context (Buffer *buffer);
 
 /* Clear the window and the plan/summary/task state (a fresh

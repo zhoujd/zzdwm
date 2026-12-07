@@ -186,6 +186,29 @@ session_log_tasks (const char *state_json)
   session_write_line (line, buffer.length);
 }
 
+void
+session_log_read (const char *path, long offset, long limit, int is_dir)
+{
+  /* The path escapes once for the record and the record escapes again
+     for the line, so the worst case needs four path lengths. */
+  static char line[4 * MAX_PATH + 160];
+  char record[2 * MAX_PATH + 96];
+  Buffer inner = { record, sizeof (record), 0 };
+  Buffer buffer = { line, sizeof (line), 0 };
+
+  if (replaying || session_save_failed)
+    return;
+  if (buffer_append_formatted (&inner, "{\"path\":") < 0 || append_json_text (&inner, path) < 0
+      || buffer_append_formatted (&inner, ",\"offset\":%ld,\"limit\":%ld,\"dir\":%d}", offset, limit,
+                                  is_dir ? 1 : 0)
+         < 0)
+    return;
+  if (buffer_append_formatted (&buffer, "{\"role\":\"_read\",\"content\":") < 0
+      || append_json_text (&buffer, record) < 0 || buffer_append_string (&buffer, "}") < 0)
+    return;
+  session_write_line (line, buffer.length);
+}
+
 int
 session_log_summary (const char *text)
 {
