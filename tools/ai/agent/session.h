@@ -70,11 +70,11 @@ void session_log_plan (const char *checklist);
 void session_log_tasks (const char *state_json);
 
 /* Append one read-ledger record: {"role":"_read","content":...} where
-   content is the entry's fields (path, offset, limit, dir) as a JSON
-   object text. Replayed in order, so a ledger beyond the cap evicts its
-   oldest on restore just as it did live. Skipped while replaying or
-   after a save failure. */
-void session_log_read (const char *path, long offset, long limit, int is_dir);
+   content is the entry's fields (path, offset, limit, dir, and cmd for
+   a read-shaped terminal command) as a JSON object text. Replayed in
+   order, so a ledger beyond the cap evicts its oldest on restore just
+   as it did live. Skipped while replaying or after a save failure. */
+void session_log_read (const char *path, long offset, long limit, int is_dir, const char *command);
 
 /* Append the CONVERSATION SUMMARY record the compacted transcript
    restarts with: {"role":"_summary","content":...}. Returns 0, or -1

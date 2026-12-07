@@ -187,21 +187,27 @@ session_log_tasks (const char *state_json)
 }
 
 void
-session_log_read (const char *path, long offset, long limit, int is_dir)
+session_log_read (const char *path, long offset, long limit, int is_dir, const char *command)
 {
   /* The path escapes once for the record and the record escapes again
-     for the line, so the worst case needs four path lengths. */
-  static char line[4 * MAX_PATH + 160];
-  char record[2 * MAX_PATH + 96];
+     for the line, so the worst case needs four path lengths; the
+     command field arrives already ledger-truncated. */
+  static char line[4 * MAX_PATH + 320];
+  char record[2 * MAX_PATH + 192];
   Buffer inner = { record, sizeof (record), 0 };
   Buffer buffer = { line, sizeof (line), 0 };
 
   if (replaying || session_save_failed)
     return;
   if (buffer_append_formatted (&inner, "{\"path\":") < 0 || append_json_text (&inner, path) < 0
-      || buffer_append_formatted (&inner, ",\"offset\":%ld,\"limit\":%ld,\"dir\":%d}", offset, limit,
+      || buffer_append_formatted (&inner, ",\"offset\":%ld,\"limit\":%ld,\"dir\":%d", offset, limit,
                                   is_dir ? 1 : 0)
          < 0)
+    return;
+  if (command != NULL && command[0] != 0
+      && (buffer_append_string (&inner, ",\"cmd\":") < 0 || append_json_text (&inner, command) < 0))
+    return;
+  if (buffer_append_string (&inner, "}") < 0)
     return;
   if (buffer_append_formatted (&buffer, "{\"role\":\"_read\",\"content\":") < 0
       || append_json_text (&buffer, record) < 0 || buffer_append_string (&buffer, "}") < 0)

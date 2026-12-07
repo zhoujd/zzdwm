@@ -3186,6 +3186,61 @@ class AgentTests(unittest.TestCase):
         for request in endpoint.requests:
             self.assertIsNone(self.pinned_ledger(request))
 
+    def test_command_reads_join_the_ledger(self):
+        # Exploration runs through sed/grep/cat at least as readily as
+        # through read_file, so a reader-led command pins the files it
+        # named, with the command segment as the entry's shape.
+        workspace = self.make_workspace({"notes.txt": "alpha\nbeta\n"})
+        result, endpoint = self.run_agent(
+            [tool_response("sed -n '1,1p' notes.txt"), text_response("done")],
+            full_access=True,
+            exec_prompt="diagnose",
+            workspace=workspace,
+        )
+        self.assertIn("alpha", result.stdout)
+        self.assertIsNone(self.pinned_ledger(endpoint.requests[0]))
+        ledger = self.pinned_ledger(endpoint.requests[1])
+        self.assertIsNotNone(ledger)
+        self.assertEqual(
+            ledger["content"],
+            "[read this session] notes.txt (cmd: sed -n '1,1p' notes.txt)"
+            ". Do not read these again; earlier reads are folded into the summary.",
+        )
+
+    def test_command_reads_follow_chained_segments(self):
+        # A &&/;/|-chain scans each segment for its own reader word, so
+        # the cd half contributes nothing and the grep half pins its file.
+        workspace = self.make_workspace({"notes.txt": "intro line\n"})
+        chained = f"cd {workspace} && grep -n intro notes.txt"
+        result, endpoint = self.run_agent(
+            [tool_response(chained), text_response("done")],
+            full_access=True,
+            exec_prompt="diagnose",
+            workspace=workspace,
+        )
+        self.assertIn("intro", result.stdout)
+        ledger = self.pinned_ledger(endpoint.requests[1])
+        self.assertIsNotNone(ledger)
+        self.assertIn("notes.txt (cmd: grep -n intro notes.txt)", ledger["content"])
+
+    def test_command_reads_skip_non_reading_commands(self):
+        # Only a reader-led segment notes files: flags, arguments, and
+        # writer-shaped commands never touch the ledger, and a reader
+        # word appearing as an argument of echo pins nothing.
+        workspace = self.make_workspace({"notes.txt": "alpha\n", "out.txt": ""})
+        result, endpoint = self.run_agent(
+            [
+                tool_response("echo cat notes.txt; printf hi > out.txt"),
+                text_response("done"),
+            ],
+            full_access=True,
+            exec_prompt="diagnose",
+            workspace=workspace,
+        )
+        self.assertIn("cat notes.txt", result.stdout)
+        for request in endpoint.requests:
+            self.assertIsNone(self.pinned_ledger(request))
+
     def test_session_replays_the_read_ledger_on_continue(self):
         # The ledger rides the transcript as _read lines, so --continue
         # restores it alongside the folded summary.
@@ -3225,6 +3280,67 @@ class AgentTests(unittest.TestCase):
         self.assertIsNotNone(ledger)
         self.assertIn("notes.txt (full)", ledger["content"])
         self.assertIn("lines.txt (offset 2, limit 2)", ledger["content"])
+
+    def test_session_replays_command_reads_on_continue(self):
+        # A command read rides the transcript with its segment in the
+        # "cmd" field, so --continue restores it in the same rendered
+        # shape it had live: the path plus the command that named it.
+        workspace = self.make_workspace({"notes.txt": "alpha\nbeta\n"})
+        self.run_agent(
+            [tool_response("grep -n alpha notes.txt"), text_response("answer-01")],
+            full_access=True,
+            exec_prompt="diagnose",
+            cwd=workspace,
+            flags=("-S", "session"),
+            timeout=30,
+        )
+        lines = self.read_session(workspace)
+        reads = [line for line in lines if line.get("role") == "_read"]
+        self.assertEqual(len(reads), 1)
+        record = json.loads(reads[0]["content"])
+        self.assertEqual(record["path"], "notes.txt")
+        self.assertEqual(record["dir"], 0)
+        self.assertEqual(record["cmd"], "grep -n alpha notes.txt")
+        result, endpoint = self.run_agent(
+            [text_response("fresh reply")],
+            "turn-02\n\n/exit\n\n",
+            cwd=workspace,
+            flags=("--continue",),
+        )
+        self.assertIn(
+            "[session] restored the read ledger: 1 entry", result.stdout
+        )
+        ledger = self.pinned_ledger(endpoint.requests[0])
+        self.assertIsNotNone(ledger)
+        self.assertEqual(
+            ledger["content"],
+            "[read this session] notes.txt (cmd: grep -n alpha notes.txt)"
+            ". Do not read these again; earlier reads are folded into the summary.",
+        )
+
+    def test_patch_guidance_leads_with_a_worked_example(self):
+        # The apply_patch description opens with a worked example, real
+        # newlines and all: models imitate a shown form far more reliably
+        # than they reconstruct one from prose.
+        result, endpoint = self.run_agent(
+            [text_response("done")],
+            "diagnose\n\n/exit\n\n",
+        )
+        tools = {
+            tool["function"]["name"]: tool["function"]["description"]
+            for tool in endpoint.requests[0]["tools"]
+        }
+        description = tools["apply_patch"]
+        example = (
+            "notes.txt\n"
+            "<<<<<<< SEARCH\n"
+            "intro line\n"
+            "=======\n"
+            "introduction line\n"
+            ">>>>>>> REPLACE\n"
+        )
+        self.assertIn(example, description)
+        self.assertLess(description.index(example), description.index("Copy the SEARCH lines"))
 
     def test_apply_patch_edits_file_after_approval(self):
         workspace = self.make_workspace({"app.txt": "keep\nold line\nkeep too\n"})
@@ -5714,6 +5830,61 @@ class AgentTests(unittest.TestCase):
         for request in endpoint.requests[:2]:
             for message in request["messages"]:
                 self.assertNotIn("SYSTEM NOTICE", message.get("content") or "")
+
+    def test_wrapup_notice_names_a_reading_stall(self):
+        # Endless reading is the drift the wrap-up guard exists for, so
+        # the soft notice names it when no patch has landed: the screen
+        # suffix marks it and the notice carries the stall clause.
+        result, endpoint = self.run_agent(
+            [named_tool_response("list_dir", {"path": "."}) for _ in range(4)],
+            "diagnose\n\n/exit\n\n",
+            tool_rounds="4",
+            extra_env={"AI_WRAPUP_ROUNDS": "2"},
+        )
+        self.assertIn(
+            "[wrap-up notice sent after 2 tool rounds] (no patch applied yet)",
+            result.stdout,
+        )
+        messages = endpoint.requests[2]["messages"]
+        users = [message for message in messages if message["role"] == "user"]
+        self.assertIn("you have already used 2 tool rounds", users[-1]["content"])
+        self.assertIn(
+            "You have not applied a patch yet: if this task calls for "
+            "changes, land the first one now.",
+            users[-1]["content"],
+        )
+
+    def test_wrapup_notice_standard_text_once_a_patch_landed(self):
+        # A landed patch proves the session is not stalled in reading, so
+        # the soft notice stays the generic budget warning.
+        workspace = self.make_workspace({"app.txt": "old\n"})
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "old\n"
+            "=======\n"
+            "new\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("apply_patch", {"patch": patch}),
+                named_tool_response("list_dir", {"path": "."}),
+                named_tool_response("list_dir", {"path": "."}),
+                named_tool_response("list_dir", {"path": "."}),
+            ],
+            full_access=True,
+            exec_prompt="diagnose",
+            tool_rounds="4",
+            extra_env={"AI_WRAPUP_ROUNDS": "2"},
+            workspace=workspace,
+        )
+        self.assertIn("[wrap-up notice sent after 2 tool rounds]", result.stdout)
+        self.assertNotIn("(no patch applied yet)", result.stdout)
+        messages = endpoint.requests[2]["messages"]
+        users = [message for message in messages if message["role"] == "user"]
+        self.assertIn("you have already used 2 tool rounds", users[-1]["content"])
+        self.assertNotIn("You have not applied a patch yet", users[-1]["content"])
 
     # The final-round notice follows the round limit, not the wrapup
     # threshold: any turn that reaches its last allowed round is warned,

@@ -44,14 +44,19 @@ static const char summarize_prompt[] =
     "files touched, commands with their outcomes, and open threads; drop settled detail. "
     "Reply with only the updated summary, plain text.";
 
-/* The read ledger: one entry per successful read_file and list_dir, the
-   mechanical memory of what the file tools already returned. Every pinned
-   channel the model had before - summary, plan, task state - is opt-in;
-   this one is recorded by the dispatcher, so a compacted model re-reads
-   its plan, not its inputs. Compaction cannot touch it by construction:
-   the block is synthesized per request and never stored in messages[]. */
+/* The read ledger: one entry per successful read_file and list_dir, plus
+   the workspace files a read-shaped terminal command named, the
+   mechanical memory of what was already returned. Every pinned channel
+   the model had before - summary, plan, task state - is opt-in; this one
+   is recorded by the dispatcher, so a compacted model re-reads its plan,
+   not its inputs. Compaction cannot touch it by construction: the block
+   is synthesized per request and never stored in messages[]. */
 #define MAX_LEDGER 48
 #define MAX_LEDGER_BYTES 4096
+/* A command entry keeps a truncated copy of the command segment that
+   named the path, rendered as "(cmd: ...)"; ledger-truncated before it
+   is stored or logged so live and restored entries match. */
+#define MAX_LEDGER_CMD 64
 
 typedef struct
 {
@@ -59,6 +64,7 @@ typedef struct
   long offset;
   long limit;
   int is_dir;
+  char command[MAX_LEDGER_CMD];
 } ReadEntry;
 
 static ReadEntry read_ledger[MAX_LEDGER];
@@ -208,7 +214,8 @@ session_rewrite_compacted (void)
     session_log_tasks (tasks_state_json ());
   for (index = 0; index < ledger_count; index++)
     session_log_read (read_ledger[index].path, read_ledger[index].offset, read_ledger[index].limit,
-                      read_ledger[index].is_dir);
+                      read_ledger[index].is_dir,
+                      read_ledger[index].command[0] != 0 ? read_ledger[index].command : NULL);
   for (index = 0; index < message_count; index++)
     if (messages[index].role != ROLE_SYSTEM)
       session_write_line (messages[index].json, messages[index].length);
@@ -265,10 +272,13 @@ msg_add_text (const char *role, const char *content, int system)
 
 /* One ledger entry rendered for the pinned block: the path plus the range
    as the model asked for it (the tool reply already carried what came
-   back). A plain read is "full"; directories list without a range. */
+   back). A plain read is "full"; directories list without a range; a
+   command read shows the command that named the path. */
 static size_t
 format_ledger_entry (const ReadEntry *entry, char *buffer, size_t capacity)
 {
+  if (entry->command[0] != 0)
+    return (size_t) snprintf (buffer, capacity, "%s (cmd: %s)", entry->path, entry->command);
   if (entry->is_dir)
     return (size_t) snprintf (buffer, capacity, "%s (dir)", entry->path);
   if (entry->offset <= 1 && entry->limit == 0)
@@ -284,12 +294,15 @@ format_ledger_entry (const ReadEntry *entry, char *buffer, size_t capacity)
 /* Append one entry, evicting the oldest until both caps hold: the newest
    MAX_LEDGER entries and roughly MAX_LEDGER_BYTES of rendered text. A
    repeat of the immediately previous entry - a retried call, not new
-   information - is skipped. `log` writes the transcript line for live
-   reads; replayed entries restore without logging. */
+   information - is skipped. `command` names a read-shaped terminal
+   segment for a command entry, NULL for a file-tool read. `log` writes
+   the transcript line for live reads; replayed entries restore without
+   logging. */
 static void
-ledger_append (const char *path, long offset, long limit, int is_dir, int log)
+ledger_append (const char *path, long offset, long limit, int is_dir, const char *command, int log)
 {
-  char text[MAX_PATH + 64];
+  char text[MAX_PATH + 96];
+  char stored[MAX_LEDGER_CMD];
 
   if (path[0] == 0 || strlen (path) >= sizeof (read_ledger[0].path))
     return;
@@ -297,18 +310,31 @@ ledger_append (const char *path, long offset, long limit, int is_dir, int log)
     offset = 1;
   if (limit < 0)
     limit = 0;
+  /* Truncate once, before the dedup check and the log line, so a re-run
+     of the same long command matches its stored form and the transcript
+     record round-trips exactly. */
+  if (command != NULL && command[0] != 0)
+    {
+      if (strlen (command) < sizeof (stored))
+        snprintf (stored, sizeof (stored), "%s", command);
+      else
+        snprintf (stored, sizeof (stored), "%.60s...", command);
+    }
+  else
+    stored[0] = 0;
   if (ledger_count != 0)
     {
       const ReadEntry *last = &read_ledger[ledger_count - 1];
 
       if (last->is_dir == is_dir && last->offset == offset && last->limit == limit
-          && strcmp (last->path, path) == 0)
+          && strcmp (last->path, path) == 0 && strcmp (last->command, stored) == 0)
         return;
     }
   strcpy (read_ledger[ledger_count].path, path);
   read_ledger[ledger_count].offset = offset;
   read_ledger[ledger_count].limit = limit;
   read_ledger[ledger_count].is_dir = is_dir;
+  strcpy (read_ledger[ledger_count].command, stored);
   ledger_count++;
   ledger_bytes += format_ledger_entry (&read_ledger[ledger_count - 1], text, sizeof (text)) + 2;
   while (ledger_count > MAX_LEDGER || ledger_bytes > MAX_LEDGER_BYTES)
@@ -318,7 +344,7 @@ ledger_append (const char *path, long offset, long limit, int is_dir, int log)
       ledger_count--;
     }
   if (log)
-    session_log_read (path, offset, limit, is_dir);
+    session_log_read (path, offset, limit, is_dir, stored[0] != 0 ? stored : NULL);
 }
 
 /* Restore one _read transcript line into the ledger; the content is the
@@ -332,7 +358,9 @@ ledger_restore (const char *record)
   const cJSON *offset;
   const cJSON *limit;
   const cJSON *dir;
+  const cJSON *command;
   char path_text[MAX_PATH];
+  char command_text[MAX_LEDGER_CMD];
   int ok;
 
   if (entry == NULL)
@@ -341,10 +369,21 @@ ledger_restore (const char *record)
   offset = cJSON_GetObjectItemCaseSensitive (entry, "offset");
   limit = cJSON_GetObjectItemCaseSensitive (entry, "limit");
   dir = cJSON_GetObjectItemCaseSensitive (entry, "dir");
+  /* "cmd" marks a read-shaped terminal command; its absence is a
+     file-tool read from before the field existed. */
+  command = cJSON_GetObjectItemCaseSensitive (entry, "cmd");
   ok = copy_json_string (path, path_text, sizeof (path_text)) == 0 && cJSON_IsNumber (offset)
        && cJSON_IsNumber (limit) && cJSON_IsNumber (dir);
   if (ok)
-    ledger_append (path_text, (long)offset->valuedouble, (long)limit->valuedouble, dir->valuedouble != 0, 0);
+    {
+      if (command == NULL)
+        command_text[0] = 0;
+      else if (copy_json_string (command, command_text, sizeof (command_text)) != 0)
+        ok = 0;
+    }
+  if (ok)
+    ledger_append (path_text, (long)offset->valuedouble, (long)limit->valuedouble,
+                   dir->valuedouble != 0, command_text[0] != 0 ? command_text : NULL, 0);
   cJSON_Delete (entry);
   return ok ? 0 : -1;
 }
@@ -352,7 +391,13 @@ ledger_restore (const char *record)
 void
 msg_note_read (const char *path, long offset, long limit, int is_dir)
 {
-  ledger_append (path, offset, limit, is_dir, 1);
+  ledger_append (path, offset, limit, is_dir, NULL, 1);
+}
+
+void
+msg_note_cmd_read (const char *path, const char *command)
+{
+  ledger_append (path, 1, 0, 0, command, 1);
 }
 
 int

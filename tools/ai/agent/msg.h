@@ -78,6 +78,10 @@ void msg_note_compaction (void);
    transcript as a _read line, and the rendered block is pinned into
    every later request — a mechanical record compaction cannot drop. */
 void msg_note_read (const char *path, long offset, long limit, int is_dir);
+/* One read-shaped terminal command (sed/grep/cat/head/tail) named
+   `path`; `command` is the command segment that named it, truncated to
+   fit the entry. Same ledger, same pinning, never the output. */
+void msg_note_cmd_read (const char *path, const char *command);
 
 /* Append the pinned summary, read ledger, legacy plan, and structured
    task state as trailing system messages to a request's message array

@@ -233,7 +233,9 @@ defaults. The environment carries the same keys either way:
   message asking it to answer from what it already has, and on the last
   round before the limit it is warned that this response is final — a
   tool call there is wasted, because the conversation stops before its
-  result could be read. Default: 16; `0` disables both notices.
+  result could be read. The wrap-up message names a reading-only stall
+  when no `apply_patch` has landed yet — endless collecting is the exact
+  drift this guard exists for. Default: 16; `0` disables both notices.
 * `AI_THINKING`: `reasoning_effort` sent with every request — `low`,
   `high`, or `max` — to bound how deeply the model thinks. The glm
   endpoint always thinks (it rejects disabling outright), so `low` is the
@@ -359,8 +361,13 @@ construction; when a fold does fire, one `SYSTEM NOTICE` line joins the
 window pointing the model at the ledger instead of the files it just
 lost. The entries are recorded in the session transcript (role `_read`)
 so `--continue` restores the ledger alongside the summary, and runs that
-never touch the file tools carry no block at all. Terminal commands are
-not tracked — `cat`/`sed` output is the model's own budget to manage.
+never touch the file tools carry no block at all. Reads through the
+terminal join the same ledger: each `&&`/`;`/`|`-chained segment whose
+first word is `sed`, `grep`, `cat`, `head`, or `tail` notes the
+workspace files it names, rendered with the segment that read them —
+`notes.txt (cmd: grep -n alpha notes.txt)` — so a compaction cannot cost
+a command-shaped read either. Command output itself is never recorded;
+it is the model's own budget to manage.
 
 At each requested command, choose `a` to allow, `e` to edit it, `s` to supply a
 steering instruction without running it, `n` to refuse it, or `f` to allow it

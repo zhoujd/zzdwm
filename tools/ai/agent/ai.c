@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <termios.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 #include "def.h"
 #include "tool.h"
@@ -51,6 +52,10 @@ static char attachment_storage[MAX_ATTACHMENTS][MAX_PATH];
 static int attachment_count;
 static int max_tool_rounds = DEFAULT_TOOL_ROUNDS;
 static int wrapup_rounds = DEFAULT_WRAPUP_ROUNDS;
+/* Successful apply_patch calls this conversation. The wrap-up notice
+   reads it to name a reading-only stall: rounds spent collecting with
+   nothing landed yet. */
+static int patches_applied;
 /* reasoning_effort value sent with every request, or empty to let the
    model decide. The endpoint accepts low, high, or max; glm models
    always think, so there is no off position. */
@@ -279,6 +284,7 @@ static void
 conversation_reset (void)
 {
   msg_clear ();
+  patches_applied = 0;
   if (msg_add_text ("system", prompt_system (), 1) < 0 || add_workspace_message () < 0
       /* One-shot runs and the task-tool children they spawn learn the mode
          here; interactive conversations never do. */
@@ -459,8 +465,15 @@ build_request (char *request, size_t capacity, size_t *length)
                                      "\"required\":[\"path\"]}}},"
                                      "{\"type\":\"function\",\"function\":{"
                                      "\"name\":\"apply_patch\",\"description\":"
-                                     "\"Edit files with whole-line SEARCH/REPLACE hunks. Provide the file path on its "
-                                     "own line, then blocks of '<<<<<<< SEARCH', the exact existing lines, '=======', "
+                                     "\"Edit files with whole-line SEARCH/REPLACE hunks, for example:\\n"
+                                     "notes.txt\\n"
+                                     "<<<<<<< SEARCH\\n"
+                                     "intro line\\n"
+                                     "=======\\n"
+                                     "introduction line\\n"
+                                     ">>>>>>> REPLACE\\n"
+                                     "Provide the file path on its own line, then blocks of "
+                                     "'<<<<<<< SEARCH', the exact existing lines, '=======', "
                                      "the replacement lines, '>>>>>>> REPLACE'. Copy the SEARCH lines byte for byte, "
                                      "indentation included: a tab is not spaces. SEARCH must match exactly one "
                                      "location; an empty SEARCH block creates a new file; an empty REPLACE block "
@@ -510,7 +523,9 @@ build_request (char *request, size_t capacity, size_t *length)
   if (!cli_no_shell ()
       && buffer_append_string (&buffer, ",{\"type\":\"function\",\"function\":{"
                                         "\"name\":\"run_terminal_command\",\"description\":"
-                                        "\"Execute one shell command on the user's host and return bounded live output.\","
+                                        "\"Execute one shell command on the user's host and return bounded live "
+                                        "output. File reads done with sed, grep, cat, head, or tail join the "
+                                        "[read this session] ledger.\","
                                         "\"parameters\":{\"type\":\"object\",\"properties\":{"
                                         "\"command\":{\"type\":\"string\",\"description\":"
                                         "\"The complete shell command to execute.\"}},"
@@ -854,6 +869,7 @@ handle_apply_patch (ToolCall *call, const char *scope_root, char *steer)
             return -1;
           return 0;
         }
+      patches_applied++;
       print_data_line (tool.status, strlen (tool.status));
       if (toolcall_append_result (call, tool.status) < 0)
         return -1;
@@ -1157,6 +1173,91 @@ handle_task (ToolCall *call, const char *scope_root, char *steer)
   return 0;
 }
 
+/* Read-shaped terminal commands join the ledger through the side door
+   the model actually uses: exploration runs through sed/grep/cat at
+   least as readily as through read_file, and a compaction used to cost
+   those reads just the same. Each &&/;/|-chained segment whose first
+   word is a reader notes the workspace files it names - flags and
+   patterns fall to the stat() check - recording the path and the
+   segment, never the output. */
+static void
+note_command_reads (const char *command, const char *scope_root)
+{
+  static const char *const readers[] = { "sed", "grep", "cat", "head", "tail", NULL };
+  /* Command text can reach MAX_COMMAND; the scanner only needs enough
+     to find the reader word and its paths, and the ledger truncates the
+     segment anyway, so a bounded copy keeps the frame small. */
+  char text[1024];
+  char *segment;
+  char *segments;
+
+  snprintf (text, sizeof (text), "%.1000s", command);
+  for (segment = strtok_r (text, "&;|", &segments); segment != NULL;
+       segment = strtok_r (NULL, "&;|", &segments))
+    {
+      char label[256];
+      char *word;
+      char *words;
+      const char *base;
+      size_t index;
+
+      while (*segment == ' ' || *segment == '\t')
+        segment++;
+      /* The scan below splits the segment in place, so the pristine
+         text is copied first; it is what the ledger entry shows. */
+      snprintf (label, sizeof (label), "%.200s", segment);
+      word = strtok_r (segment, " \t", &words);
+      if (word == NULL)
+        continue;
+      base = strrchr (word, '/');
+      base = base != NULL ? base + 1 : word;
+      for (index = 0; readers[index] != NULL && strcmp (base, readers[index]) != 0; index++)
+        ;
+      if (readers[index] == NULL)
+        continue;
+      while ((word = strtok_r (NULL, " \t", &words)) != NULL)
+        {
+          size_t length = strlen (word);
+          const char *relative;
+          char full[PATH_MAX];
+          struct stat info;
+
+          if (word[0] == '-' || length >= MAX_PATH)
+            continue;
+          /* A sed range often arrives quoted; one surrounding pair is
+             stripped so a quoted path still resolves. */
+          if (length >= 2 && (word[0] == '\'' || word[0] == '"') && word[length - 1] == word[0])
+            {
+              word[length - 1] = 0;
+              word++;
+              length -= 2;
+            }
+          if (length == 0)
+            continue;
+          relative = word;
+          if (word[0] == '/')
+            {
+              size_t root_length = strlen (scope_root);
+
+              if (strncmp (word, scope_root, root_length) != 0 || word[root_length] != '/')
+                continue;
+              relative = word + root_length + 1;
+              snprintf (full, sizeof (full), "%s", word);
+            }
+          else
+            {
+              while (relative[0] == '.' && relative[1] == '/')
+                relative += 2;
+              if (relative[0] == 0)
+                continue;
+              snprintf (full, sizeof (full), "%s/%s", scope_root, relative);
+            }
+          if (stat (full, &info) == 0 && S_ISREG (info.st_mode))
+            msg_note_cmd_read (relative, label);
+        }
+    }
+}
+
 static int
 handle_terminal (ToolCall *call, const char *scope_root, char *steer)
 {
@@ -1166,8 +1267,6 @@ handle_terminal (ToolCall *call, const char *scope_root, char *steer)
   size_t output_length = 0;
   size_t dropped_length = 0;
   char result[MAX_LINE];
-
-  (void) scope_root;
 
   print_labeled_data ("\n[AI requests command]: ", call->command);
   if (cli_no_shell ())
@@ -1207,7 +1306,13 @@ handle_terminal (ToolCall *call, const char *scope_root, char *steer)
         snprintf (result, sizeof (result), "[command timed out after %d seconds] exit status %d. Output:",
                   command_timeout, status);
       else
-        snprintf (result, sizeof (result), "[command completed] exit status %d. Output:", status);
+        {
+          snprintf (result, sizeof (result), "[command completed] exit status %d. Output:", status);
+          /* Reads through the command join the ledger before the reply
+             lands, exactly like the file tools: a compaction triggered
+             by the reply cannot drop the fact of the read. */
+          note_command_reads (call->command, scope_root);
+        }
       if (append_bounded_output (call, result, output, output_length, dropped_length) < 0)
         return -1;
       if (run_post_execution_steer (steer, MAX_COMMAND) < 0)
@@ -1324,7 +1429,10 @@ add_pending_request_steering (void)
    voice, like the steering notices, ask it to land instead: once when a
    turn crosses AI_WRAPUP_ROUNDS, and once on the last round before the
    stop — a tool call there is wasted, because its result arrives after
-   the model's last chance to read it. */
+   the model's last chance to read it. The soft notice appends a stall
+   clause when no patch has landed yet: endless reading is the exact
+   drift this guard exists for, and naming the missing edits moves the
+   model where the generic budget warning did not. */
 static int
 add_wrapup_notice (int round)
 {
@@ -1341,12 +1449,21 @@ add_wrapup_notice (int round)
     }
   else
     {
+      /* A session with no landed patch is stalling, not wrapping up.
+         The clause stays advisory: a genuinely read-only task reads it
+         and carries on. */
+      const char *stall = patches_applied == 0
+                              ? " You have not applied a patch yet: if this task calls for "
+                                "changes, land the first one now."
+                              : "";
+
       snprintf (message, sizeof (message),
                 "SYSTEM NOTICE: you have already used %d tool rounds on this task. Stop collecting "
                 "more information unless a step is genuinely unfinished, and give your final answer "
-                "from what you already have.",
-                round);
-      print_formatted ("[wrap-up notice sent after %d tool rounds]\n", round);
+                "from what you already have.%s",
+                round, stall);
+      print_formatted ("[wrap-up notice sent after %d tool rounds]%s\n", round,
+                       patches_applied == 0 ? " (no patch applied yet)" : "");
     }
   return msg_add_text ("user", message, 0);
 }
