@@ -114,6 +114,9 @@ static int quiet_flag;
 static const char *workspace_directory;
 static const char *model_override;
 static const char *timeout_override;
+/* --think <level>, forwarded verbatim: the backend owns validation, so
+   the TUI does not second-guess the level here. */
+static const char *think_override;
 static int session_continue;
 static const char *session_resume_path;
 /* -S <name>, forwarded verbatim: the backend owns the transcript; the TUI
@@ -234,6 +237,7 @@ usage (FILE *stream)
                    "-l, --load <file>    evaluate a Lisp file at startup (up to 8, in order)\n"
                    "-m, --model <name>   override AI_MODEL for this run\n"
                    "-t, --timeout <sec>  per-command timeout; 0 is unlimited\n"
+                   "--think <level>      override AI_THINKING for this run (off, low, high, or max)\n"
                    "--init-config        write a commented ~/.ai/config template and exit\n"
                    "--clean              remove stored job logs and exit\n"
                    "--help               show this help\n"
@@ -252,10 +256,10 @@ usage (FILE *stream)
                    "Enter                submit\n"
                    "\n"
                    "Environment configures AI_API_URL, AI_MODEL, AI_API_KEY or\n"
-                   "OPENAI_API_KEY, AI_TIMEOUT_SECONDS and AI_COMMAND_TIMEOUT_SECONDS.\n"
-                   "AI_TOOL_ROUNDS is also supported. Set AI_STREAM=0 to buffer responses\n"
-                   "instead of streaming them, AI_LANDLOCK=0 to drop the OS-level workspace\n"
-                   "sandbox, and NO_COLOR to disable styling.\n");
+                   "OPENAI_API_KEY, AI_TIMEOUT_SECONDS, AI_COMMAND_TIMEOUT_SECONDS and\n"
+                   "AI_THINKING. AI_TOOL_ROUNDS is also supported. Set AI_STREAM=0 to\n"
+                   "buffer responses instead of streaming them, AI_LANDLOCK=0 to drop\n"
+                   "the OS-level workspace sandbox, and NO_COLOR to disable styling.\n");
 }
 
 /* Mirror of the backend's rule: the name becomes a filename under .ai/,
@@ -413,6 +417,20 @@ parse_arguments (int argc, char **argv)
               return -1;
             }
           timeout_override = argv[index];
+        }
+      else if (strcmp (argv[index], "--think") == 0)
+        {
+          if (++index >= argc || argv[index][0] == 0)
+            {
+              fprintf (stderr, "error: --think requires a level\n");
+              return -1;
+            }
+          if (think_override != NULL)
+            {
+              fprintf (stderr, "error: --think may only be supplied once\n");
+              return -1;
+            }
+          think_override = argv[index];
         }
       else if (strcmp (argv[index], "--help") == 0)
         {
@@ -1208,7 +1226,7 @@ start_agent (const char *agent_path, int *agent_stdin, int *agent_stdout)
   if (child == 0)
     {
       int index;
-      char *arguments[16 + 2 * MAX_ATTACHMENTS + 2 * MAX_LISP_LOADS];
+      char *arguments[18 + 2 * MAX_ATTACHMENTS + 2 * MAX_LISP_LOADS];
       int count = 0;
 
       dup2 (input_fds[0], STDIN_FILENO);
@@ -1260,6 +1278,11 @@ start_agent (const char *agent_path, int *agent_stdin, int *agent_stdout)
         {
           arguments[count++] = "-t";
           arguments[count++] = (char *)timeout_override;
+        }
+      if (think_override != NULL)
+        {
+          arguments[count++] = "--think";
+          arguments[count++] = (char *)think_override;
         }
       arguments[count++] = NULL;
       execv (agent_path, arguments);

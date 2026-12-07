@@ -32,6 +32,8 @@ int cli_parse_arguments (int argc, char **argv);
    NULL past cli_load_count. */
 const char *cli_workspace_directory (void);
 const char *cli_model_override (void);
+const char *cli_think_override (void);
+const char *cli_thinking_level (const char *level);
 const char *cli_exec_prompt (void);
 int cli_timeout_override (void);
 int cli_no_shell (void);

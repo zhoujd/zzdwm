@@ -37,7 +37,10 @@ Run `tools/ai/agent/ai tui`. It launches the backend in `--ui` mode and
 renders three windows: shared AI/user thoughts, AI command status/output, and
 a keyboard input box. Pass `-C dir` to the TUI to start in a scoped workspace,
 `-f <file>` to preload context into the first prompt, `-l <file>` to evaluate
-a Lisp startup file, `-m <name>` to override `AI_MODEL`, and `--quiet` to
+a Lisp startup file, `-m <name>` to override `AI_MODEL`, `--think <level>` to
+override `AI_THINKING` for the run (`off`, `low`, `high`, or `max`, matched
+case-insensitively, with `off` sent as `reasoning_effort: none` and any other
+value rejected before the first request), and `--quiet` to
 fold command output from the start
 (`/quiet` toggles it at runtime; `F2` still hides the whole command pane).
 Streamed response text paints into the thoughts pane as
@@ -236,12 +239,13 @@ defaults. The environment carries the same keys either way:
   result could be read. The wrap-up message names a reading-only stall
   when no `apply_patch` has landed yet — endless collecting is the exact
   drift this guard exists for. Default: 16; `0` disables both notices.
-* `AI_THINKING`: `reasoning_effort` sent with every request — `low`,
-  `high`, or `max` — to bound how deeply the model thinks. The glm
-  endpoint always thinks (it rejects disabling outright), so `low` is the
-  floor, not an off switch, and an unset value leaves the depth to the
-  model's adaptive choice — labeled `thinking: auto` in the banner.
-  Default: unset.
+* `AI_THINKING`: `reasoning_effort` sent with every request — `off`, `low`,
+  `high`, or `max` — to bound how deeply the model thinks. `off` sends
+  `reasoning_effort: none`, asking the model not to think at all, and an
+  unset value leaves the depth to the model's adaptive choice — labeled
+  `thinking: auto` in the banner. `--think <level>` overrides it for one
+  run; the flag and the variable accept the same four levels, matched
+  case-insensitively. Default: unset.
 * `AI_STREAM`: stream responses token-by-token over SSE instead of buffering
   them. Default: on; set `AI_STREAM=0` to buffer.
 * `AI_LANDLOCK`: enforce OS-level workspace rules (Landlock) on approved

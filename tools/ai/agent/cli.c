@@ -15,6 +15,7 @@
 
 static const char *workspace_directory;
 static const char *model_override;
+static const char *think_override;
 static const char *exec_prompt;
 static int timeout_override = -1;
 static int no_shell;
@@ -53,6 +54,7 @@ usage (FILE *stream)
                    "-l, --load <file>    evaluate a Lisp file at startup (up to 8, in order)\n"
                    "-m, --model <name>   override AI_MODEL for this run\n"
                    "-t, --timeout <sec>  per-command timeout; 0 is unlimited\n"
+                   "--think <level>      override AI_THINKING for this run (off, low, high, or max)\n"
                    "-e, -exec <prompt>   run one non-empty one-shot prompt\n"
                    "--init-config        write a commented ~/.ai/config template and exit\n"
                    "--clean              remove stored job logs and exit\n"
@@ -191,6 +193,69 @@ parse_timeout_flag (int argc, char **argv, int *index)
   return 0;
 }
 
+/* Case-insensitive comparison against a lowercase word, so --think LOW
+   and --think low select the same level. */
+static int
+matches_lowercase (const char *text, const char *word)
+{
+  size_t i;
+
+  for (i = 0; text[i] != 0; i++)
+    {
+      int c = text[i];
+
+      if (c >= 'A' && c <= 'Z')
+        c += 'a' - 'A';
+      if (c != word[i])
+        return 0;
+    }
+  return word[i] == 0;
+}
+
+/* The canonical reasoning_effort for a --think level or an AI_THINKING
+   value: off becomes none, the spelling the endpoint requires, while
+   low, high, and max keep their names. NULL marks a rejected level, so
+   the flag and the environment accept the same four spellings. */
+const char *
+cli_thinking_level (const char *level)
+{
+  if (matches_lowercase (level, "off"))
+    return "none";
+  if (matches_lowercase (level, "low"))
+    return "low";
+  if (matches_lowercase (level, "high"))
+    return "high";
+  if (matches_lowercase (level, "max"))
+    return "max";
+  return NULL;
+}
+
+/* --think overrides AI_THINKING for this run. */
+static int
+parse_think_flag (int argc, char **argv, int *index)
+{
+  const char *level;
+
+  if (++*index >= argc || argv[*index][0] == 0)
+    {
+      fprintf (stderr, "error: --think requires a level\n");
+      return -1;
+    }
+  if (think_override != NULL)
+    {
+      fprintf (stderr, "error: --think may only be supplied once\n");
+      return -1;
+    }
+  level = cli_thinking_level (argv[*index]);
+  if (level == NULL)
+    {
+      fprintf (stderr, "error: --think must be off, low, high, or max\n");
+      return -1;
+    }
+  think_override = level;
+  return 0;
+}
+
 /* -C scopes the run to one directory. */
 static int
 parse_cwd_flag (int argc, char **argv, int *index)
@@ -316,6 +381,11 @@ cli_parse_arguments (int argc, char **argv)
           if (parse_timeout_flag (argc, argv, &index) < 0)
             return -1;
         }
+      else if (strcmp (argv[index], "--think") == 0)
+        {
+          if (parse_think_flag (argc, argv, &index) < 0)
+            return -1;
+        }
       else if (strcmp (argv[index], "-C") == 0 || strcmp (argv[index], "--cwd") == 0)
         {
           if (parse_cwd_flag (argc, argv, &index) < 0)
@@ -376,6 +446,12 @@ const char *
 cli_model_override (void)
 {
   return model_override;
+}
+
+const char *
+cli_think_override (void)
+{
+  return think_override;
 }
 
 const char *

@@ -4952,6 +4952,51 @@ class AgentTests(unittest.TestCase):
             time.sleep(0.2)
         self.assertTrue(found, f"timeout banner not shown in TUI:\n{output}")
 
+    def test_tui_think_flag_is_forwarded(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI --think forwarding")
+        endpoint = Endpoint([text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-think-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "2",
+                "AI_COMMAND_TIMEOUT_SECONDS": "600",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "120", "-y", "30",
+                "-n", server, TUI_EXECUTABLE, "tui", "--think", "high",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        found = False
+        output = ""
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            output = subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout
+            if "thinking: high" in output:
+                found = True
+                break
+            time.sleep(0.2)
+        self.assertTrue(found, f"thinking banner not shown in TUI:\n{output}")
+
     def test_tui_load_flag_is_forwarded(self):
         if shutil.which("tmux") is None:
             self.skipTest("tmux is required for TUI --load forwarding")
@@ -5822,6 +5867,67 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(process.returncode, 2)
         self.assertIn("AI_THINKING is invalid", process.stdout + process.stderr)
 
+    def test_think_flag_supplies_effort(self):
+        process, endpoint = self.run_agent_raw(
+            [text_response("done")],
+            ["--think", "high"],
+            input=b"diagnose\n\n/exit\n\n",
+        )
+        self.assertIn(b"thinking: high", process.stdout)
+        self.assertEqual(endpoint.requests[0]["reasoning_effort"], "high")
+
+    def test_think_flag_wins_over_environment(self):
+        endpoint = Endpoint([text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        process = subprocess.run(
+            [EXECUTABLE, "--think", "high"],
+            input="diagnose\n\n/exit\n\n",
+            text=True,
+            capture_output=True,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "2",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "AI_THINKING": "low",
+                "PATH": os.environ["PATH"],
+            },
+            timeout=10,
+            check=True,
+        )
+        self.assertIn("thinking: high", process.stdout)
+        self.assertEqual(endpoint.requests[0]["reasoning_effort"], "high")
+
+    def test_think_flag_rejects_invalid_values(self):
+        invalid = (
+            ["--think", "medium", "-e", "x"],
+            ["--think", "none", "-e", "x"],
+            ["--think", "sideways", "-e", "x"],
+            ["--think", "", "-e", "x"],
+            # A trailing --think has no value to read at all.
+            ["-e", "x", "--think"],
+        )
+        for args in invalid:
+            with self.subTest(args=args):
+                process = subprocess.run(
+                    [EXECUTABLE, *args],
+                    input="",
+                    text=True,
+                    capture_output=True,
+                    env={"PATH": os.environ["PATH"]},
+                    timeout=5,
+                )
+                self.assertEqual(process.returncode, 2)
+
+    def test_thinking_effort_environment_is_case_insensitive(self):
+        result, endpoint = self.run_agent(
+            [text_response("done")],
+            "diagnose\n\n/exit\n\n",
+            extra_env={"AI_THINKING": "HIGH"},
+        )
+        self.assertIn("thinking: high", result.stdout)
+        self.assertEqual(endpoint.requests[0]["reasoning_effort"], "high")
+
     def test_invalid_wrapup_rounds_is_rejected(self):
         process = subprocess.run(
             [EXECUTABLE],
@@ -5986,6 +6092,43 @@ class AgentTests(unittest.TestCase):
         result, endpoint = self.run_config_agent(home)
         self.assertIn("thinking: high", result.stdout)
         self.assertEqual(endpoint.requests[0]["reasoning_effort"], "high")
+
+    def test_think_flag_wins_over_config_file(self):
+        home = self.make_home("AI_THINKING=low\n")
+        endpoint = Endpoint([text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        process = subprocess.run(
+            [EXECUTABLE, "--think", "high"],
+            input="diagnose\n\n/exit\n\n",
+            text=True,
+            capture_output=True,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "2",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "HOME": home,
+                "PATH": os.environ["PATH"],
+            },
+            timeout=10,
+            check=True,
+        )
+        self.assertIn("thinking: high", process.stdout)
+        self.assertEqual(endpoint.requests[0]["reasoning_effort"], "high")
+
+    def test_think_flag_off_maps_to_none(self):
+        # off is the one value that changes on the wire: the endpoint
+        # expects reasoning_effort "none", whatever case the user typed.
+        for level in ("off", "OFF", "Off"):
+            with self.subTest(level=level):
+                process, endpoint = self.run_agent_raw(
+                    [text_response("done")],
+                    ["--think", level],
+                    input=b"diagnose\n\n/exit\n\n",
+                )
+                self.assertEqual(process.returncode, 0)
+                self.assertIn(b"thinking: none", process.stdout)
+                self.assertEqual(endpoint.requests[0]["reasoning_effort"], "none")
 
     def test_config_file_duplicate_key_last_wins(self):
         home = self.make_home("AI_MODEL=first\nAI_MODEL=second\n")

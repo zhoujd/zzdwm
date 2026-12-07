@@ -57,8 +57,9 @@ static int wrapup_rounds = DEFAULT_WRAPUP_ROUNDS;
    nothing landed yet. */
 static int patches_applied;
 /* reasoning_effort value sent with every request, or empty to let the
-   model decide. The endpoint accepts low, high, or max; glm models
-   always think, so there is no off position. */
+   model decide. The level is off, low, high, or max, taken from
+   AI_THINKING or --think and matched case-insensitively; off is stored
+   as none, which asks the model not to think at all. */
 static char thinking_effort[8];
 static int streaming_enabled = 1;
 static int landlock_enabled = 1;
@@ -399,16 +400,19 @@ configure_environment (void)
       wrapup_rounds = (int)rounds;
     }
   value = config_value ("AI_THINKING");
-  if (value != NULL && value[0] != 0)
+  if (value != NULL && value[0] != 0 && cli_think_override () == NULL)
     {
-      if (strlen (value) >= sizeof (thinking_effort)
-          || (strcmp (value, "low") != 0 && strcmp (value, "high") != 0 && strcmp (value, "max") != 0))
+      const char *level = cli_thinking_level (value);
+
+      if (level == NULL)
         {
-          print_formatted ("error: AI_THINKING is invalid (low, high, or max)\n");
+          print_formatted ("error: AI_THINKING is invalid (off, low, high, or max)\n");
           return -1;
         }
-      strcpy (thinking_effort, value);
+      strcpy (thinking_effort, level);
     }
+  if (cli_think_override () != NULL)
+    strcpy (thinking_effort, cli_think_override ());
   value = config_value ("AI_STREAM");
   if (value != NULL)
     streaming_enabled = strcmp (value, "0") != 0;
