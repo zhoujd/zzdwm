@@ -3175,6 +3175,42 @@ class AgentTests(unittest.TestCase):
         self.assertIn("file-59.txt (full)", ledger["content"])
         self.assertNotIn("file-11.txt", ledger["content"])
 
+    def test_ledger_cap_evicts_before_appending(self):
+        # A full ledger must make room before it stores the next entry:
+        # appending at read_ledger[MAX_LEDGER] first wrote one entry past
+        # the array, over whatever .bss follows it. A supervised run
+        # caught it as "compacted ×1145128275" - path bytes sitting in
+        # the compaction counter - so the usage line's compaction count
+        # must match the compactions the run itself printed.
+        workspace = self.make_workspace(
+            {f"file-{index:02d}.txt": "x\n" for index in range(60)}
+        )
+        responses = [
+            reads_response(range(start, min(start + 8, 60)))
+            for start in range(0, 60, 8)
+        ]
+        responses.append(text_response("done"))
+        result, endpoint = self.run_agent(
+            responses,
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+            summarize_response=text_response("folded the early reads"),
+            timeout=30,
+        )
+        self.assertIn("done", result.stdout)
+        folded = result.stdout.count("[context] Compacted")
+        self.assertGreaterEqual(folded, 1)
+        usage = [
+            line
+            for line in result.stdout.splitlines()
+            if line.startswith("[usage]")
+        ]
+        self.assertEqual(len(usage), 1)
+        tail = usage[0].split("compacted", 1)[1] if "compacted" in usage[0] else ""
+        digits = "".join(character for character in tail if character.isdigit())
+        self.assertNotEqual(digits, "")
+        self.assertEqual(int(digits), folded)
+
     def test_read_ledger_stays_absent_without_file_reads(self):
         # A chat-shaped run pays no ledger overhead: no block in any
         # request, even after a terminal command and its approval round

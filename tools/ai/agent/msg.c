@@ -330,6 +330,16 @@ ledger_append (const char *path, long offset, long limit, int is_dir, const char
           && strcmp (last->path, path) == 0 && strcmp (last->command, stored) == 0)
         return;
     }
+  /* Make room before the write, the same order msg_add keeps for
+     messages: a full ledger storing its next entry at
+     read_ledger[MAX_LEDGER] writes one entry past the array, over
+     whatever .bss follows it. */
+  if (ledger_count == MAX_LEDGER)
+    {
+      ledger_bytes -= format_ledger_entry (&read_ledger[0], text, sizeof (text)) + 2;
+      memmove (read_ledger, read_ledger + 1, (MAX_LEDGER - 1) * sizeof (read_ledger[0]));
+      ledger_count--;
+    }
   strcpy (read_ledger[ledger_count].path, path);
   read_ledger[ledger_count].offset = offset;
   read_ledger[ledger_count].limit = limit;
