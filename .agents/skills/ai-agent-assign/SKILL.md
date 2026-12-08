@@ -1,0 +1,117 @@
+---
+name: ai-agent-assign
+description: Assign a TODO brief or implementation task to the supervised ai agent as a one-shot full-access run, monitor it, review and steer the result through --continue, then land it. Use when delegating coding work to the local ai agent or supervising a monitored agent run.
+---
+
+# AI Agent Assignment
+
+## Overview
+
+Delegate real implementation work to the agent binary itself: a one-shot
+full-access run implements a TODO brief in the working tree, a maintainer
+review follows, and a `--continue` steering round closes the review
+findings before the change lands. The maintainer (this session) owns the
+publish chain; the agent never commits or runs build.sh.
+
+## Pre-flight
+
+1. Pick the TODO brief under `tools/ai/agent/TODO/`. Verify its evidence
+   against the source before assigning — a brief built on stale line
+   numbers wastes the run. Leave genuine design decisions out of the
+   brief: discovering them is the point of delegating.
+2. Confirm the endpoint without printing values:
+   `grep -o "^AI_[A-Z_]*" ~/.ai/config` or the `AI_*` environment.
+3. Record the baseline: `git log --oneline -1`, clean `git status --short`,
+   date. The final diff must contain exactly the intended files.
+
+## Launch
+
+Run the published binary in the background, session-named for later
+steering, logging outside the repository:
+
+```sh
+/data/zach/zzdwm/libexec/ai/ai -C /data/zach/zzdwm -S <session> \
+  --full-access -e "<task>" > /tmp/<session>-run.log 2>&1
+```
+
+Task prompt shape — the brief carries the design, the conventions block
+carries the guardrails, and nothing mentions pacing (the system prompt
+owns that):
+
+```
+Implement tools/ai/agent/TODO/<brief>.md in this repository.
+
+Read the brief first: <one line on what it contains>.
+
+Conventions:
+- <language and style conventions matching the target files>
+- Do not commit, tag, or push. Do not run build.sh. Leave all changes
+  in the working tree for maintainer review.
+- Build and run the full agent suite until green:
+  make -C tools/ai/agent test
+- When done, set the brief's Status line to done with a summary.
+- Never print or write the API key or endpoint credentials.
+```
+
+## Monitoring
+
+- Poll passively at long intervals: `tail /tmp/<session>-run.log`,
+  `git diff --stat`, and the transcript line count at
+  `.ai/<session>.jsonl`. Keep the machine quiet while its suite runs —
+  no builds, no extra tmux (the TUI deadline tests flake under load).
+- Pacing metrics from the transcript: count assistant `tool_calls` and
+  find the first `apply_patch` index. Healthy is the first patch within
+  ~10 tool calls and small sequenced diffs; pathology is dozens of
+  read-only calls before any patch. Compaction rewrites the transcript
+  with pinned reads at the head — metrics are per active window.
+- Do not intervene on recoverable stumbles. Observed self-corrections:
+  stopping a silent suite job and re-running it timeout-wrapped,
+  switching from `job_status` polling (one model round per poll) to
+  sleep and ps-liveness waits, diagnosing failed SEARCH hunks with od.
+  Intervene only for real damage: a git commit (reset it), build.sh, or
+  scope escape.
+- The full suite needs ~25 minutes; the agent's `timeout 1800` jobs fit.
+
+## Review and steering
+
+1. Gate the work yourself: `./tools/ai/agent/build.sh -p` (the musl
+   -Werror gate catches what local gcc does not), `python3
+   tools/ai/agent/test/test_lisp.py`, and read the suite evidence in
+   the job logs under `~/.ai/jobs/` — the OK line, not the exit code
+   alone.
+2. Review the full diff. Design decisions the agent made (behavior
+   widenings, accepted residuals) belong in the brief; an unstated one
+   is a review finding, not necessarily a code bug.
+3. Steer with a second one-shot round on the resumed session:
+
+```sh
+/data/zach/zzdwm/libexec/ai/ai -C /data/zach/zzdwm -S <session> \
+  --continue --full-access -e "<review findings>" \
+  > /tmp/<session>-review.log 2>&1
+```
+
+   Give concrete findings that require a decision, a documented choice,
+   or a pinning test — not vague directives. Expect re-verification,
+   possibly of the whole suite: resumed sessions cannot see prior job
+   records, and the agent prefers fresh proof over transcript memory.
+
+## Landing
+
+1. Move the brief to the Done paragraph of
+   `tools/ai/agent/TODO/roadmap.md`, matching the entry style there.
+2. Commit the sources with the `AI: ` subject prefix, no attribution
+   lines. Then publish following the ai-agent-test skill: rerun
+   `build.sh -p` after the source commit so `version.h` stamps it,
+   verify static/stack/relro and the `--version` stamp, `cp
+   tools/ai/agent/ai libexec/ai/ai`, commit `Update libexec/ai/ai`,
+   `git diff --check`, push.
+
+## Guardrails
+
+- Run logs and scratch files stay in /tmp; never write live-run output
+  into repository files.
+- One suite at a time; never overlap the agent's suite with your own
+  builds or tests.
+- The agent runs full-access and could commit or run build.sh despite
+  the conventions — watch for both while monitoring and reset if it
+  happens.
