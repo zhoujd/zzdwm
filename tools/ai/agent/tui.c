@@ -1113,6 +1113,12 @@ display_agent_line (const char *line)
       set_pane_status (PANE_THOUGHTS, 0);
       return;
     }
+  /* The queue acknowledgment would land as the last thoughts row, reading
+     as part of the command status window below, and it only repeats the
+     [You] echo the TUI already wrote for the same submission. The dropped
+     variant is not swallowed: it reports a lost direction. */
+  if (strncmp (line, "[live steering queued]", 22) == 0)
+    return;
   if (is_agent_prompt (line) || hint != NULL)
     {
       if (hint != NULL)

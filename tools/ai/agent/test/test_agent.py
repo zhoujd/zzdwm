@@ -8110,6 +8110,12 @@ class AgentTests(unittest.TestCase):
             output.index("tail-after-silence"),
             f"steering echo below the resumed stream:\n{output}",
         )
+        # The request ends with the tail: the backend's queue acknowledgment
+        # would have printed by now, and it must not reach either pane — the
+        # [You] echo above is the TUI's record of the same submission.
+        time.sleep(1.0)
+        output = self.capture_tui(server)
+        self.assertNotIn("[live steering queued", output)
 
     def landlock_ready(self, result):
         if "landlock rules + lexical path filter" not in result.stdout:

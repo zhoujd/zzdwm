@@ -468,7 +468,9 @@ Use one line per steering line and a blank line to queue the completed
 direction. Steering typed during a request is sent before the next request;
 steering typed during a command is sent with the command result before the next
 request. Live steering cannot alter a request already submitted, but it can
-guide the next turn.
+guide the next turn. The `[live steering queued]` acknowledgment the terminal
+prints for each queued direction is not shown in the TUI, whose `[You]` entry
+in the thoughts pane already records the submission.
 
 A lone `ESC` while a request or command runs is the interrupt gesture: the
 running turn unwinds with a `[request interrupted]` notice and the session
