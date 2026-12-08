@@ -21,16 +21,22 @@ Evidence (source audit, 2026-12-08):
 
 ## Proposals
 
-1. Treat length == capacity - 1 as failure (truncation): report the
-  error and fall back to searching "ai" on PATH. Also replace the
-   strcpy with a bounds check that at least four bytes of room remain
-   after the last '/' before copying "ai".
+1. Treat length == capacity - 1 as failure (readlink cannot
+   distinguish an exact fit from truncation, so a target that long is
+   rejected): the resolver returns NULL and tui_main reports through
+   its existing clean-error site — the "unable to locate the ai
+   executable" exit 1. No PATH fallback: execv does not search PATH,
+   and a PATH hit could pair this TUI with a stale or different
+   backend when the sibling resolution exists to keep the pair in
+   lockstep; a path past the buffer is pathological anyway.
+2. Replace the strcpy with a bounds check that at least four bytes of
+   room remain after the last '/' before copying "ai".
 
 ## Tests
 
 - Parameterize the resolver on the link path so it is testable, then
   point it at a symlink whose target is exactly capacity - 1 bytes
-  ending in '/': assert a clean failure, no write past the buffer
-  (canary byte), and no fallback crash.
+  ending in '/': assert a clean failure and no write past the buffer
+  (canary byte).
 - Normal case: target /some/dir/tui resolves to /some/dir/ai with the
   directory prefix preserved.
