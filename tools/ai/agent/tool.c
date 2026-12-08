@@ -16,6 +16,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #include "tool.h"
 
@@ -497,19 +498,74 @@ load_patchable_file (const char *resolved, char *content, size_t capacity, int *
 static int
 save_patched_file (const char *resolved, const char *content)
 {
+  char temp[PATH_MAX + 32];
+  struct stat info;
   FILE *file;
   size_t length = strlen (content);
+  int fd;
+  int saved_errno;
 
-  file = fopen (resolved, "wb");
+  /* Write the new content to a sibling temporary file (same directory,
+     so the final rename cannot cross a filesystem boundary), push the
+     bytes to disk, then swap the file into place. The rename is atomic:
+     a crash, a full disk, or a kill mid-write leaves the original file
+     byte-for-byte intact instead of truncated or partial, and readers
+     see either the old content or the new one, never a mix. */
+  snprintf (temp, sizeof (temp), "%s.tmp.%ld", resolved, (long) getpid ());
+  file = fopen (temp, "wb");
   if (file == NULL)
     return -1;
   if (fwrite (content, 1, length, file) != length || fflush (file) != 0)
     {
+      saved_errno = errno != 0 ? errno : EIO;
       fclose (file);
-      errno = EIO;
+      unlink (temp);
+      errno = saved_errno;
       return -1;
     }
-  return fclose (file) == 0 ? 0 : -1;
+  fd = fileno (file);
+  if (fd < 0)
+    {
+      saved_errno = errno;
+      fclose (file);
+      unlink (temp);
+      errno = saved_errno;
+      return -1;
+    }
+  /* The rename replaces the directory entry, so it would otherwise
+     give the target the fresh file's default mode; copy the mode the
+     original had. New files keep the default mode. */
+  if (stat (resolved, &info) == 0 && fchmod (fd, info.st_mode & 07777) != 0)
+    {
+      saved_errno = errno;
+      fclose (file);
+      unlink (temp);
+      errno = saved_errno;
+      return -1;
+    }
+  if (fsync (fd) != 0)
+    {
+      saved_errno = errno;
+      fclose (file);
+      unlink (temp);
+      errno = saved_errno;
+      return -1;
+    }
+  if (fclose (file) != 0)
+    {
+      saved_errno = errno;
+      unlink (temp);
+      errno = saved_errno;
+      return -1;
+    }
+  if (rename (temp, resolved) != 0)
+    {
+      saved_errno = errno;
+      unlink (temp);
+      errno = saved_errno;
+      return -1;
+    }
+  return 0;
 }
 
 /* Copy source into destination, marking a cut with "..." when it does not

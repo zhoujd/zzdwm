@@ -1,6 +1,27 @@
 # Add Atomic Patched File Saves
 
-Status: open
+Status: done (2026-12-08) — implemented proposal 1 (temp file + fsync + rename) in `save_patched_file`; tests `test_apply_patch_atomic_save_of_shrinking_file` and `test_apply_patch_atomic_save_failure_keeps_original` cover the shrink case (no temp leftovers) and the read-only-directory failure case (original file byte-for-byte unchanged, skipped as root); maintainer-review decisions are recorded under "Review decisions".
+
+## Review decisions (2026-12-08 maintainer review)
+
+- Read-only targets are replaceable, by design: rename() needs write
+  permission on the target's directory, not on the file, so an
+  existing 0444 file in a writable directory is now patchable where
+  the old fopen (resolved, "wb") in-place write failed with EACCES
+  (non-root). The widening is intended — apply_patch approval is the
+  real guard, and a read-only bit on a file inside a writable
+  directory was never a boundary, because directory write permission
+  already allowed unlink-and-recreate. Pinned by
+  test_apply_patch_replaces_read_only_file_in_writable_dir, which
+  patches a 0444 file in a writable directory and asserts the patched
+  content landed with the mode still 0444 (save_patched_file fchmods
+  the temp file to the original's mode before renaming).
+- Accepted residual: a hard kill between temp-file creation and
+  rename leaves a .tmp.<pid> sibling that the unlink-on-failure
+  paths cannot cover (the process is gone) and the model will see it
+  in list_dir. No clean fix exists — an opportunistic sweeper could
+  unlink another live process's in-flight temp file — so the rare
+  leftover is accepted.
 
 Goal:
 
@@ -43,3 +64,5 @@ Evidence (source audit, 2026-12-08):
 - Force a failure (make the target directory read-only, skipping
   when tests run as root) and assert the original file is
   byte-for-byte unchanged after the failed patch.
+- Patch an existing read-only (0444) file in a writable directory and
+  assert the new content landed with the mode preserved.

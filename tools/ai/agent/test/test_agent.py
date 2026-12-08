@@ -3665,6 +3665,98 @@ class AgentTests(unittest.TestCase):
         with open(os.path.join(workspace, "app.txt")) as handle:
             self.assertEqual(handle.read(), "keep\nALPHA\nBETA\nkeep too\n")
 
+    def test_apply_patch_atomic_save_of_shrinking_file(self):
+        # A patch whose result is shorter than the original must still land
+        # whole: the temp-file plus rename path leaves neither partial
+        # content nor a leftover .tmp.<pid> sibling behind.
+        workspace = self.make_workspace(
+            {"app.txt": "keep\nlong line one\nlong line two\nkeep too\n"}
+        )
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "long line one\n"
+            "long line two\n"
+            "=======\n"
+            "short\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn(
+            "[patch applied: 1 hunk, +1 -2 lines] to app.txt", replies[0]["content"]
+        )
+        with open(os.path.join(workspace, "app.txt")) as handle:
+            self.assertEqual(handle.read(), "keep\nshort\nkeep too\n")
+        self.assertEqual(
+            [name for name in os.listdir(workspace) if ".tmp." in name], []
+        )
+
+    def test_apply_patch_atomic_save_failure_keeps_original(self):
+        # When the save cannot even create its temp file (here: a read-only
+        # directory), the original bytes must survive byte for byte.
+        if os.geteuid() == 0:
+            self.skipTest("root bypasses directory permissions")
+        workspace = self.make_workspace({"locked/app.txt": "alpha\nbeta\n"})
+        locked = os.path.join(workspace, "locked")
+        os.chmod(locked, 0o500)
+        self.addCleanup(os.chmod, locked, 0o700)
+        patch = (
+            "locked/app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "alpha\n"
+            "=======\n"
+            "ALPHA\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn("Error: cannot write", replies[0]["content"])
+        with open(os.path.join(locked, "app.txt")) as handle:
+            self.assertEqual(handle.read(), "alpha\nbeta\n")
+        self.assertEqual(os.listdir(locked), ["app.txt"])
+
+    def test_apply_patch_replaces_read_only_file_in_writable_dir(self):
+        # rename() only needs write permission on the directory, so the
+        # atomic save replaces an existing read-only (0444) target in a
+        # writable directory. Intended widening: patch approval is the
+        # real guard, and the original mode must survive the rename.
+        workspace = self.make_workspace({"app.txt": "alpha\nbeta\n"})
+        target = os.path.join(workspace, "app.txt")
+        os.chmod(target, 0o444)
+        self.addCleanup(os.chmod, target, 0o644)
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "alpha\n"
+            "=======\n"
+            "ALPHA\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn(
+            "[patch applied: 1 hunk, +1 -1 lines] to app.txt", replies[0]["content"]
+        )
+        with open(target) as handle:
+            self.assertEqual(handle.read(), "ALPHA\nbeta\n")
+        self.assertEqual(os.stat(target).st_mode & 0o777, 0o444)
+        self.assertEqual(
+            [name for name in os.listdir(workspace) if ".tmp." in name], []
+        )
+
     def test_apply_patch_reports_missing_search_text(self):
         workspace = self.make_workspace({"app.txt": "alpha\nbeta\n"})
         patch = (

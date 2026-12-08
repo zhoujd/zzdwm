@@ -10,12 +10,9 @@ compaction; default 128 rounds.
 
 ## Tier 1 — high value, small diffs
 
-Proposed: add-atomic-patched-file-saves.md (write a sibling temp
-file, fsync, then rename over the target — a crash mid-patch can no
-longer truncate the file apply_patch was editing);
-harden-tui-exec-path.md (a /proc/self/exe readlink that fills the
-buffer becomes a clean error and PATH fallback instead of a two-byte
-overflow / misresolved exec path).
+Proposed: harden-tui-exec-path.md (a /proc/self/exe readlink that
+fills the buffer becomes a clean error and PATH fallback instead of a
+two-byte overflow / misresolved exec path).
 
 Done: add-named-sessions.md (`-S, --session <name>` writes
 `<workspace>/.ai/<name>.jsonl`; the default is ephemeral — no transcript
@@ -85,7 +82,16 @@ name, mtime, size, line count — and `--prune <days>` (bare `30` or
 /dev/tty; the verbs stand alone, excluding each other, `-S`,
 `--continue`, and `--resume`, and dispatch from `ai tui` before any
 screen or backend exists, with the workspace entered so `.ai` resolves
-under `-C`; the cleanup add-named-sessions.md deferred).
+under `-C`; the cleanup add-named-sessions.md deferred);
+add-atomic-patched-file-saves.md (save_patched_file writes a
+sibling .tmp.<pid> file, fchmods it to the original's mode, fsyncs,
+and renames it over the target, unlinking the temp on every failure
+path — a crash or disk-full mid-patch can no longer truncate the file
+apply_patch was editing; rename needing only directory write makes a
+0444 target in a writable directory patchable, an intended widening
+pinned by a test, and a hard-kill .tmp leftover is the accepted
+residual; implemented by a supervised one-shot session, reviewed and
+steered through --continue).
 
 ## Tier 2 — bigger bets
 
