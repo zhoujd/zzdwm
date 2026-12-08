@@ -3,16 +3,19 @@
 Proposals for the next features. Grounded in the current set: tools =
 `terminal` + `read_file`/`list_dir`/`apply_patch` + `task_state` +
 `start_job`/`job_status`/`stop_job` + `task`; flags `-C`, `--full-access`,
-`--no-shell`, `--ui`, `-f` (up to 8), `-m`, `-e`, `-t`; skills support;
-sessions with `-S` (ephemeral default) and `--continue`/`--resume`;
-MAX_MESSAGES 24 with automatic
+`--no-shell`, `--ui`, `-f` (up to 8), `-m`, `-e`, `-t`, `--think`; skills support;
+sessions with `-S` (ephemeral default), `--continue`/`--resume`, and
+`--list`/`--prune`; MAX_MESSAGES 24 with automatic
 compaction; default 128 rounds.
 
 ## Tier 1 — high value, small diffs
 
-Proposed: add-session-listing.md
-(`--list` prints every session newest first, `--prune <days>` removes
-stale ones after a y/n — the cleanup add-named-sessions.md deferred).
+Proposed: add-atomic-patched-file-saves.md (write a sibling temp
+file, fsync, then rename over the target — a crash mid-patch can no
+longer truncate the file apply_patch was editing);
+harden-tui-exec-path.md (a /proc/self/exe readlink that fills the
+buffer becomes a clean error and PATH fallback instead of a two-byte
+overflow / misresolved exec path).
 
 Done: add-named-sessions.md (`-S, --session <name>` writes
 `<workspace>/.ai/<name>.jsonl`; the default is ephemeral — no transcript
@@ -67,7 +70,22 @@ still apply as content); keep-one-shot-alive-after-command-timeout.md
 (a command timeout no longer touches agent_exit_status: it is a
 recoverable tool result the model answers — `start_job` is exempt from
 `-t` — so a one-shot run survives a timed-out command and exits with
-its real status; EXIT_TIMEOUT remains the API-timeout status).
+its real status; EXIT_TIMEOUT remains the API-timeout status);
+add-think-flag.md (`--think <level>` accepts off, low, high, or max
+case-insensitively and sets the `reasoning_effort` request field,
+mapping `off` to `none` — the endpoint has no `off` — while anything
+else exits 2 before the first request; the flag beats `AI_THINKING`
+for the run, the banner shows the effective value or `auto`, and
+`ai tui` forwards the argument verbatim, the backend the single
+validation site; implemented by the supervised session from the
+pinned brief);
+add-session-listing.md (`--list` prints saved sessions newest first —
+name, mtime, size, line count — and `--prune <days>` (bare `30` or
+`30d`) unlinks the older ones after a `y` from the terminal or
+/dev/tty; the verbs stand alone, excluding each other, `-S`,
+`--continue`, and `--resume`, and dispatch from `ai tui` before any
+screen or backend exists, with the workspace entered so `.ai` resolves
+under `-C`; the cleanup add-named-sessions.md deferred).
 
 ## Tier 2 — bigger bets
 
