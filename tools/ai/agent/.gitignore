@@ -7,3 +7,4 @@ ai-tui
 ai-editor
 *.o
 .build-flags
+test-execpath

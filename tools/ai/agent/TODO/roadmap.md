@@ -11,11 +11,13 @@ compaction; default 128 rounds.
 
 ## Tier 1 — high value, small diffs
 
-Proposed: harden-tui-exec-path.md (a /proc/self/exe readlink that
-fills the buffer becomes a clean error and PATH fallback instead of a
-two-byte overflow / misresolved exec path).
-
-Done: add-named-sessions.md (`-S, --session <name>` writes
+Done: harden-tui-exec-path.md (a /proc/self/exe readlink that fills
+the buffer is a clean refusal — the TUI reports that it cannot locate
+the ai executable — rather than a two-byte overflow or a misresolved
+exec path, with no PATH fallback so the sibling resolution keeps the
+TUI and its backend in lockstep; the resolver lives in execpath.c and
+test/test_execpath.c owns its boundary matrix);
+add-named-sessions.md (`-S, --session <name>` writes
 `~/.ai/projects/<slug>/<name>.jsonl`; the default is ephemeral — no
 transcript and nothing written without `-S`; `--continue` resumes the
 newest store transcript or the named one; `--resume` unchanged);

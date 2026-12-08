@@ -82,6 +82,13 @@ directory), and give the run a plain log file rather than a pipe like
 `build.sh test` (or `make test-ai`) runs the session-replay suite, kept out
 of `make test` because it compiles patched files with `cc`.
 
+`make test` also builds and runs `test-execpath`, a C harness for
+`execpath.c`, the resolver that points a running TUI at its sibling
+backend. `/proc/self/exe` cannot be aimed at a chosen target from
+outside the process, so the truncation and bounds edges run there
+rather than in the Python suite, which covers the deep-directory
+end-to-end case instead.
+
 The release build uses the local toolchain: it links `ai` statically when
 `cc` can link `ncursesw` that way, and otherwise falls back to a dynamically
 linked binary with a note. Each model request runs in a joined worker thread

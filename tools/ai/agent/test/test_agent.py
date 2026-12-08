@@ -5117,6 +5117,65 @@ class AgentTests(unittest.TestCase):
             time.sleep(0.2)
         self.assertTrue(found, f"timeout banner not shown in TUI:\n{output}")
 
+    def test_tui_exec_path_overflow_refused_cleanly(self):
+        # /proc/self/exe reports the path of the running file, so a
+        # binary whose path is 4095 bytes long is the shallowest one
+        # that fills the 4096-byte executable_path buffer. The boundary
+        # matrix runs in test/test_execpath.c against synthetic link
+        # targets; this is the end-to-end check on the real binary.
+        with tempfile.TemporaryDirectory() as scratch:
+
+            def deep_copy(exec_len):
+                deep = os.path.join(scratch, "L%d" % exec_len, "deep")
+                os.makedirs(deep)
+                budget = exec_len - len("/tui")
+                while len(deep) + 1 + 200 <= budget:
+                    deep = os.path.join(deep, "d" * 200)
+                    os.makedirs(deep)
+                rest = budget - len(deep) - 1
+                if rest > 0:
+                    deep = os.path.join(deep, "d" * rest)
+                    os.makedirs(deep)
+                self.assertEqual(len(deep), budget)
+                tui = os.path.join(deep, "tui")
+                shutil.copy2(TUI_EXECUTABLE, tui)
+                os.chmod(tui, 0o755)
+                return tui
+
+            environment = {
+                "PATH": "/usr/bin:/bin",
+                "AI_API_URL": "http://127.0.0.1:1",
+            }
+            # One byte short of the boundary the resolver still
+            # succeeds and the run dies later in ncurses, so the
+            # refusal message must not appear: the message tracks the
+            # path length, not the missing terminal.
+            completed = subprocess.run(
+                [deep_copy(4094), "tui"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env=environment,
+            )
+            self.assertNotIn(
+                "unable to locate the ai executable", completed.stderr
+            )
+            # At the boundary the resolver refuses before ncurses ever
+            # starts.
+            completed = subprocess.run(
+                [deep_copy(4095), "tui"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env=environment,
+            )
+            self.assertEqual(completed.returncode, 1)
+            self.assertIn(
+                "unable to locate the ai executable", completed.stderr
+            )
+
     def test_tui_think_flag_is_forwarded(self):
         if shutil.which("tmux") is None:
             self.skipTest("tmux is required for TUI --think forwarding")

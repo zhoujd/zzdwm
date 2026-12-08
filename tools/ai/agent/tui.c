@@ -18,6 +18,7 @@
 #include "utf.h"
 #include "config.h"
 #include "editor.h"
+#include "execpath.h"
 #include "jobs.h"
 #include "session.h"
 #include "version.h"
@@ -1466,26 +1467,11 @@ read_agent_output (int agent_stdout, int *agent_exited)
   refresh_content_panes ();
 }
 
-static const char *
-agent_executable_path (char *buffer, size_t capacity)
-{
-  ssize_t length = readlink ("/proc/self/exe", buffer, capacity - 1);
-  char *slash;
-
-  if (length < 0)
-    return NULL;
-  buffer[length] = 0;
-  slash = strrchr (buffer, '/');
-  if (slash == NULL)
-    return NULL;
-  strcpy (slash + 1, "ai");
-  return buffer;
-}
-
 int
 tui_main (int argc, char **argv)
 {
   char executable_path[4096];
+  static const char agent_exec_link[] = AGENT_EXEC_LINK;
   static char input_text[MAX_INPUT_TEXT];
   InputBuffer input = { { NULL, 0, 0, 0 }, { 0 }, 0 };
   struct sigaction action;
@@ -1512,7 +1498,8 @@ tui_main (int argc, char **argv)
       return status < 0 ? 1 : 0;
     }
   editor_init (&input.editor, input_text, sizeof (input_text));
-  agent_path = agent_executable_path (executable_path, sizeof (executable_path));
+  agent_path = agent_executable_path (agent_exec_link, executable_path,
+                                      sizeof (executable_path));
   if (agent_path == NULL)
     {
       fprintf (stderr, "error: unable to locate the ai executable\n");

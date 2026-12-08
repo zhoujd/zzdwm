@@ -18,6 +18,7 @@ OBJ := \
 	ai.o \
 	main.o \
 	tui.o \
+	execpath.o \
 	cJSON.o \
 	utf.o \
 	cli.o \
@@ -41,9 +42,9 @@ OBJ := \
 	lisp.o \
 	tinylisp.o
 
-HEADERS = def.h cli.h editor.h tool.h toolcall.h skill.h msg.h landlock.h config.h \
-	util.h json.h jobs.h prompt.h run.h session.h state.h steering.h transport.h \
-	tasks.h lisp.h
+HEADERS = def.h cli.h execpath.h editor.h tool.h toolcall.h skill.h msg.h \
+	landlock.h config.h util.h json.h jobs.h prompt.h run.h session.h state.h \
+	steering.h transport.h tasks.h lisp.h
 
 # Compiler, linker, and their flags. DEBUG keeps the static link and
 # the hardening flags but swaps -Os for -g -O0 and drops the link-time
@@ -155,12 +156,21 @@ install:
 	install -m 0755 $(TARGET) $(DEST)/$(PROGRAM)
 
 clean:
-	rm -f *.o $(TARGET) $(VERSION_HEADER) $(BUILD_FLAGS_FILE) \
-	      $(BUILD_FLAGS_FILE).tmp
+	rm -f *.o $(TARGET) test-execpath $(VERSION_HEADER) \
+	      $(BUILD_FLAGS_FILE) $(BUILD_FLAGS_FILE).tmp
 
-test: $(TARGET)
+test: $(TARGET) test-execpath
 	python3 test/test_agent.py
 	python3 test/test_lisp.py
+
+# The resolver's boundary matrix needs a buffer sized to the exact edge
+# of a link target, which /proc/self/exe cannot be aimed at from
+# outside the process, so it runs as its own C binary instead of riding
+# the Python suite. Plain cc, no container, no network: it belongs in
+# "test" beside them.
+test-execpath: execpath.o test/test_execpath.c
+	$(CC) $(CFLAGS) $(LDFLAGS) -o test-execpath test/test_execpath.c execpath.o
+	./test-execpath
 
 # Kept out of "test": these cases replay full sessions and compile the
 # patched files with cc, which not every CI runner can do.
@@ -169,4 +179,4 @@ test-ai: $(TARGET)
 
 FORCE:
 
-.PHONY: all clean release test test-ai install FORCE
+.PHONY: all clean release test test-execpath test-ai install FORCE
