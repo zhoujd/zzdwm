@@ -6819,6 +6819,19 @@ class AgentTests(unittest.TestCase):
             timeout=10,
         )
 
+    def run_tui_session_verb(self, args, workspace):
+        # The TUI parses its own flag set, so the verbs settle there too
+        # -- before any screen exists, which is why no TERM or tty is
+        # needed to drive them.
+        return subprocess.run(
+            [EXECUTABLE, "tui", "-C", workspace, *args],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            env={"PATH": os.environ["PATH"]},
+            timeout=10,
+        )
+
     def make_session_workspace(self, sessions):
         # Throwaway workspace whose .ai holds the named session files;
         # each value is (content, mtime). An integer pins the file to
@@ -6852,13 +6865,14 @@ class AgentTests(unittest.TestCase):
             data += chunk
         return data
 
-    def prune_on_pty(self, workspace, answer):
+    def prune_on_pty(self, workspace, answer, prefix=()):
         # The prune confirmation reads the terminal, so the agent runs
         # on a private pty claimed as its controlling terminal -- the
-        # same handoff the interactive tests make.
+        # same handoff the interactive tests make. prefix slips "tui"
+        # in front to drive the same verb through the TUI entry point.
         master, slave = pty.openpty()
         process = subprocess.Popen(
-            [EXECUTABLE, "-C", workspace, "--prune", "30d"],
+            [EXECUTABLE, *prefix, "-C", workspace, "--prune", "30d"],
             stdin=slave,
             stdout=slave,
             stderr=slave,
@@ -7026,6 +7040,75 @@ class AgentTests(unittest.TestCase):
         for args, message in cases:
             with self.subTest(args=args):
                 result = self.run_session_verb(args, workspace)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(message, result.stderr)
+
+    def test_tui_list_sessions_matches_backend_verb(self):
+        # The TUI entry point runs the same listing, before any screen
+        # exists: same rows, same order, same exit status as `ai --list`.
+        workspace = self.make_session_workspace({
+            "alpha.jsonl": ("one\n", 1),
+            "session.jsonl": ("legacy\nlegacy2\n", 2000),
+            "beta.jsonl": ("b1\nb2\nb3\n", None),
+        })
+        backend = self.run_session_verb(["--list"], workspace)
+        tui = self.run_tui_session_verb(["--list"], workspace)
+        self.assertEqual(tui.returncode, 0)
+        self.assertEqual(tui.stderr, "")
+        self.assertEqual(tui.stdout, backend.stdout)
+
+    def test_tui_prune_accepts_on_pty(self):
+        # Driving --prune through `ai tui` still confirms on the
+        # terminal and deletes exactly the stale sessions; the screen
+        # never starts, so the prompt and report are plain lines.
+        workspace = self.make_session_workspace({
+            "older-a.jsonl": ("a\n", 1),
+            "current.jsonl": ("c\n", None),
+        })
+        output = self.prune_on_pty(workspace, b"y\r", prefix=("tui",))
+        self.assertIn(b"prune 1 session older than 30 days? [y/N]", output)
+        self.assertIn(b"[session] pruned .ai/older-a.jsonl", output)
+        self.assertEqual(
+            os.listdir(os.path.join(workspace, ".ai")), ["current.jsonl"]
+        )
+
+    def test_tui_prune_without_candidates_is_silent_success(self):
+        # Nothing past the cutoff means the TUI verb exits 0 with no
+        # output and no screen, and a missing .ai is the same quiet
+        # success.
+        workspace = self.make_session_workspace({"current.jsonl": ("c\n", None)})
+        result = self.run_tui_session_verb(["--prune", "30d"], workspace)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr, "")
+        missing = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, missing, ignore_errors=True)
+        result = self.run_tui_session_verb(["--prune", "30d"], missing)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+
+    def test_tui_session_verbs_reject_conflicting_flags(self):
+        # The TUI parser rejects the same mixes the backend rejects,
+        # whatever the argument order, as usage errors on stderr with
+        # exit 2.
+        stands_alone = "error: --list stands alone; it excludes -S, --continue, and --resume"
+        prune_alone = "error: --prune stands alone; it excludes -S, --continue, and --resume"
+        duplicate = "error: --prune may only be supplied once and excludes --list"
+        needs_days = "error: --prune requires a number of days, e.g. --prune 30d"
+        cases = [
+            (["--list", "-S", "w"], stands_alone),
+            (["-S", "w", "--list"], stands_alone),
+            (["--continue", "--prune", "30d"], prune_alone),
+            (["--prune", "30d", "--resume", "f.jsonl"], prune_alone),
+            (["--list", "--prune", "7d"], duplicate),
+            (["--prune", "abc"], needs_days),
+            (["--prune", "0"], needs_days),
+        ]
+        workspace = self.make_session_workspace({})
+        for args, message in cases:
+            with self.subTest(args=args):
+                result = self.run_tui_session_verb(args, workspace)
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(result.stdout, "")
                 self.assertIn(message, result.stderr)

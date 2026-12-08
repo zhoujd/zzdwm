@@ -206,6 +206,18 @@ saved session starts fresh — still recording when `-S` named one, ephemeral
 otherwise. `/new` restarts the transcript, so a later
 `--continue` replays what was on screen rather than replaced context.
 
+`ai --list` — `ai tui --list` does the same before the interface starts —
+prints one line per saved transcript under `.ai`, newest first: the name,
+mtime, size, and a buffered line count, with the legacy `session.jsonl`
+competing like any other file and non-`.jsonl` neighbors left out; an
+empty history prints a quiet no-sessions note. `ai --prune <days>` (or
+`ai tui --prune <days>`) deletes transcripts older than a whole number of
+days — bare `30` or `30d`, nothing finer — after a y/N confirmation read
+from the terminal, so piped input can never confirm a deletion; with no
+controlling terminal it refuses instead of blocking. Both verbs run after
+`-C` resolves the workspace, exit before any conversation or session file
+exists, and stand alone against `-S`, `--continue`, and `--resume`.
+
 `/export [file]` writes the live conversation as readable Markdown:
 user and assistant turns as `## User` / `## Assistant` sections, each
 tool call and its result in one fenced block. The default target is

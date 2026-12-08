@@ -19,6 +19,7 @@
 #include "config.h"
 #include "editor.h"
 #include "jobs.h"
+#include "session.h"
 #include "version.h"
 
 /* Not MAX_INPUT: linux/limits.h (through jobs.h's limits.h) already
@@ -121,7 +122,7 @@ static int session_continue;
 static const char *session_resume_path;
 /* -S <name>, forwarded verbatim: the backend owns the transcript; the TUI
    only validates early so a bad name cannot kill the backend silently. */
-static char session_name[MAX_SESSION_NAME];
+static char requested_session_name[MAX_SESSION_NAME];
 static const char *attachment_paths[MAX_ATTACHMENTS];
 static int attachment_count;
 /* -l/--load <file>, forwarded verbatim: the backend evaluates the file
@@ -129,6 +130,11 @@ static int attachment_count;
 static const char *load_paths[MAX_LISP_LOADS];
 static int load_count;
 static int semantic_colors;
+/* --list/--prune, terminal verbs like --clean: parsed here to reject
+   the same combinations the backend rejects, then run against the
+   workspace .ai before any screen or backend exists. */
+static int session_verb; /* 0 none, 1 --list, 2 --prune */
+static long prune_days;
 
 static void handle_agent_prompt (const char *line);
 
@@ -240,6 +246,8 @@ usage (FILE *stream)
                    "--think <level>      override AI_THINKING for this run (off, low, high, or max)\n"
                    "--init-config        write a commented ~/.ai/config template and exit\n"
                    "--clean              remove stored job logs and exit\n"
+                   "--list               list saved sessions, newest first, and exit\n"
+                   "--prune <days>       remove saved sessions older than <days> (e.g. 30d) and exit\n"
                    "--help               show this help\n"
                    "--version            show version information\n"
                    "\n"
@@ -276,6 +284,50 @@ valid_session_name (const char *name)
   return 1;
 }
 
+/* Mirror of the backend's parse_prune_days: a whole number of days with
+   an optional trailing d, floored at one day so no horizon can sweep
+   every session, and capped where days * 86400 still fits time_t. */
+static int
+parse_prune_days (const char *text, long *days)
+{
+  char *end;
+  long value;
+
+  value = strtol (text, &end, 10);
+  if (end == text)
+    return -1;
+  if (*end == 'd')
+    end++;
+  if (*end != 0 || value < 1 || value > 1000000)
+    return -1;
+  *days = value;
+  return 0;
+}
+
+/* --list and --prune read .ai under the workspace, so the verb enters
+   it the way the backend's enter_workspace does before scanning; the
+   resolved-directory error messages match so both entry points read the
+   same. */
+static int
+enter_workspace_for_verb (void)
+{
+  char resolved[PATH_MAX];
+
+  if (workspace_directory == NULL)
+    return 0;
+  if (realpath (workspace_directory, resolved) == NULL)
+    {
+      fprintf (stderr, "error: cannot resolve workspace directory: %s\n", strerror (errno));
+      return -1;
+    }
+  if (chdir (resolved) < 0)
+    {
+      fprintf (stderr, "error: cannot enter %s: %s\n", workspace_directory, strerror (errno));
+      return -1;
+    }
+  return 0;
+}
+
 static int
 parse_arguments (int argc, char **argv)
 {
@@ -294,7 +346,7 @@ parse_arguments (int argc, char **argv)
               fprintf (stderr, "error: -S requires a session name\n");
               return -1;
             }
-          if (session_name[0] != 0)
+          if (requested_session_name[0] != 0)
             {
               fprintf (stderr, "error: -S may only be supplied once\n");
               return -1;
@@ -310,7 +362,7 @@ parse_arguments (int argc, char **argv)
                        MAX_SESSION_NAME);
               return -1;
             }
-          snprintf (session_name, sizeof (session_name), "%s", argv[index]);
+          snprintf (requested_session_name, sizeof (requested_session_name), "%s", argv[index]);
         }
       else if (strcmp (argv[index], "--continue") == 0)
         {
@@ -333,7 +385,7 @@ parse_arguments (int argc, char **argv)
               fprintf (stderr, "error: --resume may only be supplied once and excludes --continue\n");
               return -1;
             }
-          if (session_name[0] != 0)
+          if (requested_session_name[0] != 0)
             {
               fprintf (stderr, "error: --resume excludes -S; the path already names a session\n");
               return -1;
@@ -432,6 +484,34 @@ parse_arguments (int argc, char **argv)
             }
           think_override = argv[index];
         }
+      else if (strcmp (argv[index], "--list") == 0)
+        {
+          if (session_verb != 0)
+            {
+              fprintf (stderr, "error: --list may only be supplied once and excludes --prune\n");
+              return -1;
+            }
+          session_verb = 1;
+        }
+      else if (strcmp (argv[index], "--prune") == 0)
+        {
+          if (++index >= argc || argv[index][0] == 0)
+            {
+              fprintf (stderr, "error: --prune requires a number of days, e.g. --prune 30d\n");
+              return -1;
+            }
+          if (session_verb != 0)
+            {
+              fprintf (stderr, "error: --prune may only be supplied once and excludes --list\n");
+              return -1;
+            }
+          if (parse_prune_days (argv[index], &prune_days) < 0)
+            {
+              fprintf (stderr, "error: --prune requires a number of days, e.g. --prune 30d\n");
+              return -1;
+            }
+          session_verb = 2;
+        }
       else if (strcmp (argv[index], "--help") == 0)
         {
           usage (stdout);
@@ -458,6 +538,16 @@ parse_arguments (int argc, char **argv)
           usage (stderr);
           return -1;
         }
+    }
+  /* Mirror of the backend's rule, whatever the argument order: a session
+     named, continued, or resumed alongside a verb would describe a run
+     the verb never starts. */
+  if (session_verb != 0
+      && (requested_session_name[0] != 0 || session_continue || session_resume_path != NULL))
+    {
+      fprintf (stderr, "error: %s stands alone; it excludes -S, --continue, and --resume\n",
+               session_verb == 1 ? "--list" : "--prune");
+      return -1;
     }
   return 0;
 }
@@ -1247,10 +1337,10 @@ start_agent (const char *agent_path, int *agent_stdin, int *agent_stdout)
         arguments[count++] = "--full-access";
       if (quiet_flag)
         arguments[count++] = "--quiet";
-      if (session_name[0] != 0)
+      if (requested_session_name[0] != 0)
         {
           arguments[count++] = "-S";
-          arguments[count++] = session_name;
+          arguments[count++] = requested_session_name;
         }
       if (session_continue)
         arguments[count++] = "--continue";
@@ -1400,6 +1490,20 @@ tui_main (int argc, char **argv)
 
   if (parse_arguments (argc, argv) < 0)
     return 2;
+  /* --list and --prune are pre-flight verbs here too: they report on or
+     clean up saved transcripts and exit before any screen or backend
+     exists, with the workspace entered so .ai resolves under -C like
+     every other session operation. */
+  if (session_verb != 0)
+    {
+      if (enter_workspace_for_verb () < 0)
+        return 2;
+      if (session_verb == 1)
+        status = session_list ();
+      else
+        status = session_prune (prune_days);
+      return status < 0 ? 1 : 0;
+    }
   editor_init (&input.editor, input_text, sizeof (input_text));
   agent_path = agent_executable_path (executable_path, sizeof (executable_path));
   if (agent_path == NULL)
