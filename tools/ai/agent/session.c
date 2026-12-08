@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -13,16 +14,19 @@
 #include "session.h"
 #include "util.h"
 
-/* -S <name>: the transcript persists to .ai/<name>.jsonl. Empty means the
-   run is ephemeral — no transcript and no .ai/ directory created. */
+/* -S <name>: the transcript persists to the store under
+   ~/.ai/projects/<workspace-slug>/<name>.jsonl, bound by session_bind
+   once the workspace is entered. Empty means the run is ephemeral — no
+   transcript is written and the workspace itself is never touched. */
 static char named_session[MAX_NAME];
 static char session_path[MAX_PATH];
+static int session_path_is_store;
 static FILE *session_file;
 static int session_save_failed;
 static int replaying;
 static int session_subagent;
 
-/* --list and --prune need a bounded view of .ai/: the newest
+/* --list and --prune need a bounded view of the store: the newest
    MAX_SESSION_SCAN transcripts, newest first. A larger directory keeps
    its newest files and drops the tail; equal mtimes keep first-seen
    order, the same tie rule find_newest_session always applied. */
@@ -69,23 +73,23 @@ keep_session_entry (const char *name, size_t length, const char *path,
   slot->size = size;
 }
 
-/* Scan .ai/ for *.jsonl transcripts into scanned_sessions, reusing the
-   discovery rules find_newest_session was written against: the suffix
-   is the last .jsonl in the name, only regular files count, and
-   directory order decides ties. Returns the entry count; a missing or
-   unreadable .ai/ is zero entries, never an error, because an empty
-   history is a normal state. */
+/* Scan the store directory for *.jsonl transcripts into
+   scanned_sessions, reusing the discovery rules find_newest_session
+   was written against: the suffix is the last .jsonl in the name, only
+   regular files count, and directory order decides ties. Returns the
+   entry count; a missing or unreadable store is zero entries, never an
+   error, because an empty history is a normal state. */
 static int
-scan_sessions (void)
+scan_sessions (const char *directory)
 {
-  DIR *directory;
+  DIR *handle;
   struct dirent *entry;
 
   scanned_session_count = 0;
-  directory = opendir (".ai");
-  if (directory == NULL)
+  handle = opendir (directory);
+  if (handle == NULL)
     return 0;
-  while ((entry = readdir (directory)) != NULL)
+  while ((entry = readdir (handle)) != NULL)
     {
       char path[MAX_PATH];
       struct stat info;
@@ -98,14 +102,95 @@ scan_sessions (void)
       length = (size_t) (suffix - entry->d_name);
       if (length == 0 || length >= sizeof (scanned_sessions[0].name))
         continue;
-      if (snprintf (path, sizeof (path), ".ai/%s", entry->d_name) >= (int) sizeof (path))
+      if (snprintf (path, sizeof (path), "%s/%s", directory, entry->d_name) >= (int) sizeof (path))
         continue;
       if (stat (path, &info) < 0 || !S_ISREG (info.st_mode))
         continue;
       keep_session_entry (entry->d_name, length, path, info.st_mtime, info.st_size);
     }
-  closedir (directory);
+  closedir (handle);
   return scanned_session_count;
+}
+
+/* ~/.ai/projects/<slug>: the transcript store for the workspace the
+   process entered. The slug is the absolute workspace path with every
+   '/' (the leading one included) turned into '-', the convention
+   ~/.claude/projects uses, so each workspace owns its sessions and the
+   workspace itself is never written to. The slug is never decoded:
+   two workspaces whose paths munge alike simply share a store. */
+static int
+store_directory (char *buffer, size_t capacity)
+{
+  const char *home = getenv ("HOME");
+  char workspace[MAX_PATH];
+  size_t i;
+  int length;
+
+  if (home == NULL || home[0] == 0)
+    {
+      fprintf (stderr, "error: HOME is not set; session transcripts live under ~/.ai/projects\n");
+      return -1;
+    }
+  if (getcwd (workspace, sizeof (workspace)) == NULL)
+    {
+      fprintf (stderr, "error: cannot resolve the workspace for the session store: %s\n",
+               strerror (errno));
+      return -1;
+    }
+  for (i = 0; workspace[i] != 0; i++)
+    if (workspace[i] == '/')
+      workspace[i] = '-';
+  length = snprintf (buffer, capacity, "%s/.ai/projects/%s", home, workspace);
+  if (length < 0 || (size_t) length >= capacity)
+    {
+      fprintf (stderr, "error: the session store path under %s/.ai/projects does not fit\n", home);
+      return -1;
+    }
+  return 0;
+}
+
+/* The store directory, computed once on first use from the workspace
+   the process entered. NULL when it cannot be built; the reason is
+   already on stderr, so callers turn the NULL into their own failure
+   without printing a second message. */
+const char *
+session_store (void)
+{
+  static char store[MAX_PATH];
+
+  if (store[0] != 0)
+    return store;
+  if (store_directory (store, sizeof (store)) < 0)
+    return NULL;
+  return store;
+}
+
+/* Give a named -S session its transcript target in the workspace's
+   store. Called once from startup, after the workspace is entered and
+   before anything could print or scan a session path — the parse-time
+   -S recording cannot build the target itself, because flags parse in
+   argv order and -S may precede -C. Returns -1 (message on stderr)
+   when the store or the target path cannot be built, so the caller
+   exits before the first request. */
+int
+session_bind (void)
+{
+  const char *store;
+  int length;
+
+  if (named_session[0] == 0)
+    return 0;
+  store = session_store ();
+  if (store == NULL)
+    return -1;
+  length = snprintf (session_path, sizeof (session_path), "%s/%s.jsonl", store, named_session);
+  if (length < 0 || (size_t) length >= sizeof (session_path))
+    {
+      fprintf (stderr, "error: the transcript path for session %s does not fit\n", named_session);
+      return -1;
+    }
+  session_path_is_store = 1;
+  return 0;
 }
 
 /* YYYY-MM-DD HH:MM in the local timezone, the shape the listing shows.
@@ -170,12 +255,16 @@ count_session_lines (const char *path)
 int
 session_list (void)
 {
-  int count = scan_sessions ();
+  const char *directory = session_store ();
+  int count;
   int i;
 
+  if (directory == NULL)
+    return -1;
+  count = scan_sessions (directory);
   if (count == 0)
     {
-      print_formatted ("[session] no sessions in .ai\n");
+      print_formatted ("[session] no sessions in %s\n", directory);
       return 0;
     }
   for (i = 0; i < count; i++)
@@ -196,6 +285,7 @@ session_list (void)
 int
 session_prune (long days)
 {
+  const char *directory = session_store ();
   time_t cutoff;
   char line[MAX_LINE];
   FILE *terminal = stdin;
@@ -206,7 +296,9 @@ session_prune (long days)
   int i;
   size_t length;
 
-  count = scan_sessions ();
+  if (directory == NULL)
+    return -1;
+  count = scan_sessions (directory);
   cutoff = time (NULL) - (time_t) days * 86400;
   for (i = 0; i < count; i++)
     if (scanned_sessions[i].modified < cutoff)
@@ -274,7 +366,10 @@ void
 session_set_name (const char *name)
 {
   snprintf (named_session, sizeof (named_session), "%s", name);
-  snprintf (session_path, sizeof (session_path), ".ai/%s.jsonl", named_session);
+  /* The target is bound after the workspace is entered: the store is
+     keyed by the workspace path, which parse time does not know. */
+  session_path[0] = 0;
+  session_path_is_store = 0;
 }
 
 int
@@ -293,12 +388,16 @@ void
 session_target_set (const char *path)
 {
   snprintf (session_path, sizeof (session_path), "%s", path);
+  /* An explicit --resume path is not a store target: its parent
+     directory is the caller's responsibility. */
+  session_path_is_store = 0;
 }
 
 void
 session_target_clear (void)
 {
   session_path[0] = 0;
+  session_path_is_store = 0;
 }
 
 const char *
@@ -331,12 +430,32 @@ session_replay_end (void)
   replaying = 0;
 }
 
+/* Create the store chain for a bound store target: ~/.ai,
+   ~/.ai/projects, and the workspace's slug directory, each 0700 —
+   transcripts are private per-user state. Levels that already exist
+   keep their permissions; mkdir only adds what is missing. */
+static void
+ensure_store_directories (void)
+{
+  const char *store = session_store ();
+  const char *home = getenv ("HOME");
+  char path[MAX_PATH];
+
+  if (store == NULL || home == NULL)
+    return;
+  if (snprintf (path, sizeof (path), "%s/.ai", home) < (int) sizeof (path))
+    mkdir (path, 0700);
+  if (snprintf (path, sizeof (path), "%s/.ai/projects", home) < (int) sizeof (path))
+    mkdir (path, 0700);
+  mkdir (store, 0700);
+}
+
 /* Session persistence: every non-system message is appended, one JSON
    object per line, so a restart can replay the conversation. The file is
    opened lazily on the first logged message and flushed per line, which
    keeps a kill from losing more than the in-flight line. Without -S,
    --continue, or --resume there is no session: nothing is written and
-   .ai/ is never created. */
+   no directory is created anywhere. */
 static void
 session_open (const char *mode)
 {
@@ -349,10 +468,8 @@ session_open (const char *mode)
     return;
   if (session_path[0] == 0)
     return;
-  /* Only the built-in .ai/<name>.jsonl location needs the directory;
-     an explicit --resume path is responsible for its own parent. */
-  if (strncmp (session_path, ".ai/", 4) == 0)
-    mkdir (".ai", 0777);
+  if (session_path_is_store)
+    ensure_store_directories ();
   if (mode[0] == 'a')
     {
       /* A kill can leave a half-written final line; appending straight
@@ -489,14 +606,19 @@ session_rewrite_begin (void)
   return session_file != NULL;
 }
 
-void
+int
 find_newest_session (void)
 {
+  const char *directory = session_store ();
+
   /* scanned_sessions[0] is exactly the entry the inline scan selected:
    the greatest mtime, with first-seen order breaking ties, because a
    strictly newer entry never displaces an equal one and the newest
    file is always inside the bounded window. */
-  if (scan_sessions () > 0)
+  if (directory == NULL)
+    return -1;
+  if (scan_sessions (directory) > 0)
     snprintf (session_path, sizeof (session_path), "%s",
               scanned_sessions[0].path);
+  return 0;
 }

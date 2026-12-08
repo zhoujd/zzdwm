@@ -46,7 +46,7 @@ usage (FILE *stream)
                    "--full-access        run commands without approval\n"
                    "--no-shell           file tools and task_state only; no terminal or job tools\n"
                    "--quiet              fold AI command output on screen (same as /quiet)\n"
-                   "-S, --session <name> save the transcript to .ai/<name>.jsonl\n"
+                   "-S, --session <name> save under ~/.ai/projects/<workspace>/<name>.jsonl\n"
                    "--continue           resume the newest saved session, or -S <name>'s\n"
                    "--resume <file>      resume a specific session file\n"
                    "--ui                 use the line-oriented UI protocol\n"
@@ -81,9 +81,9 @@ usage (FILE *stream)
                    "sandbox, and NO_COLOR to disable styling.\n");
 }
 
-/* The session name becomes a filename under .ai/, so it must be a plain
-   name: non-empty, within the buffer, and free of separators or the
-   directory aliases. */
+/* The session name becomes a filename in the store, so it must be a
+   plain name: non-empty, within the buffer, and free of separators or
+   the directory aliases. */
 static int
 valid_session_name (const char *name)
 {

@@ -70,9 +70,9 @@ where it left off through the same `--continue` used for steering.
 
 - Poll passively at long intervals: `tail /tmp/<session>-run.log`,
   `git -C <workspace> diff --stat`, and the transcript line count at
-  `<workspace>/.ai/<session>.jsonl`. Keep the machine quiet while its
-  verification commands run — a loaded machine turns deadline-based
-  checks into flakes.
+  `~/.ai/projects/<workspace-slug>/<session>.jsonl`. Keep the machine
+  quiet while its verification commands run — a loaded machine turns
+  deadline-based checks into flakes.
 - Let recoverable stumbles self-correct: retried patches, restarted
   jobs, changed wait strategies. Intervene only for damage — commits
   or pushes despite the conventions (reset them), attempts to reach
@@ -110,4 +110,5 @@ where it left off through the same `--continue` used for steering.
   run did.
 - Target repository: commit following that repository's own commit
   conventions. Never commit run logs, transcripts, or credentials;
-  `.ai/` session and job files are workspace scratch, not deliverables.
+  session and job files under `~/.ai/` are per-user scratch, not
+  deliverables.

@@ -3,18 +3,37 @@
 
 #include <stddef.h>
 
-/* Transcript persistence: this module owns the .ai/<name>.jsonl format
-   and is the only code that writes or reads session files. The file is
-   opened lazily on the first logged line and flushed per line, so a kill
-   loses at most the in-flight line. Without -S, --continue, or --resume
-   there is no target: nothing is written and .ai/ is never created.
-   Callers set the target once at startup (session_set_name,
-   session_target_set, find_newest_session) and then only log records. */
+/* Transcript persistence: this module owns the <name>.jsonl record
+   format and is the only code that writes or reads session files.
+   Transcripts live in the store under ~/.ai/projects/<workspace-slug>/
+   — one directory per workspace, derived from the workspace the
+   process entered, so a run never writes inside its workspace. The
+   file is opened lazily on the first logged line and flushed per line,
+   so a kill loses at most the in-flight line. Without -S, --continue,
+   or --resume there is no target: nothing is written anywhere.
+   Callers set the target once at startup (session_set_name +
+   session_bind, session_target_set, find_newest_session) and then only
+   log records. */
 
-/* -S <name>: record the name and target .ai/<name>.jsonl for appending.
-   The name must already be validated (non-empty plain filename part
-   shorter than MAX_NAME, as valid_session_name checks). */
+/* -S <name>: record the name. The target is bound later, once the
+   workspace is entered, because the store is keyed by the workspace
+   path — which parse time does not know, since flags parse in argv
+   order and -S may precede -C. The name must already be validated
+   (non-empty plain filename part shorter than MAX_NAME, as
+   valid_session_name checks). */
 void session_set_name (const char *name);
+
+/* Bind a named -S session to its transcript target in the workspace's
+   store. Call once after the workspace is entered and before anything
+   could print or scan a session path. Returns -1 (message on stderr)
+   when the store cannot be built, so the caller exits before the first
+   request. */
+int session_bind (void);
+
+/* The workspace's store directory, ~/.ai/projects/<slug>, for callers
+   that name where sessions live in their own messages. NULL when it
+   cannot be built; the reason is already on stderr. */
+const char *session_store (void);
 
 /* Whether -S named a session. A named --continue that finds nothing
    still starts recording at the named target; an unnamed one stays
@@ -25,9 +44,9 @@ int session_named (void);
    the run; the name only changes through session_set_name. */
 const char *session_name (void);
 
-/* --resume <path>: append to that explicit file instead of a .ai/ path.
-   The path must be shorter than MAX_PATH (the target buffer's size) and
-   is responsible for its own parent directory. */
+/* --resume <path>: append to that explicit file instead of a store
+   path. The path must be shorter than MAX_PATH (the target buffer's
+   size) and is responsible for its own parent directory. */
 void session_target_set (const char *path);
 
 /* Drop the target so the run stays ephemeral. */
@@ -38,23 +57,29 @@ void session_target_clear (void);
    functions above. */
 const char *session_target (void);
 
-/* --continue without -S: pick the newest .jsonl under .ai/ — named
-   sessions and the legacy session.jsonl compete on mtime, one second of
-   resolution and first match winning ties. Leaves the target empty when
-   nothing is saved. */
-void find_newest_session (void);
+/* --continue without -S: pick the newest .jsonl in the workspace's
+   store — named sessions and the legacy session.jsonl compete on
+   mtime, one second of resolution and first match winning ties.
+   Leaves the target empty when nothing is saved. Returns 0, or -1
+   (message on stderr) when the store itself cannot be located, so the
+   caller ends the run instead of continuing without a home for the
+   transcript. */
+int find_newest_session (void);
 
-/* --list: print one line per saved transcript under .ai/, newest first,
-   with mtime, size, and a buffered line count. A missing or empty .ai/
-   prints a no-sessions note. Returns 0: listing is never an error. */
+/* --list: print one line per saved transcript in the workspace's
+   store, newest first, with mtime, size, and a buffered line count. A
+   missing or empty store prints a no-sessions note naming the
+   directory. Returns 0, or -1 when the store itself cannot be
+   located. */
 int session_list (void);
 
-/* --prune <days>: unlink every transcript under .ai/ whose mtime is
-   older than <days> days, printing each removal, after a y/n answer read
-   from stdin when it is a tty and from /dev/tty otherwise, so piped
-   input cannot confirm a deletion. Returns 0 when the files are gone,
-   there was nothing to prune, or the answer declined; -1 when the
-   answer cannot be read or an unlink fails. */
+/* --prune <days>: unlink every transcript in the workspace's store
+   whose mtime is older than <days> days, printing each removal, after
+   a y/n answer read from stdin when it is a tty and from /dev/tty
+   otherwise, so piped input cannot confirm a deletion. Returns 0 when
+   the files are gone, there was nothing to prune, or the answer
+   declined; -1 when the answer cannot be read, an unlink fails, or
+   the store itself cannot be located. */
 int session_prune (long days);
 
 /* Mark this run as a delegated subagent: its transcript is the task tool

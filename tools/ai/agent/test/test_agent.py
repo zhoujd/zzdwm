@@ -422,6 +422,28 @@ def task_state_response(arguments, call_id="call-tasks"):
 
 
 class AgentTests(unittest.TestCase):
+    def scratch_home(self):
+        # Session transcripts live under $HOME/.ai/projects, so runs need
+        # a HOME pinned to scratch exactly like the cwd: one home per
+        # test, created lazily since not every test records a session,
+        # registered for cleanup. Sharing it across the runs of one test
+        # is what lets --continue find what an earlier run in the same
+        # test saved.
+        home = getattr(self, "_scratch_home", None)
+        if home is None:
+            home = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+            self._scratch_home = home
+        return home
+
+    def session_store(self, workspace):
+        # The store directory the agent derives for a workspace: HOME,
+        # the projects level, and the slug — the workspace path with
+        # every '/' turned into '-', the same rule the C side applies.
+        return os.path.join(
+            self.scratch_home(), ".ai", "projects", workspace.replace("/", "-")
+        )
+
     def run_agent(
         self, responses, stdin="", full_access=False, command_timeout="2",
         tool_rounds=None, delay=0, cwd=None, exec_prompt=None, files=(),
@@ -438,10 +460,9 @@ class AgentTests(unittest.TestCase):
         self.addCleanup(endpoint.thread.join, timeout=2)
         self.addCleanup(endpoint.close)
         if cwd is None:
-            # Default runs are ephemeral, but -S/--continue runs write under
-            # <cwd>/.ai, so runs without an explicit workspace get a scratch
-            # directory to keep the tree clean and tests independent of each
-            # other's sessions.
+            # Runs without an explicit workspace get a scratch cwd: the
+            # tree stays clean and the session store slug — the workspace
+            # the agent derives — stays test-private.
             scratch = tempfile.TemporaryDirectory()
             self.addCleanup(scratch.cleanup)
             cwd = scratch.name
@@ -450,6 +471,10 @@ class AgentTests(unittest.TestCase):
             "AI_TIMEOUT_SECONDS": "2",
             "AI_COMMAND_TIMEOUT_SECONDS": command_timeout,
             "PATH": os.environ["PATH"],
+            # Sessions live under $HOME/.ai/projects, so every run gets
+            # the per-test scratch home; an explicit extra_env HOME
+            # still wins, the way the job-log and config tests need.
+            "HOME": self.scratch_home(),
         }
         if tool_rounds is not None:
             settings["AI_TOOL_ROUNDS"] = tool_rounds
@@ -1034,10 +1059,11 @@ class AgentTests(unittest.TestCase):
         with open(log_path, encoding="utf-8") as handle:
             self.assertIn("home-job-output", handle.read())
 
-    def test_start_job_log_keeps_session_name_without_home(self):
-        # HOME can be absent (this test environment, stripped servers), so
-        # a named session's log still lands under /tmp and keeps its
-        # session prefix.
+    def test_start_job_log_keeps_session_name_under_home(self):
+        # A named session's job logs live beside its transcripts under
+        # ~/.ai/jobs and keep the session prefix in the filename; /tmp is
+        # the unnamed fallback only. The scratch home cleans them up with
+        # everything else.
         result, endpoint = self.run_agent(
             [
                 named_tool_response("start_job", {"command": "echo nohome-job-output; sleep 30"}),
@@ -1050,10 +1076,9 @@ class AgentTests(unittest.TestCase):
             delay=0.3,
             flags=("-S", "nohome"),
         )
-        self.assertIn("[job 1 started] log: /tmp/ai-jobs-", result.stdout)
+        self.assertIn(f"[job 1 started] log: {self.scratch_home()}/.ai/jobs/", result.stdout)
         self.assertIn("/nohome-", result.stdout)
         log_path = self.job_log_path(result.stdout)
-        self.addCleanup(lambda: os.path.exists(log_path) and os.unlink(log_path))
         with open(log_path, encoding="utf-8") as handle:
             self.assertIn("nohome-job-output", handle.read())
 
@@ -2889,7 +2914,8 @@ class AgentTests(unittest.TestCase):
                 flags=("-S", "state"),
             )
             with open(
-                os.path.join(workspace, ".ai", "state.jsonl"), encoding="utf-8"
+                os.path.join(self.session_store(workspace), "state.jsonl"),
+                encoding="utf-8",
             ) as handle:
                 saved = handle.read()
         records = [json.loads(line) for line in saved.splitlines()]
@@ -6658,7 +6684,7 @@ class AgentTests(unittest.TestCase):
         self.assertIn("Follow the dummy plan.", system)
 
     def read_session(self, workspace, name="session.jsonl"):
-        path = os.path.join(workspace, ".ai", name)
+        path = os.path.join(self.session_store(workspace), name)
         with open(path, encoding="utf-8") as handle:
             return [json.loads(line) for line in handle if line.strip()]
 
@@ -6671,7 +6697,12 @@ class AgentTests(unittest.TestCase):
                 flags=("-S", "session"),
             )
             self.assertIn("hi there", result.stdout)
-            self.assertIn("Session: .ai/session.jsonl", result.stdout)
+            self.assertIn(
+                f"Session: {self.session_store(workspace)}/session.jsonl",
+                result.stdout,
+            )
+            # The workspace itself is never written to: no .ai appears.
+            self.assertEqual(os.listdir(workspace), [])
             lines = self.read_session(workspace)
         self.assertEqual([line["role"] for line in lines], ["user", "assistant"])
         self.assertEqual(lines[0]["content"], "hello")
@@ -6742,7 +6773,10 @@ class AgentTests(unittest.TestCase):
                 cwd=workspace,
                 flags=("--continue",),
             )
-        self.assertIn("[session] resumed 2 messages from .ai/session.jsonl", result.stdout)
+        self.assertIn(
+            f"[session] resumed 2 messages from {self.session_store(workspace)}/session.jsonl",
+            result.stdout,
+        )
         self.assertIn("fresh reply", result.stdout)
         messages = endpoint.requests[0]["messages"]
         self.assertEqual(
@@ -6759,7 +6793,10 @@ class AgentTests(unittest.TestCase):
                 cwd=workspace,
                 flags=("--continue",),
             )
-        self.assertIn("[session] no previous session in .ai; starting fresh", result.stdout)
+        self.assertIn(
+            f"[session] no previous session in {self.session_store(workspace)}; starting fresh",
+            result.stdout,
+        )
         self.assertEqual(len(endpoint.requests), 1)
         self.assertFalse(os.path.exists(os.path.join(workspace, ".ai")))
 
@@ -6782,7 +6819,9 @@ class AgentTests(unittest.TestCase):
                 cwd=workspace,
                 flags=("-S", "work"),
             )
-            self.assertIn("Session: .ai/work.jsonl", result.stdout)
+            self.assertIn(
+                f"Session: {self.session_store(workspace)}/work.jsonl", result.stdout
+            )
             lines = self.read_session(workspace, "work.jsonl")
         self.assertEqual([line["role"] for line in lines], ["user", "assistant"])
         self.assertEqual(lines[1]["content"], "named reply")
@@ -6801,7 +6840,10 @@ class AgentTests(unittest.TestCase):
                 cwd=workspace,
                 flags=("-S", "work", "--continue"),
             )
-        self.assertIn("[session] resumed 2 messages from .ai/work.jsonl", result.stdout)
+        self.assertIn(
+            f"[session] resumed 2 messages from {self.session_store(workspace)}/work.jsonl",
+            result.stdout,
+        )
         users = [
             message["content"]
             for message in endpoint.requests[0]["messages"]
@@ -6822,7 +6864,7 @@ class AgentTests(unittest.TestCase):
                 flags=("-S", "work", "--continue"),
             )
             self.assertIn(
-                "[session] no previous session in .ai/work.jsonl; starting fresh",
+                f"[session] no previous session in {self.session_store(workspace)}/work.jsonl; starting fresh",
                 result.stdout,
             )
             lines = self.read_session(workspace, "work.jsonl")
@@ -6839,7 +6881,9 @@ class AgentTests(unittest.TestCase):
             )
             # stat's mtime has one-second resolution, so pin alpha to a
             # strictly older timestamp instead of relying on creation order.
-            os.utime(os.path.join(workspace, ".ai", "alpha.jsonl"), (1, 1))
+            os.utime(
+                os.path.join(self.session_store(workspace), "alpha.jsonl"), (1, 1)
+            )
             self.run_agent(
                 [text_response("beta reply")],
                 "beta\n\n/exit\n\n",
@@ -6852,7 +6896,10 @@ class AgentTests(unittest.TestCase):
                 cwd=workspace,
                 flags=("--continue",),
             )
-        self.assertIn("[session] resumed 2 messages from .ai/beta.jsonl", result.stdout)
+        self.assertIn(
+            f"[session] resumed 2 messages from {self.session_store(workspace)}/beta.jsonl",
+            result.stdout,
+        )
         users = [
             message["content"]
             for message in endpoint.requests[0]["messages"]
@@ -6899,15 +6946,16 @@ class AgentTests(unittest.TestCase):
 
     def run_session_verb(self, args, workspace):
         # --list and --prune settle before the endpoint or the TUI is
-        # ever touched, so a bare PATH environment is enough. stdin is
-        # pinned to /dev/null so a stray confirmation prompt can never
-        # camp on whatever terminal this suite runs under.
+        # ever touched, so a bare PATH environment is enough besides the
+        # HOME the store derives from. stdin is pinned to /dev/null so a
+        # stray confirmation prompt can never camp on whatever terminal
+        # this suite runs under.
         return subprocess.run(
             [EXECUTABLE, "-C", workspace, *args],
             capture_output=True,
             text=True,
             stdin=subprocess.DEVNULL,
-            env={"PATH": os.environ["PATH"]},
+            env={"PATH": os.environ["PATH"], "HOME": self.scratch_home()},
             timeout=10,
         )
 
@@ -6920,19 +6968,19 @@ class AgentTests(unittest.TestCase):
             capture_output=True,
             text=True,
             stdin=subprocess.DEVNULL,
-            env={"PATH": os.environ["PATH"]},
+            env={"PATH": os.environ["PATH"], "HOME": self.scratch_home()},
             timeout=10,
         )
 
     def make_session_workspace(self, sessions):
-        # Throwaway workspace whose .ai holds the named session files;
-        # each value is (content, mtime). An integer pins the file to
-        # that epoch second so the 30-day cutoff lands strictly between
-        # the stale and fresh entries, and None leaves the creation
-        # time, which is always newer than the cutoff.
+        # Throwaway workspace whose session store holds the named
+        # session files; each value is (content, mtime). An integer pins
+        # the file to that epoch second so the 30-day cutoff lands
+        # strictly between the stale and fresh entries, and None leaves
+        # the creation time, which is always newer than the cutoff.
         workspace = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
-        sessions_dir = os.path.join(workspace, ".ai")
+        sessions_dir = self.session_store(workspace)
         os.makedirs(sessions_dir)
         for name, (content, mtime) in sessions.items():
             path = os.path.join(sessions_dir, name)
@@ -6968,7 +7016,7 @@ class AgentTests(unittest.TestCase):
             stdin=slave,
             stdout=slave,
             stderr=slave,
-            env={"PATH": os.environ["PATH"]},
+            env={"PATH": os.environ["PATH"], "HOME": self.scratch_home()},
             preexec_fn=claim_pty_controlling_terminal,
         )
         os.close(slave)
@@ -6991,7 +7039,7 @@ class AgentTests(unittest.TestCase):
             "session.jsonl": ("legacy\nlegacy2\n", 2000),
             "beta.jsonl": ("b1\nb2\nb3\n", None),
         })
-        open(os.path.join(workspace, ".ai", "notes.txt"), "w").close()
+        open(os.path.join(self.session_store(workspace), "notes.txt"), "w").close()
         result = self.run_session_verb(["--list"], workspace)
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stderr, "")
@@ -7011,19 +7059,26 @@ class AgentTests(unittest.TestCase):
         self.assertNotIn("notes", result.stdout)
 
     def test_list_without_sessions_reports_empty(self):
-        # A .ai holding only non-session files and a workspace with no
-        # .ai at all are both the same quiet empty listing, not errors.
+        # A store holding only non-session files and a workspace with no
+        # store at all are both the same quiet empty listing naming the
+        # directory, not errors.
         workspace = self.make_session_workspace({})
-        open(os.path.join(workspace, ".ai", "readme.txt"), "w").close()
+        open(os.path.join(self.session_store(workspace), "readme.txt"), "w").close()
         result = self.run_session_verb(["--list"], workspace)
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stderr, "")
-        self.assertIn("[session] no sessions in .ai", result.stdout)
+        self.assertIn(
+            f"[session] no sessions in {self.session_store(workspace)}",
+            result.stdout,
+        )
         missing = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, missing, ignore_errors=True)
         result = self.run_session_verb(["--list"], missing)
         self.assertEqual(result.returncode, 0)
-        self.assertIn("[session] no sessions in .ai", result.stdout)
+        self.assertIn(
+            f"[session] no sessions in {self.session_store(missing)}",
+            result.stdout,
+        )
 
     def test_prune_accepts_and_removes_only_stale_sessions(self):
         # Answering y removes exactly the two sessions past the cutoff
@@ -7036,11 +7091,15 @@ class AgentTests(unittest.TestCase):
         })
         output = self.prune_on_pty(workspace, b"y\r")
         self.assertIn(b"prune 2 sessions older than 30 days? [y/N]", output)
-        self.assertIn(b"[session] pruned .ai/older-a.jsonl", output)
-        self.assertIn(b"[session] pruned .ai/older-b.jsonl", output)
-        self.assertEqual(
-            os.listdir(os.path.join(workspace, ".ai")), ["current.jsonl"]
+        self.assertIn(
+            f"[session] pruned {self.session_store(workspace)}/older-a.jsonl".encode(),
+            output,
         )
+        self.assertIn(
+            f"[session] pruned {self.session_store(workspace)}/older-b.jsonl".encode(),
+            output,
+        )
+        self.assertEqual(os.listdir(self.session_store(workspace)), ["current.jsonl"])
 
     def test_prune_decline_keeps_every_session(self):
         # Answering n keeps every file, reports the cancellation, and
@@ -7053,14 +7112,14 @@ class AgentTests(unittest.TestCase):
         self.assertIn(b"prune 1 session older than 30 days? [y/N]", output)
         self.assertIn(b"[session] prune cancelled", output)
         self.assertEqual(
-            sorted(os.listdir(os.path.join(workspace, ".ai"))),
+            sorted(os.listdir(self.session_store(workspace))),
             ["current.jsonl", "stale.jsonl"],
         )
 
     def test_prune_without_candidates_is_silent_success(self):
         # Nothing past the cutoff means no prompt at all: the verb
         # exits 0 with no output, with or without the d suffix on the
-        # days, and a missing .ai is the same quiet success.
+        # days, and a workspace with no store is the same quiet success.
         workspace = self.make_session_workspace({"current.jsonl": ("c\n", None)})
         for days in ("30d", "30", "456d"):
             with self.subTest(days=days):
@@ -7069,7 +7128,7 @@ class AgentTests(unittest.TestCase):
                 self.assertEqual(result.stdout, "")
                 self.assertEqual(result.stderr, "")
         self.assertTrue(
-            os.path.exists(os.path.join(workspace, ".ai", "current.jsonl"))
+            os.path.exists(os.path.join(self.session_store(workspace), "current.jsonl"))
         )
         missing = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, missing, ignore_errors=True)
@@ -7088,7 +7147,7 @@ class AgentTests(unittest.TestCase):
             capture_output=True,
             text=True,
             stdin=subprocess.DEVNULL,
-            env={"PATH": os.environ["PATH"]},
+            env={"PATH": os.environ["PATH"], "HOME": self.scratch_home()},
             start_new_session=True,
             timeout=10,
         )
@@ -7099,7 +7158,7 @@ class AgentTests(unittest.TestCase):
         )
         self.assertEqual(result.stderr, "")
         self.assertTrue(
-            os.path.exists(os.path.join(workspace, ".ai", "stale.jsonl"))
+            os.path.exists(os.path.join(self.session_store(workspace), "stale.jsonl"))
         )
 
     def test_session_verbs_reject_conflicting_flags(self):
@@ -7160,15 +7219,16 @@ class AgentTests(unittest.TestCase):
         })
         output = self.prune_on_pty(workspace, b"y\r", prefix=("tui",))
         self.assertIn(b"prune 1 session older than 30 days? [y/N]", output)
-        self.assertIn(b"[session] pruned .ai/older-a.jsonl", output)
-        self.assertEqual(
-            os.listdir(os.path.join(workspace, ".ai")), ["current.jsonl"]
+        self.assertIn(
+            f"[session] pruned {self.session_store(workspace)}/older-a.jsonl".encode(),
+            output,
         )
+        self.assertEqual(os.listdir(self.session_store(workspace)), ["current.jsonl"])
 
     def test_tui_prune_without_candidates_is_silent_success(self):
         # Nothing past the cutoff means the TUI verb exits 0 with no
-        # output and no screen, and a missing .ai is the same quiet
-        # success.
+        # output and no screen, and a workspace with no store is the
+        # same quiet success.
         workspace = self.make_session_workspace({"current.jsonl": ("c\n", None)})
         result = self.run_tui_session_verb(["--prune", "30d"], workspace)
         self.assertEqual(result.returncode, 0)
@@ -7204,6 +7264,139 @@ class AgentTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(result.stdout, "")
                 self.assertIn(message, result.stderr)
+
+    def test_session_store_is_per_workspace_under_home(self):
+        # -S writes into $HOME/.ai/projects/<workspace-slug>/ and never
+        # into the workspace itself: the store levels this run creates
+        # are private, and the same -S name in a second workspace is an
+        # independent session that each --list shows only its own side
+        # of.
+        first = self.make_workspace({})
+        second = self.make_workspace({})
+        self.run_agent(
+            [text_response("first reply")],
+            "hello\n\n/exit\n\n",
+            workspace=first,
+            flags=("-S", "work"),
+        )
+        self.run_agent(
+            [text_response("second reply")],
+            "hello\n\n/exit\n\n",
+            workspace=second,
+            flags=("-S", "work"),
+        )
+        first_file = os.path.join(self.session_store(first), "work.jsonl")
+        second_file = os.path.join(self.session_store(second), "work.jsonl")
+        self.assertTrue(os.path.exists(first_file))
+        self.assertTrue(os.path.exists(second_file))
+        self.assertEqual(os.listdir(first), [])
+        self.assertEqual(os.listdir(second), [])
+        self.assertEqual(os.stat(self.session_store(first)).st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(self.session_store(second)).st_mode & 0o777, 0o700)
+        for listing_workspace, expected in ((first, "first reply"), (second, "second reply")):
+            with self.subTest(workspace=listing_workspace):
+                listing = self.run_session_verb(["--list"], listing_workspace)
+                self.assertEqual(listing.returncode, 0)
+                rows = listing.stdout.splitlines()
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0].split()[0], "work")
+                # What --list found is the store's own file, not the
+                # other workspace's.
+                with open(os.path.join(self.session_store(listing_workspace), "work.jsonl"), encoding="utf-8") as handle:
+                    self.assertIn(expected, handle.read())
+
+    def test_session_without_home_is_a_clean_error(self):
+        # A run that asks for a session but has no HOME ends before any
+        # request: exit 2 with the message on stderr, nothing written.
+        # --continue fails the same way when the store cannot be
+        # located, instead of silently continuing without one.
+        workspace = self.make_workspace({})
+        for flags in (["-S", "work"], ["--continue"]):
+            with self.subTest(flags=flags):
+                result = subprocess.run(
+                    [EXECUTABLE, "-C", workspace, *flags, "-exec", "hi"],
+                    capture_output=True,
+                    text=True,
+                    stdin=subprocess.DEVNULL,
+                    env={"PATH": os.environ["PATH"]},
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(
+                    "error: HOME is not set; session transcripts live under ~/.ai/projects",
+                    result.stderr,
+                )
+        self.assertFalse(os.path.exists(os.path.join(workspace, ".ai")))
+
+    def test_session_store_path_overflow_is_clean_error(self):
+        # HOME and the workspace slug can each approach the path
+        # buffer's size, so the joined store path can overflow: the run
+        # ends with the fit error before anything is written, never a
+        # truncated path.
+        workspace = self.make_workspace({})
+        result = subprocess.run(
+            [EXECUTABLE, "-C", workspace, "-S", "work", "-exec", "hi"],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            env={"PATH": os.environ["PATH"], "HOME": "h" * 380},
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("does not fit", result.stderr)
+        self.assertFalse(os.path.exists(os.path.join(workspace, ".ai")))
+
+    def test_legacy_workspace_sessions_stay_reachable_through_resume(self):
+        # Sessions saved by the old <workspace>/.ai layout are not
+        # migrated: --list and --prune do not see them, the prune can
+        # never delete them, and --resume still reads them by explicit
+        # path.
+        workspace = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
+        legacy = os.path.join(workspace, ".ai")
+        os.makedirs(legacy)
+        legacy_file = os.path.join(legacy, "old.jsonl")
+        with open(legacy_file, "w", encoding="utf-8") as handle:
+            handle.write(
+                '{"role":"user","content":"past"}\n'
+                '{"role":"assistant","content":"earlier"}\n'
+            )
+        os.utime(legacy_file, (1, 1))
+        listing = self.run_session_verb(["--list"], workspace)
+        self.assertEqual(listing.returncode, 0)
+        self.assertIn(
+            f"[session] no sessions in {self.session_store(workspace)}",
+            listing.stdout,
+        )
+        pruned = self.run_session_verb(["--prune", "30d"], workspace)
+        self.assertEqual(pruned.returncode, 0)
+        self.assertTrue(os.path.exists(legacy_file))
+        result, endpoint = self.run_agent(
+            [text_response("ok")],
+            "next\n\n/exit\n\n",
+            cwd=workspace,
+            flags=("--resume", ".ai/old.jsonl"),
+        )
+        self.assertIn("[session] resumed 2 messages from .ai/old.jsonl", result.stdout)
+
+    def test_session_flag_before_workspace_still_binds_store(self):
+        # Flags parse in argv order, so -S can precede -C; the target
+        # binds after the workspace is entered, and the banner proves it
+        # resolved the store for -C's workspace rather than the launch
+        # cwd.
+        workspace = self.make_workspace({})
+        result = subprocess.run(
+            [EXECUTABLE, "-S", "work", "-C", workspace],
+            input="/exit\n",
+            capture_output=True,
+            text=True,
+            env={"PATH": os.environ["PATH"], "HOME": self.scratch_home()},
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertIn(
+            f"Session: {self.session_store(workspace)}/work.jsonl", result.stdout
+        )
 
     def test_resume_missing_file_is_usage_error(self):
         with tempfile.TemporaryDirectory() as workspace:
@@ -7298,6 +7491,7 @@ class AgentTests(unittest.TestCase):
                 "AI_COMMAND_TIMEOUT_SECONDS": "2",
                 "NO_COLOR": "1",
                 "PATH": os.environ["PATH"],
+                "HOME": self.scratch_home(),
             },
         )
         os.close(slave)
@@ -7326,9 +7520,9 @@ class AgentTests(unittest.TestCase):
             self.skipTest("tmux is required for TUI resume forwarding")
         workspace = tempfile.TemporaryDirectory()
         self.addCleanup(workspace.cleanup)
-        os.makedirs(os.path.join(workspace.name, ".ai"))
+        os.makedirs(self.session_store(workspace.name))
         with open(
-            os.path.join(workspace.name, ".ai", "session.jsonl"), "w", encoding="utf-8"
+            os.path.join(self.session_store(workspace.name), "session.jsonl"), "w", encoding="utf-8"
         ) as handle:
             handle.write('{"role":"user","content":"saved question"}\n')
         endpoint = Endpoint([text_response("done")])
@@ -7344,6 +7538,7 @@ class AgentTests(unittest.TestCase):
                 "AI_TIMEOUT_SECONDS": "5",
                 "AI_COMMAND_TIMEOUT_SECONDS": "2",
                 "PATH": os.environ["PATH"],
+                "HOME": self.scratch_home(),
             }
         )
         subprocess.run(
@@ -7371,16 +7566,19 @@ class AgentTests(unittest.TestCase):
             if "resumed 1 messages" in output:
                 break
             time.sleep(0.2)
-        self.assertIn("resumed 1 messages from .ai/session.jsonl", output)
+        self.assertIn(
+            f"resumed 1 messages from {self.session_store(workspace.name)}/session.jsonl",
+            output,
+        )
 
     def test_tui_session_flag_is_forwarded(self):
         if shutil.which("tmux") is None:
             self.skipTest("tmux is required for TUI session forwarding")
         workspace = tempfile.TemporaryDirectory()
         self.addCleanup(workspace.cleanup)
-        os.makedirs(os.path.join(workspace.name, ".ai"))
+        os.makedirs(self.session_store(workspace.name))
         with open(
-            os.path.join(workspace.name, ".ai", "work.jsonl"), "w", encoding="utf-8"
+            os.path.join(self.session_store(workspace.name), "work.jsonl"), "w", encoding="utf-8"
         ) as handle:
             handle.write('{"role":"user","content":"saved question"}\n')
         endpoint = Endpoint([text_response("done")])
@@ -7396,6 +7594,7 @@ class AgentTests(unittest.TestCase):
                 "AI_TIMEOUT_SECONDS": "5",
                 "AI_COMMAND_TIMEOUT_SECONDS": "2",
                 "PATH": os.environ["PATH"],
+                "HOME": self.scratch_home(),
             }
         )
         subprocess.run(
@@ -7422,7 +7621,10 @@ class AgentTests(unittest.TestCase):
             if "resumed 1 messages" in output:
                 break
             time.sleep(0.2)
-        self.assertIn("resumed 1 messages from .ai/work.jsonl", output)
+        self.assertIn(
+            f"resumed 1 messages from {self.session_store(workspace.name)}/work.jsonl",
+            output,
+        )
 
     def test_streamed_text_prints_once_with_header(self):
         result, endpoint = self.run_agent(

@@ -57,8 +57,9 @@ Conventions:
 
 - Poll passively at long intervals: `tail /tmp/<session>-run.log`,
   `git diff --stat`, and the transcript line count at
-  `.ai/<session>.jsonl`. Keep the machine quiet while its suite runs —
-  no builds, no extra tmux (the TUI deadline tests flake under load).
+  `~/.ai/projects/<workspace-slug>/<session>.jsonl`. Keep the machine
+  quiet while its suite runs — no builds, no extra tmux (the TUI
+  deadline tests flake under load).
 - Pacing metrics from the transcript: count assistant `tool_calls` and
   find the first `apply_patch` index. Healthy is the first patch within
   ~10 tool calls and small sequenced diffs; pathology is dozens of

@@ -4,7 +4,8 @@ Proposals for the next features. Grounded in the current set: tools =
 `terminal` + `read_file`/`list_dir`/`apply_patch` + `task_state` +
 `start_job`/`job_status`/`stop_job` + `task`; flags `-C`, `--full-access`,
 `--no-shell`, `--ui`, `-f` (up to 8), `-m`, `-e`, `-t`, `--think`; skills support;
-sessions with `-S` (ephemeral default), `--continue`/`--resume`, and
+sessions with `-S` (ephemeral default, transcripts under
+`~/.ai/projects/<workspace-slug>/`), `--continue`/`--resume`, and
 `--list`/`--prune`; MAX_MESSAGES 24 with automatic
 compaction; default 128 rounds.
 
@@ -15,9 +16,9 @@ fills the buffer becomes a clean error and PATH fallback instead of a
 two-byte overflow / misresolved exec path).
 
 Done: add-named-sessions.md (`-S, --session <name>` writes
-`<workspace>/.ai/<name>.jsonl`; the default is ephemeral — no transcript
-and no `.ai/` created without `-S`; `--continue` resumes the newest
-`.jsonl` or the named one; `--resume` unchanged);
+`~/.ai/projects/<slug>/<name>.jsonl`; the default is ephemeral — no
+transcript and nothing written without `-S`; `--continue` resumes the
+newest store transcript or the named one; `--resume` unchanged);
 add-hostname-endpoints.md (getaddrinfo for `AI_API_URL` hostnames
 plus `fdatasync` on session appends); add-workspace-banner.md (banner
 line + working-directory system message);
@@ -81,8 +82,8 @@ name, mtime, size, line count — and `--prune <days>` (bare `30` or
 `30d`) unlinks the older ones after a `y` from the terminal or
 /dev/tty; the verbs stand alone, excluding each other, `-S`,
 `--continue`, and `--resume`, and dispatch from `ai tui` before any
-screen or backend exists, with the workspace entered so `.ai` resolves
-under `-C`; the cleanup add-named-sessions.md deferred);
+screen or backend exists, with the workspace entered so the store
+resolves under `-C`; the cleanup add-named-sessions.md deferred);
 add-atomic-patched-file-saves.md (save_patched_file writes a
 sibling .tmp.<pid> file, fchmods it to the original's mode, fsyncs,
 and renames it over the target, unlinking the temp on every failure
@@ -91,7 +92,20 @@ apply_patch was editing; rename needing only directory write makes a
 0444 target in a writable directory patchable, an intended widening
 pinned by a test, and a hard-kill .tmp leftover is the accepted
 residual; implemented by a supervised one-shot session, reviewed and
-steered through --continue).
+steered through --continue);
+move-sessions-to-home.md (`-S` transcripts move from
+`<workspace>/.ai/<name>.jsonl` to
+`~/.ai/projects/<slug>/<name>.jsonl`, the slug the absolute workspace
+path with every '/' turned to '-' — the `~/.claude/projects`
+convention, so the workspace itself is never written to; the target
+binds after the workspace is entered, so `-S` may precede `-C`; the
+store chain mkdirs 0700 at first append; `--list`/`--prune`/unnamed
+`--continue` stay scoped to the workspace's store, so one name in two
+workspaces is two sessions; HOME unset with `-S` or `--continue` is a
+clean exit-2 startup error, as is a store path too long for the buffer;
+no auto-migration — legacy workspace `.ai/*.jsonl` stay reachable
+through `--resume` only — and renaming a workspace orphans its
+sessions; `.gitignore` drops the workspace `.ai/`).
 
 ## Tier 2 — bigger bets
 
@@ -115,9 +129,10 @@ add-parallel-tasks.md (several `task` calls in one model response run
 concurrently in a fixed-width table drained at the end of
 process_tool_calls, results appended in call order, the depth-1 guard
 unchanged) and add-child-transcripts.md (with a session active each
-task child writes its own `.ai/tasks/<stem>.t<n>.jsonl` through the
-external `--resume` path; without a session nothing changes and `.ai/`
-is still never created).
+task child writes its own
+`~/.ai/projects/<slug>/<stem>.t<n>.jsonl` through the external
+`--resume` path; without a session nothing changes and no store
+directory is created).
 
 Considered and set aside: workspace checkpoints with `/undo` (git
 already covers every repo this agent works in), an internal fetch tool

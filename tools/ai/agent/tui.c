@@ -236,7 +236,7 @@ usage (FILE *stream)
                    "-C, --cwd <dir>      set the workspace directory\n"
                    "--full-access        run commands without approval\n"
                    "--quiet              fold AI command output (same as /quiet)\n"
-                   "-S, --session <name> save the transcript to .ai/<name>.jsonl\n"
+                   "-S, --session <name> save under ~/.ai/projects/<workspace>/<name>.jsonl\n"
                    "--continue           resume the newest saved session, or -S <name>'s\n"
                    "--resume <file>      resume a specific session file\n"
                    "-f <file>            attach a text file to the first prompt\n"
@@ -270,8 +270,9 @@ usage (FILE *stream)
                    "the OS-level workspace sandbox, and NO_COLOR to disable styling.\n");
 }
 
-/* Mirror of the backend's rule: the name becomes a filename under .ai/,
-   so it must be a plain name with no separators or directory aliases. */
+/* Mirror of the backend's rule: the name becomes a filename in the
+   store, so it must be a plain name with no separators or directory
+   aliases. */
 static int
 valid_session_name (const char *name)
 {
@@ -304,10 +305,10 @@ parse_prune_days (const char *text, long *days)
   return 0;
 }
 
-/* --list and --prune read .ai under the workspace, so the verb enters
-   it the way the backend's enter_workspace does before scanning; the
-   resolved-directory error messages match so both entry points read the
-   same. */
+/* --list and --prune read the session store derived from the workspace,
+   so the verb enters it the way the backend's enter_workspace does
+   before scanning; the resolved-directory error messages match so both
+   entry points read the same. */
 static int
 enter_workspace_for_verb (void)
 {
@@ -1498,8 +1499,8 @@ tui_main (int argc, char **argv)
     return 2;
   /* --list and --prune are pre-flight verbs here too: they report on or
      clean up saved transcripts and exit before any screen or backend
-     exists, with the workspace entered so .ai resolves under -C like
-     every other session operation. */
+     exists, with the workspace entered so the store resolves under -C
+     like every other session operation. */
   if (session_verb != 0)
     {
       if (enter_workspace_for_verb () < 0)

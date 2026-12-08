@@ -25,6 +25,7 @@ class LispPluginTests(unittest.TestCase):
     # AgentTests would re-run all of its test methods a second time too.
     run_agent = test_agent.AgentTests.run_agent
     make_workspace = test_agent.AgentTests.make_workspace
+    scratch_home = test_agent.AgentTests.scratch_home
 
     def write_lisp_plugin(self, root, name, body):
         os.makedirs(root, exist_ok=True)

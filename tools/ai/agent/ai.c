@@ -1686,8 +1686,8 @@ export_tool_result (const char *call_id, size_t start, char *buffer,
    JSON object, so each one is decoded with the embedded cJSON and
    printed as a ## section; a tool call becomes one fenced block with
    its result inside. An explicit path is used verbatim; otherwise the
-   Markdown lands beside the transcript (.ai/<session>.md or
-   <resume>.md) or in conversation.md when the run is ephemeral. */
+   Markdown lands beside the transcript (in the store, or beside a
+   --resume file) or in conversation.md when the run is ephemeral. */
 static void
 export_conversation (const char *path_argument)
 {
@@ -1988,11 +1988,13 @@ print_one_shot_info (void)
                    transport_api_port (), transport_api_path ());
 }
 
-/* Transcript persistence is opt-in: -S <name> targets .ai/<name>.jsonl,
-   --resume keeps appending to its file, and --continue picks the newest
-   saved .jsonl under .ai (the -S one when a name is given). With none of
-   them the run is ephemeral and .ai/ is never created. The target was
-   chosen by -S at parse time; --resume and --continue set it below. */
+/* Transcript persistence is opt-in: -S <name> targets its file in the
+   workspace's store under ~/.ai/projects, --resume keeps appending to
+   its file, and --continue picks the newest saved .jsonl in the store
+   (the -S one when a name is given). With none of them the run is
+   ephemeral and nothing is written anywhere. The -S target was bound
+   after the workspace was entered; --resume and --continue set theirs
+   below. */
 static int
 open_session (void)
 {
@@ -2007,17 +2009,17 @@ open_session (void)
     }
   else if (cli_session_continue ())
     {
-      if (!session_named ())
-        find_newest_session ();
+      if (!session_named () && find_newest_session () < 0)
+        return -1;
       if (session_target ()[0] == 0 || msg_resume (session_target ()) < 0)
         {
           /* A named session is an explicit opt-in, so a missing one still
-             starts recording at .ai/<name>.jsonl; unnamed --continue with
+             starts recording at its store target; unnamed --continue with
              nothing to find stays ephemeral. */
           if (!session_named ())
             session_target_clear ();
           print_formatted ("[session] no previous session in %s; starting fresh\n",
-                           session_named () ? session_target () : ".ai");
+                           session_named () ? session_target () : session_store ());
         }
     }
   return 0;
@@ -2042,11 +2044,17 @@ ai_main (int argc, char **argv)
   session_subagent_set (subagent_depth);
   if (enter_workspace () < 0)
     return 2;
+  /* The store is keyed by the workspace entered above; bind -S's target
+     now, before the banner or a verb could print or scan a session
+     path. A run that names a session but cannot locate the store ends
+     here, the same clean startup error the config module gives. */
+  if (session_bind () < 0)
+    return 2;
   /* --list and --prune are pre-flight verbs: they report on or clean up
      saved transcripts and exit before any conversation, session file, or
-     one-shot prompt exists. They run with the workspace entered so .ai
-     resolves under -C like every other session operation; their failures
-     are file errors, not usage errors. */
+     one-shot prompt exists. They run with the workspace entered so the
+     store resolves under -C like every other session operation; their
+     failures are file errors, not usage errors. */
   if (cli_session_verb () != 0)
     {
       int verb_status;
