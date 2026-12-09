@@ -583,15 +583,22 @@ destroy_panes (void)
     }
 }
 
+/* Seconds since the request began, floored at zero. */
+static long
+working_wait (void)
+{
+  long waited = ai_request_active ? (long)(time (NULL) - ai_request_started) : 0;
+
+  return waited < 0 ? 0 : waited;
+}
+
 /* The working status with the elapsed wait folded in: the reasoning phase
    of a stream emits deltas the scanner discards, so "how long has it been
    quiet" is the one fact the border can surface. */
 static const char *
 working_status (char *buffer, size_t capacity)
 {
-  long waited = ai_request_active ? (long)(time (NULL) - ai_request_started) : 0;
-
-  snprintf (buffer, capacity, " AI is working (%lds) ", waited < 0 ? 0 : waited);
+  snprintf (buffer, capacity, " AI is working (%lds) ", working_wait ());
   return buffer;
 }
 
@@ -613,16 +620,48 @@ jobs_status_text (char *buffer, size_t capacity)
   return buffer;
 }
 
+/* The working wait and the jobs elapsed live on the commands pane's border
+   — except while F2 maximizes the thoughts pane and hides the commands one,
+   when the thoughts border carries those facts instead. Every status change
+   and the aging tick redraw this pane. */
+static PaneId
+status_border_pane (void)
+{
+  return pane_layout == PANE_LAYOUT_MAX_THOUGHTS ? PANE_THOUGHTS : PANE_COMMANDS;
+}
+
 static void
 draw_pane_status (PaneId pane_id, WINDOW *border, int height, int width)
 {
   char working[80];
   char jobs[128];
-  const char *status = pane_id == PANE_THOUGHTS && live_steering_active ? " Live steering "
-                       : pane_id == PANE_COMMANDS && ai_request_active  ? working_status (working, sizeof (working))
-                       : pane_id == PANE_COMMANDS                        ? jobs_status_text (jobs, sizeof (jobs))
-                                                                        : "";
-  int column = width - (int)strlen (status) - 2;
+  char composed[160];
+  const char *status;
+  int column;
+
+  if (pane_id == PANE_THOUGHTS && live_steering_active && pane_layout == PANE_LAYOUT_MAX_THOUGHTS
+      && ai_request_active)
+    {
+      /* Every TUI request opens live steering alongside it, so while F2
+         maximizes the thoughts pane the wait the hidden commands border
+         carried joins the steering notice on this one border. */
+      snprintf (composed, sizeof (composed), " Live steering - AI is working (%lds) ",
+                working_wait ());
+      status = composed;
+    }
+  else if (pane_id == PANE_THOUGHTS && live_steering_active)
+    status = " Live steering ";
+  else if (pane_id == PANE_THOUGHTS && pane_layout == PANE_LAYOUT_MAX_THOUGHTS)
+    /* The commands pane is hidden, so the facts its border carried — the
+       wait while a request runs, the jobs elapsed — move here. */
+    status = ai_request_active ? working_status (working, sizeof (working))
+                               : jobs_status_text (jobs, sizeof (jobs));
+  else if (pane_id == PANE_COMMANDS)
+    status = ai_request_active ? working_status (working, sizeof (working))
+                               : jobs_status_text (jobs, sizeof (jobs));
+  else
+    status = "";
+  column = width - (int)strlen (status) - 2;
 
   if (column < 3)
     return;
@@ -698,6 +737,11 @@ create_pane (PaneId pane_id, int height, int start_y, const char *title)
   box (pane->border, 0, 0);
   mvwprintw (pane->border, 0, 2, " %s%s ", title, marker);
   draw_pane_status (pane_id, pane->border, height, terminal_width);
+  /* box() redraws the whole edge, erasing any scroll offset printed on
+     it; a pane that is scrolled re-prints its offset so the indicator
+     survives border refreshes. */
+  if (pane->view_offset != 0)
+    mvwprintw (pane->border, 0, terminal_width - 12, " %5d ", pane->view_offset);
   wnoutrefresh (pane->border);
   prefresh (pane->pad, visible_pane_start (pane, height - 2), 0, start_y + 1, 1,
             start_y + height - 2, terminal_width - 2);
@@ -717,6 +761,12 @@ redraw_pane_border (PaneId pane_id)
   box (panes[pane_id].border, 0, 0);
   mvwprintw (panes[pane_id].border, 0, 2, " %s%s ", title, selected_pane == pane_id ? " [*]" : "");
   draw_pane_status (pane_id, panes[pane_id].border, height, terminal_width);
+  /* box() redraws the whole edge, erasing any scroll offset printed on
+     it; a pane that is scrolled re-prints its offset so the indicator
+     survives border refreshes. */
+  if (panes[pane_id].view_offset != 0)
+    mvwprintw (panes[pane_id].border, 0, terminal_width - 12, " %5d ",
+               panes[pane_id].view_offset);
   wnoutrefresh (panes[pane_id].border);
   prefresh (panes[pane_id].pad, visible_pane_start (&panes[pane_id], height - 2), 0, start_y + 1, 1,
             start_y + height - 2, terminal_width - 2);
@@ -732,7 +782,9 @@ set_pane_status (PaneId pane_id, int active)
   if (*state == active)
     return;
   *state = active;
-  redraw_pane_border (pane_id);
+  /* A request transition redraws whichever border carries the fact: the
+     commands one, or the thoughts one while F2 hides it. */
+  redraw_pane_border (pane_id == PANE_COMMANDS ? status_border_pane () : pane_id);
 }
 
 /* The [jobs] marker only feeds the status line; the pane keeps silent. */
@@ -756,7 +808,7 @@ update_jobs_status (const char *text)
     }
   else
     snprintf (jobs_status_prefix, sizeof (jobs_status_prefix), " jobs: %.60s ", text);
-  redraw_pane_border (PANE_COMMANDS);
+  redraw_pane_border (status_border_pane ());
 }
 
 static void
@@ -1543,11 +1595,13 @@ tui_main (int argc, char **argv)
       read_agent_output (agent_stdout, &agent_exited);
       /* Two border numbers age without keys: the working wait while a
          request runs, and the job elapsed while a job runs; refresh the
-         border about once a second so they move without a key. */
+         border that carries them — the commands one, or the thoughts one
+         while F2 hides it — about once a second so they move without a
+         key. */
       if ((ai_request_active || jobs_longest_at_line >= 0) && time (NULL) != status_second)
         {
           status_second = time (NULL);
-          redraw_pane_border (PANE_COMMANDS);
+          redraw_pane_border (status_border_pane ());
         }
       /* The quit hint outlives its two seconds: once the window closes
          with no second press, the input title returns to the key hints

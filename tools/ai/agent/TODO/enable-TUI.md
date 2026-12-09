@@ -31,6 +31,12 @@ Implemented behavior:
 - Splits the content area equally by default. `F2` maximizes the thoughts
   pane and `F3` maximizes the command pane; pressing either key again restores
   the equal split.
+- While `F2`'s maximize holds, the thoughts pane's bottom status line carries
+  the facts the hidden command pane's border would have shown: the live
+  steering notice joined with the request wait (`Live steering - AI is working
+  (Ns)`), or the running-jobs elapsed when the agent is idle. The status
+  redraws and its seconds age on whichever border currently carries it, and a
+  pane's scroll offset survives border refreshes.
 - Switches the input title automatically between `Prompt` and `Decision`
   modes according to the backend prompt.
 - Routes the same input box to normal prompts, tool decisions, and live

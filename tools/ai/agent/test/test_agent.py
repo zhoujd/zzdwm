@@ -5437,6 +5437,94 @@ class AgentTests(unittest.TestCase):
             time.sleep(0.2)
         self.assertFalse(session_alive(), "the second press of the pair did not quit the TUI")
 
+    def test_tui_f2_carries_status_while_maximized(self):
+        # F2 hides the commands pane, and with it the border that showed the
+        # working wait; the maximized thoughts border carries the same fact
+        # so the heartbeat survives the maximize, and comes back on restore.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the F2 status carry")
+        server = f"ai-tui-f2-status-{os.getpid()}"
+        endpoint = Endpoint([text_response("done")], delay=12)
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "20",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-s", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+
+        def pane_text():
+            return subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True, capture_output=True, text=True, timeout=5,
+            ).stdout
+
+        deadline = time.monotonic() + 5
+        output = ""
+        while time.monotonic() < deadline:
+            output = pane_text()
+            if "Every command is shown" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("Every command is shown", output)
+        subprocess.run(["tmux", "send-keys", "-t", server, "hello"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 5
+        working = ""
+        while time.monotonic() < deadline:
+            working = pane_text()
+            if "AI is working" in working:
+                break
+            time.sleep(0.2)
+        self.assertIn("AI is working", working, f"working status missing before F2:\n{working}")
+        # F2 maximizes the thoughts pane: the commands pane and its border
+        # disappear, and the working status reappears on the thoughts one.
+        subprocess.run(["tmux", "send-keys", "-t", server, "F2"], check=True)
+        deadline = time.monotonic() + 5
+        maximized = ""
+        while time.monotonic() < deadline:
+            maximized = pane_text()
+            if "AI Command Status" not in maximized:
+                break
+            time.sleep(0.2)
+        self.assertNotIn(
+            "AI Command Status", maximized, f"thoughts pane not maximized:\n{maximized}"
+        )
+        self.assertIn(
+            "AI is working", maximized, f"working status lost on maximize:\n{maximized}"
+        )
+        # A second F2 restores the equal split and the commands border.
+        subprocess.run(["tmux", "send-keys", "-t", server, "F2"], check=True)
+        deadline = time.monotonic() + 5
+        restored = ""
+        while time.monotonic() < deadline:
+            restored = pane_text()
+            if "AI Command Status" in restored:
+                break
+            time.sleep(0.2)
+        self.assertIn("AI Command Status", restored)
+        self.assertIn(
+            "AI is working", restored, f"working status lost on restore:\n{restored}"
+        )
+        # C-Q is the one-press exit; F1 needs a pair now.
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
+
     def test_tui_quiet_toggles_command_output_folding(self):
         # /quiet means the same thing in the TUI as in the plain terminal:
         # the backend folds command output, and the reply lands in the
