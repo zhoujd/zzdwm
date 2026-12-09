@@ -37,6 +37,12 @@ Implemented behavior:
   (Ns)`), or the running-jobs elapsed when the agent is idle. The status
   redraws and its seconds age on whichever border currently carries it, and a
   pane's scroll offset survives border refreshes.
+- Ends every response with a `[You]:` cue row in the thoughts pane, the same
+  marker tty mode prints, so the last row always says whose turn it is. The
+  submit echo under a cue adds only its text instead of a second `[You]` row;
+  the startup prompt gets no cue, keeping the banner's model and timeout line
+  visible on short terminals; steering and decision echoes (which get no cue)
+  keep their own marker.
 - Switches the input title automatically between `Prompt` and `Decision`
   modes according to the backend prompt.
 - Routes the same input box to normal prompts, tool decisions, and live

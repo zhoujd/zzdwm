@@ -5525,6 +5525,117 @@ class AgentTests(unittest.TestCase):
         # C-Q is the one-press exit; F1 needs a pair now.
         subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
 
+    def test_tui_prompt_cue_marks_end_of_response(self):
+        # tty mode ends every response with a [You] prompt; the TUI shows
+        # the same cue as the last thoughts row, so the end of a response
+        # is visible without waiting for the next submit. The startup
+        # prompt gets no cue row (the banner's model line stays visible);
+        # the first echo carries its own marker and the cue closes the
+        # response. On later turns the echo under a pending cue adds only
+        # its text, so markers never double up.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the prompt cue")
+        server = f"ai-tui-prompt-cue-{os.getpid()}"
+        endpoint = Endpoint([text_response("done answer"), text_response("second reply")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "5",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-s", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+
+        def pane_text():
+            return subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True, capture_output=True, text=True, timeout=5,
+            ).stdout
+
+        deadline = time.monotonic() + 5
+        startup = ""
+        while time.monotonic() < deadline:
+            startup = pane_text()
+            if "Every command is shown" in startup and "command timeout" in startup:
+                break
+            time.sleep(0.2)
+        self.assertIn(
+            "command timeout", startup, f"startup banner pushed out of the pane:\n{startup}"
+        )
+        self.assertEqual(
+            startup.count("[You]:"), 0, f"startup prompt must not get a cue row:\n{startup}"
+        )
+        subprocess.run(["tmux", "send-keys", "-t", server, "hello"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 8
+        exchanged = ""
+        while time.monotonic() < deadline:
+            exchanged = pane_text()
+            if "done answer" in exchanged and exchanged.count("[You]:") == 2:
+                break
+            time.sleep(0.2)
+        self.assertIn("done answer", exchanged, f"response missing:\n{exchanged}")
+        self.assertEqual(
+            exchanged.count("[You]:"),
+            2,
+            f"expected the echo marker plus the end-of-response cue, no more:\n{exchanged}",
+        )
+        self.assertIn("hello", exchanged)
+        # The end-of-response cue sits below the response it closes.
+        self.assertLess(
+            exchanged.index("done answer"),
+            exchanged.rindex("[You]:"),
+            f"cue not after the response:\n{exchanged}",
+        )
+        # A second turn: the pending cue row is the marker for this submit's
+        # echo, which adds only its text — never a stacked duplicate marker.
+        # The first exchange's marker may have scrolled off the pane's top,
+        # so assert on row structure, not on the visible count.
+        subprocess.run(["tmux", "send-keys", "-t", server, "again"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 8
+        reexchanged = ""
+        while time.monotonic() < deadline:
+            reexchanged = pane_text()
+            if (
+                "second reply" in reexchanged
+                and reexchanged.rindex("[You]:") > reexchanged.index("second reply")
+            ):
+                break
+            time.sleep(0.2)
+        self.assertIn("second reply", reexchanged, f"second response missing:\n{reexchanged}")
+        # Each pane row runs between the left and right border bars.
+        rows = [
+            line[1:].strip().rstrip("│").strip()
+            for line in reexchanged.splitlines()
+            if line.startswith("│")
+        ]
+        again_row = next((i for i, row in enumerate(rows) if row == "again"), -1)
+        self.assertGreater(again_row, 0, f"second echo row missing:\n{reexchanged}")
+        self.assertEqual(rows[again_row - 1], "[You]:", f"echo not under the cue:\n{reexchanged}")
+        for i in range(1, len(rows)):
+            self.assertFalse(
+                rows[i] == "[You]:" and rows[i - 1] == "[You]:",
+                f"stacked [You]: rows mean a duplicate marker:\n{reexchanged}",
+            )
+        # C-Q is the one-press exit; F1 needs a pair now.
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
+
     def test_tui_quiet_toggles_command_output_folding(self):
         # /quiet means the same thing in the TUI as in the plain terminal:
         # the backend folds command output, and the reply lands in the

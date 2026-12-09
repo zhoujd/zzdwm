@@ -108,6 +108,14 @@ static int partial_row;      /* first pad row the paint occupies */
 static int partial_rows;     /* pad rows the paint currently spans */
 static int partial_pane = -1; /* pane holding the paint; -1 when there is none */
 static int partial_in_state;  /* the paint sits inside the task-state block */
+/* The backend's [You] turn prompt was written into the pane as the
+   end-of-response cue; the submit echo then adds only its text beneath it,
+   instead of a second [You] row. */
+static int prompt_cue_pending;
+/* The startup prompt already passed. It ends no response and follows the
+   banner immediately, so a cue row there would push the model/timeout line
+   out of the pane's visible tail on short terminals; later prompts cue. */
+static int prompt_cue_past_startup;
 static InputMode input_mode = INPUT_MULTILINE;
 static int full_access;
 /* --quiet, forwarded verbatim: the backend owns the fold, and hiding
@@ -1177,6 +1185,18 @@ display_agent_line (const char *line)
     {
       if (hint != NULL)
         write_line (PANE_THOUGHTS, hint);
+      if (strcmp (line, "[You]: ") == 0)
+        {
+          if (prompt_cue_past_startup)
+            {
+              /* tty mode ends every response with this prompt; writing it
+                 into the pane gives the TUI the same cue, so the last row
+                 always says whose turn it is. */
+              write_line (PANE_THOUGHTS, "[You]:");
+              prompt_cue_pending = 1;
+            }
+          prompt_cue_past_startup = 1;
+        }
       handle_agent_prompt (line);
       return;
     }
@@ -1299,7 +1319,12 @@ submit_input (int agent_stdin, const char *line)
     }
   if (length != 0)
     {
-      write_line (PANE_THOUGHTS, "[You]:");
+      if (prompt_cue_pending)
+        /* The turn prompt's cue row is already the last thoughts line;
+           the echo adds only the text beneath it. */
+        prompt_cue_pending = 0;
+      else
+        write_line (PANE_THOUGHTS, "[You]:");
       write_multiline (PANE_THOUGHTS, line);
       /* The echo must reach the screen at once: a live-steering lull has
          the agent printing nothing, and the pad would otherwise hold the
