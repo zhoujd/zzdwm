@@ -1,0 +1,12 @@
+services:
+  ai-proxy:
+    image: mitmproxy/mitmproxy:latest
+    network_mode: host
+    command: >
+      mitmdump 
+      -s /scripts/upgrade_https.py
+      --listen-host 127.0.0.1
+      --listen-port 8090
+    volumes:
+      - ./upgrade_https.py:/scripts/upgrade_https.py:ro
+    restart: unless-stopped
