@@ -2,11 +2,28 @@ services:
   ai-proxy:
     image: mitmproxy/mitmproxy:latest
     network_mode: host
-    command: >
-      mitmdump 
-      -s /scripts/upgrade_https.py
+    # Compose interpolates AI_UPSTREAM from .env (see .env.example).
+    # http:// and https:// upstreams both work; AI_SSL_INSECURE=1 adds
+    # --ssl-insecure for upstreams with self-signed certificates.
+    command: >-
+      mitmdump
       --listen-host 127.0.0.1
       --listen-port 8090
+      --mode reverse:${AI_UPSTREAM:-http://10.11.70.11:8090}
+      ${AI_SSL_INSECURE:+--ssl-insecure}
+      -s /scripts/ai_proxy.py
+    env_file:
+      - path: .env
+        required: false
+    # The addon reads AI_API_KEY from the process environment; without
+    # this passthrough the injection silently no-ops.
+    environment:
+      AI_API_KEY: ${AI_API_KEY:-}
     volumes:
-      - ./upgrade_https.py:/scripts/upgrade_https.py:ro
+      - ./ai_proxy.py:/scripts/ai_proxy.py:ro
+      # Persists the mitmproxy CA so https clients can trust it.
+      - mitmproxy-certs:/home/mitmproxy/.mitmproxy
     restart: unless-stopped
+
+volumes:
+  mitmproxy-certs:

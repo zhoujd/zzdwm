@@ -22,3 +22,6 @@ TAGS
 GPATH
 GRTAGS
 GTAGS
+
+# Local AI proxy secrets (see docker/proxy/ai-proxy/.env.example)
+docker/proxy/ai-proxy/.env
