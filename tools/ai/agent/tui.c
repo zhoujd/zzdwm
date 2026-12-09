@@ -652,23 +652,10 @@ draw_pane_status (PaneId pane_id, WINDOW *border, int height, int width)
   else if (pane_id == PANE_THOUGHTS && live_steering_active)
     status = " Live steering ";
   else if (pane_id == PANE_THOUGHTS && pane_layout == PANE_LAYOUT_MAX_THOUGHTS)
-    {
-      /* The commands pane is hidden, so the facts its border carried —
-         the wait while a request runs, the jobs elapsed — move here, and
-         the transcript's line count fills the quiet case. */
-      if (ai_request_active)
-        status = working_status (working, sizeof (working));
-      else
-        {
-          status = jobs_status_text (jobs, sizeof (jobs));
-          if (status[0] == 0 && panes[PANE_THOUGHTS].line_count > 0)
-            {
-              snprintf (composed, sizeof (composed), " %d lines ",
-                        panes[PANE_THOUGHTS].line_count);
-              status = composed;
-            }
-        }
-    }
+    /* The commands pane is hidden, so the facts its border carried — the
+       wait while a request runs, the jobs elapsed — move here. */
+    status = ai_request_active ? working_status (working, sizeof (working))
+                               : jobs_status_text (jobs, sizeof (jobs));
   else if (pane_id == PANE_COMMANDS)
     status = ai_request_active ? working_status (working, sizeof (working))
                                : jobs_status_text (jobs, sizeof (jobs));
