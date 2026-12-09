@@ -5525,6 +5525,35 @@ class AgentTests(unittest.TestCase):
         # C-Q is the one-press exit; F1 needs a pair now.
         subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
 
+    def test_tui_f2_idle_status_shows_line_count(self):
+        # With nothing running, the maximized thoughts border still carries
+        # one quiet fact: how many lines the transcript holds. The banner's
+        # "type lines while" would false-match a plain search, so the count
+        # must land on a bottom border row.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the F2 idle status")
+        server = f"ai-tui-f2-idle-{os.getpid()}"
+        pane_text, _ = self.launch_tui(server)
+        subprocess.run(["tmux", "send-keys", "-t", server, "F2"], check=True)
+        deadline = time.monotonic() + 5
+        maximized = ""
+        while time.monotonic() < deadline:
+            maximized = pane_text()
+            if "AI Command Status" not in maximized:
+                break
+            time.sleep(0.2)
+        self.assertNotIn(
+            "AI Command Status", maximized, f"thoughts pane not maximized:\n{maximized}"
+        )
+        borders = [line for line in maximized.splitlines() if line.startswith("└")]
+        self.assertTrue(
+            any(" lines " in line for line in borders),
+            f"line count missing from the idle border:\n{maximized}",
+        )
+        self.assertNotIn("AI is working", maximized)
+        # C-Q is the one-press exit; F1 needs a pair now.
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
+
     def test_tui_quiet_toggles_command_output_folding(self):
         # /quiet means the same thing in the TUI as in the plain terminal:
         # the backend folds command output, and the reply lands in the
