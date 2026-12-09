@@ -1,5 +1,7 @@
 # Proposal: Native Web Search (`ai search` & Agent `web_search` Tool)
 
+Status: Deferred as NO good search candidates
+
 ## Goal
 Add web search to `ai` as both a standalone subcommand (`ai search`) and a built-in
 agent tool (`web_search`), written in plain C, while keeping the single statically
