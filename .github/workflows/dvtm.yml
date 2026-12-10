@@ -33,7 +33,7 @@ jobs:
         working-directory: tools/dvtm
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -107,7 +107,7 @@ jobs:
           apk add --no-cache \
             file gcc git make musl-dev ncurses-dev ncurses-static
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -124,7 +124,7 @@ jobs:
           ./dvtm -v
 
       - name: Upload static binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dvtm-linux-static
           path: |

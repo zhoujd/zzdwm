@@ -31,7 +31,7 @@ jobs:
         working-directory: tools/MicroEMACS
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -80,7 +80,7 @@ jobs:
           tar -tzf microemacs-*.tar.gz | grep -q '/main.c$'
 
       - name: Upload source package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: microemacs-source-package
           path: tools/MicroEMACS/microemacs-*.tar.gz
@@ -102,7 +102,7 @@ jobs:
         working-directory: .
         run: apk add --no-cache file gcc git make musl-dev ncurses-dev ncurses-static libbsd-dev libbsd-static
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -146,7 +146,7 @@ jobs:
           cp ./me dist/me-linux-minimal
 
       - name: Upload Linux binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: microemacs-linux-binaries
           path: tools/MicroEMACS/dist/*
@@ -164,7 +164,7 @@ jobs:
       WINEDLLOVERRIDES: mscoree,mshtml=
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -202,7 +202,7 @@ jobs:
           cp ./me.exe dist/me-windows-minimal.exe
 
       - name: Upload Windows binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: microemacs-windows-binaries
           path: tools/MicroEMACS/dist/*
@@ -217,7 +217,7 @@ jobs:
         working-directory: tools/MicroEMACS
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -233,7 +233,7 @@ jobs:
           test -s doc/microemacs.pdf
 
       - name: Upload PDF manual
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: microemacs-pdf-manual
           path: tools/MicroEMACS/doc/microemacs.pdf
