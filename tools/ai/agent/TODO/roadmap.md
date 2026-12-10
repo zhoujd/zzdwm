@@ -125,9 +125,11 @@ one-shot too, `--no-lisp-tools` strips the registry from the schema
 and propagates to subagents, and `/plugins` lists tools).
 
 Proposed (2026-12-10) from the lisp-tools close-out and the
-supervised-run monitoring: add-lisp-let.md (a `let` special form — one
-frame consed onto the environment's assoc chain, binding not
-assignment, so handler temporaries stop being session globals);
+supervised-run monitoring: add-lisp-let.md (the `let`/`let*`
+pair — one frame consed onto the environment's assoc chain, binding
+not assignment, `let*` initializing each value against the frame built
+so far so dependent locals stop nesting; handler temporaries stop
+being session globals);
 add-lisp-number-strings.md (`string-to-number` with full-string strtod
 acceptance and `number-to-string` printing `%g` like writeObject, the
 conversion the all-string tool parameters have always lacked);
