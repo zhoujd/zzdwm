@@ -713,6 +713,147 @@ host_getenv (int argc, const char *const *argv, char *result, size_t result_size
   return TINY_LISP_HOST_STRING;
 }
 
+/* ai-json — the JSON bridge's print half: parse the text with the
+   vendored cJSON and render it as S-expression source, the form read
+   accepts.  Objects become alists of ("key" . value) pairs, arrays
+   become lists, true becomes t, false and null become nil, and
+   numbers and strings become themselves.  The host ABI carries
+   strings, so the round trip is read-of-print — two steps, but each
+   is trivial.  Unparseable text, a cJSON type the mapping does not
+   carry, or output past the host result bound fails the host call,
+   which the evaluator reports as an error. */
+typedef struct JsonBuffer {
+  char *data;
+  size_t length, capacity;
+} JsonBuffer;
+
+static int
+json_buffer_putc (JsonBuffer *buffer, char ch)
+{
+  if (buffer->length + 1 >= buffer->capacity) {
+    char *data = realloc (buffer->data, buffer->capacity * 2 + 256);
+
+    if (data == NULL)
+      return 0;
+    buffer->data = data;
+    buffer->capacity = buffer->capacity * 2 + 256;
+  }
+  buffer->data[buffer->length++] = ch;
+  buffer->data[buffer->length] = 0;
+  return 1;
+}
+
+static int
+json_puts (JsonBuffer *buffer, const char *string)
+{
+  for (const char *scan = string; *scan != 0; ++scan)
+    if (!json_buffer_putc (buffer, *scan))
+      return 0;
+  return 1;
+}
+
+/* The readable-string rules writeObject applies, so strings round
+   trip through read with quotes, tabs, newlines, and backslashes
+   intact. */
+static int
+json_escape (JsonBuffer *buffer, const char *string)
+{
+  static const char specials[] = "\"\t\r\n\\";
+  static const char *const escaped[] = {
+    "\\\"", "\\t", "\\r", "\\n", "\\\\"
+  };
+  const char *special;
+
+  for (const char *scan = string; *scan != 0; ++scan) {
+    special = strchr (specials, *scan);
+    if (special == NULL) {
+      if (!json_buffer_putc (buffer, *scan))
+        return 0;
+    } else if (!json_puts (buffer, escaped[special - specials]))
+      return 0;
+  }
+  return 1;
+}
+
+static int
+json_write (JsonBuffer *buffer, const cJSON *item)
+{
+  char number[64];
+
+  if (cJSON_IsTrue (item))
+    return json_puts (buffer, "t");
+  if (cJSON_IsFalse (item) || cJSON_IsNull (item))
+    return json_puts (buffer, "nil");
+  if (cJSON_IsString (item)) {
+    if (!json_buffer_putc (buffer, '"'))
+      return 0;
+    if (!json_escape (buffer, item->valuestring != NULL
+                      ? item->valuestring : ""))
+      return 0;
+    return json_buffer_putc (buffer, '"');
+  }
+  if (cJSON_IsNumber (item)) {
+    snprintf (number, sizeof (number), "%g", item->valuedouble);
+    return json_puts (buffer, number);
+  }
+  if (cJSON_IsObject (item) || cJSON_IsArray (item)) {
+    int object = cJSON_IsObject (item);
+    int first = 1;
+
+    if (!json_buffer_putc (buffer, '('))
+      return 0;
+    for (const cJSON *child = item->child; child != NULL;
+         child = child->next) {
+      if (!first && !json_buffer_putc (buffer, ' '))
+        return 0;
+      first = 0;
+      /* An object entry prints as its own ("key" . value) pair, so the
+         whole object reads back as an association list; an array stays
+         a flat list of its elements. */
+      if (object) {
+        if (!json_buffer_putc (buffer, '('))
+          return 0;
+        if (!json_buffer_putc (buffer, '"'))
+          return 0;
+        if (!json_escape (buffer, child->string != NULL
+                          ? child->string : ""))
+          return 0;
+        if (!json_puts (buffer, "\" . "))
+          return 0;
+        if (!json_write (buffer, child))
+          return 0;
+        if (!json_buffer_putc (buffer, ')'))
+          return 0;
+      } else if (!json_write (buffer, child))
+        return 0;
+    }
+    return json_buffer_putc (buffer, ')');
+  }
+  return 0;
+}
+
+static int
+host_json (int argc, const char *const *argv, char *result, size_t result_size)
+{
+  JsonBuffer buffer = { NULL, 0, 0 };
+  cJSON *root;
+  int ok;
+
+  if (argc != 1)
+    return 0;
+  root = cJSON_Parse (argv[0]);
+  if (root == NULL)
+    return 0;
+  ok = json_write (&buffer, root);
+  cJSON_Delete (root);
+  if (!ok || buffer.data == NULL || buffer.length >= result_size)
+    ok = 0;
+  else
+    snprintf (result, result_size, "%s", buffer.data);
+  free (buffer.data);
+  return ok ? TINY_LISP_HOST_STRING : 0;
+}
+
 /* %host-provide — the standard library's (provide ...) calls this; the
    agent has no module system, so it acknowledges and moves on. */
 static int
@@ -741,6 +882,7 @@ static const struct
   {"ai-run", host_run},
   {"ai-complete", host_complete},
   {"ai-getenv", host_getenv},
+  {"ai-json", host_json},
   {"%host-provide", host_provide},
 };
 

@@ -414,16 +414,16 @@ class AITests(unittest.TestCase):
         )
 
     @unittest.skipUnless(
-        shutil.which("curl") and shutil.which("jq"),
-        "the search example shells out to curl and jq")
+        shutil.which("curl"),
+        "the search example shells out to curl")
     def test_example_search_plugin_composes_offline(self):
         # examples/search.l installed from the repo, a mock engine where
         # Brave would be (AI_SEARCH_URL), and the model's web_search call:
         # the schema carries the plugin tool after the built-ins, the
-        # handler's curl|jq pipeline runs under full access, and the
-        # compacted results ride back as the tool result - the
-        # add-lisp-tools.md §5 composition pinned against the shipped
-        # example file.
+        # handler's curl command runs under full access, and the
+        # title/URL lines the Lisp JSON bridge extracted ride back as
+        # the tool result - the add-lisp-json-bridge.md composition
+        # pinned against the shipped example file.
         with open(os.path.join(os.path.dirname(__file__), "..",
                                "examples", "search.l")) as handle:
             plugin = handle.read()
@@ -445,7 +445,7 @@ class AITests(unittest.TestCase):
         self.assertIn("[AI runs lisp tool]: web_search", result.stdout)
         self.assertIn("[plugin requests command]: curl", result.stdout)
         # The engine saw the query URL-encoded, and the tool result rode
-        # back compacted by jq.
+        # back as title/URL lines extracted in Lisp, jq gone.
         self.assertEqual(engine.queries, ["rust async"])
         replies = self.tool_replies(endpoint)
         self.assertIn("Result one for rust async\thttps://example.com/one",

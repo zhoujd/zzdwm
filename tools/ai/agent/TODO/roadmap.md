@@ -136,18 +136,27 @@ add-lisp-number-strings.md (`string-to-number` with strtod required to
 consume the whole string — "42x", "abc", and "" raise — and
 `number-to-string` printing `%g` exactly as writeObject renders
 numbers, both 1-1-arity primitives shared with the MicroEMACS
-embedder).
+embedder);
+add-lisp-json-bridge.md (the read/assoc/equal/nth primitives — equal
+reusing the interpreter's equalObjects, nth fixing the prelude
+defun's negative-index hang and returning nil past the end like
+assoc's missing key — plus an ai-json host in lisp.c re-rendering
+cJSON output as lisp source: objects alists, arrays lists, true t,
+false/null nil; examples/search.l is jq-free on curl + read +
+ai-json + assoc with a guarded nth loop and an equal-based
+empty-query rejection; 36 lisp tests including the matrix pins,
+e2e 4/4; implemented by a supervised one-shot session, with a
+--continue steering round completing the equal/nth half the first
+round dropped and re-running the never-observed gate).
 
 Proposed (2026-12-10) from the lisp-tools close-out and the
-supervised-run monitoring: add-lisp-json-bridge.md (`read`, an
-`ai-json` host over the vendored cJSON, and `equal`/`assoc`/`nth` —
-extraction becomes lisp and typical plugins drop their jq dependency);
-add-compaction-worklog.md (an applied-patches ledger synthesized
-beside the read ledger, so a compacted model stops spending rounds
-re-reading files it just patched); and add-pin-lint.md
-(`test/lint_pins.py` in `make test`: TODO `file.c:123` anchors must
-resolve in-range and message pins carrying an agent-output marker must
-still match the C string constants, seconds instead of a suite).
+supervised-run monitoring: add-compaction-worklog.md (an
+applied-patches ledger synthesized beside the read ledger, so a
+compacted model stops spending rounds re-reading files it just
+patched); and add-pin-lint.md (`test/lint_pins.py` in `make test`:
+TODO `file.c:123` anchors must resolve in-range and message pins
+carrying an agent-output marker must still match the C string
+constants, seconds instead of a suite).
 
 ## Tier 2 — bigger bets
 

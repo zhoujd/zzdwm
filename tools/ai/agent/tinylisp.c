@@ -1266,6 +1266,112 @@ Object *primitiveNumberToString(Object **args, GC_PARAM) {
   return newString(buffer, GC_ROOTS);
 }
 
+/* read — parse one form from a string: read is to strings what the
+   loader is to files.  Trailing text after the form is an error, the
+   same rule the loader applies to a file of expressions. */
+Object *primitiveRead(Object **args, GC_PARAM) {
+  Object *object = (*args)->car;
+
+  if (object->type != TYPE_STRING)
+    exceptionWithObject(object, "is not a string");
+
+  Stream stream = { object->string, strlen(object->string), 0 };
+
+  if (peekNext(&stream) == EOF)
+    exception("unexpected end of input in read");
+
+  GC_TRACE(gcObject, readExpr(&stream, GC_ROOTS));
+
+  if (peekNext(&stream) != EOF)
+    exception("unexpected data after expression in read");
+
+  return *gcObject;
+}
+
+/* assoc — (assoc key alist) returns the first pair whose car matches
+   the key, or nil.  Keys compare the way eq does: numbers by value,
+   strings by content, everything else by identity. */
+Object *primitiveAssoc(Object **args, GC_PARAM) {
+  Object *key = (*args)->car;
+  Object *list = (*args)->cdr->car;
+
+  (void) gcRoots;
+  for (; list->type == TYPE_CONS; list = list->cdr) {
+    Object *pair = list->car;
+
+    if (pair->type != TYPE_CONS)
+      exceptionWithObject(pair, "is not an association list");
+
+    Object *candidate = pair->car;
+
+    if (key->type == TYPE_NUMBER && candidate->type == TYPE_NUMBER
+        && key->number == candidate->number)
+      return pair;
+    if (key->type == TYPE_STRING && candidate->type == TYPE_STRING
+        && strcmp(key->string, candidate->string) == 0)
+      return pair;
+    if (key == candidate)
+      return pair;
+  }
+
+  return nil;
+}
+
+// equal: structural comparison where eq stops at identity - strings
+// by content, numbers by value, conses recursively, other atoms by
+// eq's rules. Replaces the prelude defun, which overwrote the
+// primitive this table seeds after startup.
+static int equalObjects(Object *first, Object *second) {
+  if (first->type == TYPE_CONS && second->type == TYPE_CONS)
+    return equalObjects(first->car, second->car)
+           && equalObjects(first->cdr, second->cdr);
+  if (first->type == TYPE_CONS || second->type == TYPE_CONS)
+    return 0;
+  if (first->type != second->type)
+    return 0;
+  if (first->type == TYPE_NUMBER)
+    return first->number == second->number;
+  if (first->type == TYPE_STRING)
+    return !strcmp(first->string, second->string);
+  return first == second;
+}
+
+Object *primitiveStructuralEqual(Object **args, GC_PARAM) {
+  (void) gcRoots;
+  return equalObjects((*args)->car, (*args)->cdr->car) ? t : nil;
+}
+
+// nth: 0-based list access with the prelude defun's semantics minus
+// its bugs - the index must be a nonnegative integer (the defun
+// looped forever on negatives), running off the end returns nil so
+// short JSON arrays degrade gracefully, and any other non-cons
+// argument raises.
+Object *primitiveNth(Object **args, GC_PARAM) {
+  Object *index = (*args)->car, *list = (*args)->cdr->car;
+  long n;
+
+  (void) gcRoots;
+  if (index->type != TYPE_NUMBER
+      || index->number != (double) (long) index->number)
+    exceptionWithObject(index, "is not an integer");
+  n = (long) index->number;
+  if (n < 0)
+    exceptionWithObject(index, "is a negative index");
+  while (n > 0) {
+    if (list == nil)
+      return nil;
+    if (list->type != TYPE_CONS)
+      exceptionWithObject(list, "is not a list");
+    list = list->cdr;
+    n--;
+  }
+  if (list == nil)
+    return nil;
+  if (list->type != TYPE_CONS)
+    exceptionWithObject(list, "is not a list");
+  return list->car;
+}
+
 Primitive primitives[] = {
   { "quote",  1,  1, NULL /* special form */ },
   { "function", 1, 1, NULL /* special form */ },
@@ -1304,7 +1410,11 @@ Primitive primitives[] = {
   { ">",      1, -1, primitiveGreater      },
   { ">=",     1, -1, primitiveGreaterEqual },
   { "compiled-function-p", 1, 1, primitiveCompiledFunctionP },
-  { "disassemble", 1, 1, primitiveDisassemble }
+  { "disassemble", 1, 1, primitiveDisassemble },
+  { "read", 1, 1, primitiveRead },
+  { "assoc", 2, 2, primitiveAssoc },
+  { "equal", 2, 2, primitiveStructuralEqual },
+  { "nth", 2, 2, primitiveNth }
 };
 
 // Special forms handled by evalExpr. Must be in the same order as above.
@@ -2473,18 +2583,6 @@ static const char *stdlib = TINY_LISP_SOURCE(
   (defun listp (x) (or (null x) (consp x)))
 
   (defun zerop (x) (= x 0))
-
-  (defun equal (x y)
-    (or (and (atom x) (atom y)
-             (eq x y))
-        (and (not (atom x)) (not (atom y))
-             (equal (car x) (car y))
-             (equal (cdr x) (cdr y)))))
-
-  (defun nth (n xs)
-    (if (zerop n)
-        (car xs)
-        (nth (- n 1) (cdr xs))))
 
   (defun append (xs y)
     (if (null xs)

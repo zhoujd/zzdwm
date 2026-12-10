@@ -691,6 +691,201 @@ class LispPluginTests(unittest.TestCase):
         self.assertIn("i2", result.stdout)
         self.assertNotIn("i3", result.stdout)
 
+    def test_json_read_assoc_round_trip(self):
+        # ai-json prints the mapping, read parses it back, assoc picks
+        # fields by string content - the bridge search.l relies on.
+        # Embedded quotes must survive the round trip.
+        workspace = self.make_workspace({
+            "pick.l": r"""(defun pick ()
+  (let ((tree (read (ai-json "{\"s\": \"a\\\"b\", \"results\": [{\"title\": \"T1\", \"url\": \"u1\"}, {\"title\": \"T2\", \"url\": \"u2\"}]}"))))
+    (ai-print (concat "s:" (cdr (assoc "s" tree))))
+    (ai-print (concat "first:" (cdr (assoc "title" (cadr (assoc "results" tree))))))
+    (ai-print (concat "second:" (cdr (assoc "title" (cadr (cdr (assoc "results" tree)))))))
+    (ai-print (concat "empty:" (if (read (ai-json "{}")) "full" "empty")))))
+
+(ai-define-command "pick" "pick json fields" #'pick)
+""",
+        })
+        result, _ = self.run_agent(
+            [],
+            "/pick\n\n/exit\n\n",
+            cwd=workspace,
+            flags=["--load", "pick.l"],
+        )
+        self.assertIn('s:a"b', result.stdout)
+        self.assertIn("first:T1", result.stdout)
+        self.assertIn("second:T2", result.stdout)
+        self.assertIn("empty:empty", result.stdout)
+
+    def test_json_value_mapping(self):
+        # true reads as t, false and null read as nil, numbers stay
+        # numbers - arithmetic on an assoc result proves the type.
+        workspace = self.make_workspace({
+            "types.l": r"""(defun types ()
+  (let ((tree (read (ai-json "{\"n\": 41, \"on\": true, \"off\": false, \"z\": null}"))))
+    (ai-print (concat "n:" (if (> (cdr (assoc "n" tree)) 40) "big" "small")))
+    (ai-print (concat "on:" (if (cdr (assoc "on" tree)) "yes" "no")))
+    (ai-print (concat "off:" (if (cdr (assoc "off" tree)) "on" "off")))
+    (ai-print (concat "z:" (if (cdr (assoc "z" tree)) "some" "none")))))
+
+(ai-define-command "types" "map json values" #'types)
+""",
+        })
+        result, _ = self.run_agent(
+            [],
+            "/types\n\n/exit\n\n",
+            cwd=workspace,
+            flags=["--load", "types.l"],
+        )
+        self.assertIn("n:big", result.stdout)
+        self.assertIn("on:yes", result.stdout)
+        self.assertIn("off:off", result.stdout)
+        self.assertIn("z:none", result.stdout)
+
+    def test_read_trailing_data_warns_at_load(self):
+        # read takes exactly one form; trailing text is a load-time
+        # warning, not a crash, and later files still load.
+        workspace = self.make_workspace({
+            "badread.l": '(read "42 x")\n',
+            "fine.l": (
+                '(defun fine () (ai-print "fine-ran"))\n'
+                '(ai-define-command "fine" "still works" #\'fine)\n'
+            ),
+        })
+        result, _ = self.run_agent(
+            [],
+            "/fine\n\n/exit\n\n",
+            cwd=workspace,
+            flags=["--load", "badread.l", "--load", "fine.l"],
+        )
+        self.assertIn("warning: badread.l", result.stdout)
+        self.assertIn("unexpected data after expression in read", result.stdout)
+        self.assertIn("fine-ran", result.stdout)
+
+    def test_ai_json_invalid_input_warns_at_load(self):
+        # ai-json surfaces cJSON failures through the host error path.
+        workspace = self.make_workspace({
+            "badjson.l": '(ai-json "{bad")\n',
+            "fine.l": (
+                '(defun fine () (ai-print "fine-ran"))\n'
+                '(ai-define-command "fine" "still works" #\'fine)\n'
+            ),
+        })
+        result, _ = self.run_agent(
+            [],
+            "/fine\n\n/exit\n\n",
+            cwd=workspace,
+            flags=["--load", "badjson.l", "--load", "fine.l"],
+        )
+        self.assertIn("warning: badjson.l", result.stdout)
+        self.assertIn("host command failed: ai-json", result.stdout)
+        self.assertIn("fine-ran", result.stdout)
+
+    def test_equal_matrix(self):
+        # equal compares structure where eq stops at identity: strings
+        # by content, numbers by value, conses recursively, other
+        # atoms by identity; type and shape mismatches read as nil.
+        workspace = self.make_workspace({
+            "eqmat.l": r"""(defun eqmat ()
+  (progn
+    (ai-print (concat "str=" (if (equal "abc" "abc") "same" "diff")))
+    (ai-print (concat "num=" (if (equal (+ 20 22) 42) "same" "diff")))
+    (ai-print (concat "numne=" (if (equal 41 (+ 20 22)) "same" "diff")))
+    (ai-print (concat "mixed=" (if (equal "42" 42) "same" "diff")))
+    (ai-print (concat "list=" (if (equal (list 1 "a" (list 2)) (list 1 "a" (list 2))) "same" "diff")))
+    (ai-print (concat "short=" (if (equal (list 1 2) (list 1 2 3)) "same" "diff")))
+    (ai-print (concat "order=" (if (equal (list 1 2) (list 2 1)) "same" "diff")))
+    (ai-print (concat "shape=" (if (equal (cons 1 2) (list 1 2)) "same" "diff")))
+    (ai-print (concat "nil=" (if (equal nil nil) "same" "diff")))
+    (ai-print (concat "nilt=" (if (equal nil t) "same" "diff")))
+    (ai-print (concat "eqfresh=" (if (eq (list 1 2) (list 1 2)) "same" "diff")))))
+
+(ai-define-command "eqmat" "equal matrix" #'eqmat)
+""",
+        })
+        result, _ = self.run_agent(
+            [],
+            "/eqmat\n\n/exit\n\n",
+            cwd=workspace,
+            flags=["--load", "eqmat.l"],
+        )
+        self.assertIn("str=same", result.stdout)
+        self.assertIn("num=same", result.stdout)
+        self.assertIn("numne=diff", result.stdout)
+        self.assertIn("mixed=diff", result.stdout)
+        self.assertIn("list=same", result.stdout)
+        self.assertIn("short=diff", result.stdout)
+        self.assertIn("order=diff", result.stdout)
+        self.assertIn("shape=diff", result.stdout)
+        self.assertIn("nil=same", result.stdout)
+        self.assertIn("nilt=diff", result.stdout)
+        self.assertIn("eqfresh=diff", result.stdout)
+
+    def test_nth_values(self):
+        # nth indexes lists from 0 and returns nil past the end, so a
+        # short results array degrades to an empty report instead of
+        # an error, and a number element stays a number.
+        workspace = self.make_workspace({
+            "nthval.l": r"""(defun nthval ()
+  (progn
+    (ai-print (concat "first=" (nth 0 (list "a" "b" "c"))))
+    (ai-print (concat "second=" (nth 1 (list "a" "b" "c"))))
+    (ai-print (concat "last=" (nth 2 (list "a" "b" "c"))))
+    (ai-print (concat "past=" (if (nth 5 (list "a" "b")) "got" "nil")))
+    (ai-print (concat "empty=" (if (nth 0 nil) "got" "nil")))
+    (ai-print (concat "num=" (number-to-string (nth 1 (list 10 20 30)))))))
+
+(ai-define-command "nthval" "nth values" #'nthval)
+""",
+        })
+        result, _ = self.run_agent(
+            [],
+            "/nthval\n\n/exit\n\n",
+            cwd=workspace,
+            flags=["--load", "nthval.l"],
+        )
+        self.assertIn("first=a", result.stdout)
+        self.assertIn("second=b", result.stdout)
+        self.assertIn("last=c", result.stdout)
+        self.assertIn("past=nil", result.stdout)
+        self.assertIn("empty=nil", result.stdout)
+        self.assertIn("num=20", result.stdout)
+
+    def test_nth_errors(self):
+        # nth demands a nonnegative integer index and cons cells to
+        # walk; every case below must raise, naming the offending
+        # value, and none may reach the "silent" print.
+        workspace = self.make_workspace({
+            "ntherr.l": (
+                '(defun neg () (progn (nth (- 0 1) (list "a" "b")) (ai-print "silent")))\n'
+                '(defun frac () (progn (nth (/ 3 2) (list "a" "b")) (ai-print "silent")))\n'
+                '(defun sym () (progn (nth (quote one) (list "a" "b")) (ai-print "silent")))\n'
+                '(defun stridx () (progn (nth "1" (list "a" "b")) (ai-print "silent")))\n'
+                '(defun nolist () (progn (nth 0 (quote ab)) (ai-print "silent")))\n'
+                '(defun dotted () (progn (nth 1 (cons "a" (quote b))) (ai-print "silent")))\n'
+                '(ai-define-command "neg" "negative index" #\'neg)\n'
+                '(ai-define-command "frac" "fractional index" #\'frac)\n'
+                '(ai-define-command "sym" "symbol index" #\'sym)\n'
+                '(ai-define-command "stridx" "string index" #\'stridx)\n'
+                '(ai-define-command "nolist" "non-list argument" #\'nolist)\n'
+                '(ai-define-command "dotted" "dotted pair" #\'dotted)\n'
+            ),
+        })
+        result, _ = self.run_agent(
+            [],
+            "/neg\n\n/frac\n\n/sym\n\n/stridx\n\n/nolist\n\n/dotted\n\n/exit\n\n",
+            cwd=workspace,
+            flags=["--load", "ntherr.l"],
+        )
+        self.assertIn("-1 is a negative index", result.stdout)
+        # (/ 3 2) is 1.5: rejected as fractional however the error
+        # printer renders the number.
+        self.assertIn("is not an integer", result.stdout)
+        self.assertIn("one is not an integer", result.stdout)
+        self.assertIn("ab is not a list", result.stdout)
+        self.assertIn("b is not a list", result.stdout)
+        self.assertNotIn("silent", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(testRunner=ProgressTestRunner)

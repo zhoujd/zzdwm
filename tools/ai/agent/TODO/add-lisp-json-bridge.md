@@ -1,6 +1,6 @@
 # Proposal: a Lisp JSON bridge (read, ai-json, equal)
 
-Status: Draft — design only, no code
+Status: Done — read/assoc primitives in tinylisp.c and ai-json host in lisp.c landed; equal and nth are C primitives now (structural compare; 0-based nth returning nil past the end), their shadowing prelude defuns deleted, covered by string/list matrix tests; examples/search.l shells out to curl only, parses with read+ai-json+assoc instead of jq, walks its results with nth, and rejects an empty query with equal; rewritten e2e, suite green
 
 ## Goal
 
@@ -72,15 +72,15 @@ plugin splits and drops the header, one split call.
 
 ## Implementation TODO checklist
 
-• [ ] `read` primitive in tinylisp.c (reader reuse; trailing-text
+• [x] `read` primitive in tinylisp.c (reader reuse; trailing-text
       exception), pinned by tests: form round trip, nested structure,
       trailing text rejected.
-• [ ] `equal`, `assoc`, `nth` primitives, each with the string/list
+• [x] `equal`, `assoc`, `nth` primitives, each with the string/list
       matrix tests.
-• [ ] `ai-json` host in lisp.c on cJSON: objects, arrays, nesting,
+• [x] `ai-json` host in lisp.c on cJSON: objects, arrays, nesting,
       escapes, true/false/null/number rendering — snapshot-style tests
       against fixed input strings.
-• [ ] One plugin in test/test_lisp.py driving a tool handler through
+• [x] One plugin in test/test_lisp.py driving a tool handler through
       read+ai-json+assoc end to end.
-• [ ] Rewrite examples/search.l without jq; its e2e test drops the jq
+• [x] Rewrite examples/search.l without jq; its e2e test drops the jq
       dependency and the skipUnless narrows to curl.
