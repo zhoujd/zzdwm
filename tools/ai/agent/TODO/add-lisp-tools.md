@@ -139,6 +139,9 @@ this is the curl-delegate route, executable as pure plugin):
   containers); the tool dies under `--no-shell` (lisp.c:303) — unlike a C
   `web_search`, which enable-search.md keeps alive there. That trade is the
   price of "no C changes at all."
+• The runnable copy is `examples/search.l`: it reads `AI_SEARCH_URL` for
+  the engine endpoint, so a local mock returning the Brave reply shape is
+  how the composition is tested without network or a key.
 
 ## 6. Implementation TODO Checklist
 
