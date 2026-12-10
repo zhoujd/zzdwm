@@ -1,0 +1,52 @@
+# Add an applied-patches worklog to compaction
+
+Status: Draft — design only, no code
+
+Goal:
+
+- Mid-run compaction drops the agent's own patch history, and the model
+  knows it: observed in the lisp-tools supervised run (2026-12-10),
+  the rounds after the fold were spent re-reading lisp.c, toolcall.c,
+  and ai.c — files it had itself just written — to re-sync what was
+  already there before the next patch could land. At 4–6 minutes per
+  round on a slow endpoint, the re-orientation is the most expensive
+  part of a long delegated run.
+- The pinned-reads head already solves this class for inputs: the read
+  ledger is "recorded by the dispatcher, so a compacted model re-reads
+  its plan, not its inputs. Compaction cannot touch it by construction:
+  the block is synthesized per request and never stored in messages[]"
+  (msg.c:49-60). Nothing pins self-authored changes — the summarize
+  prompt asks the model to keep "files touched" (msg.c:41-44), but
+  that rides summary discipline, not machinery.
+
+Proposal:
+
+- A second ledger beside the read ledger, same shape: tool_apply_patch
+  (tool.c:652) records one entry per successfully applied patch —
+  the file path, the hunk count, and a one-line summary of the first
+  hunk's change (the first line pair of its SEARCH block, truncated
+  the way ledger command entries truncate, MAX_LEDGER_CMD-style).
+- The block synthesizes per request beside the read ledger's, capped
+  the same way (MAX_LEDGER 48 / MAX_LEDGER_BYTES 4096, msg.c:54-55),
+  oldest entries dropping. Pinned text in the house voice:
+
+  "Patches you applied this session: lisp.c (4 hunks, first: host_run
+  gains the in_tool_handler gate), ... Do not re-read these files to
+  learn your own changes; the last state you saw is already your own."
+
+- Entries are pointers, not diffs: the patch content itself stays in
+  the messages until compaction folds it, and after the fold the worklog
+  is enough to keep the model from re-deriving it — the same bargain
+  the read ledger makes.
+
+Implementation sketch:
+
+- PatchEntry array and bookkeeping in msg.c beside read_ledger
+  (msg.c:70); the record call at the apply success path (tool.c:652);
+  the block emission wherever the read ledger's block is emitted.
+- msg_note_compaction (msg.c:793) — or the fold request itself — gains
+  the worklog text so the summarizer's context agrees with the pin.
+- Tests in test_agent.py: a scripted session with two apply_patch
+  rounds and a compaction; the follow-up request carries the worklog
+  block naming both files; a cap test drives 50 patches and asserts
+  the oldest drops; without a session the block never appears.

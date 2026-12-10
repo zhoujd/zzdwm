@@ -124,6 +124,23 @@ text interpolated into trusted-prefix commands; plugins auto-load in
 one-shot too, `--no-lisp-tools` strips the registry from the schema
 and propagates to subagents, and `/plugins` lists tools).
 
+Proposed (2026-12-10) from the lisp-tools close-out and the
+supervised-run monitoring: add-lisp-let.md (a `let` special form — one
+frame consed onto the environment's assoc chain, binding not
+assignment, so handler temporaries stop being session globals);
+add-lisp-number-strings.md (`string-to-number` with full-string strtod
+acceptance and `number-to-string` printing `%g` like writeObject, the
+conversion the all-string tool parameters have always lacked);
+add-lisp-json-bridge.md (`read`, an `ai-json` host over the vendored
+cJSON, and `equal`/`assoc`/`nth` — extraction becomes lisp and typical
+plugins drop their jq dependency); add-compaction-worklog.md (an
+applied-patches ledger synthesized beside the read ledger, so a
+compacted model stops spending rounds re-reading files it just
+patched); and add-pin-lint.md (`test/lint_pins.py` in `make test`:
+TODO `file.c:123` anchors must resolve in-range and message pins
+carrying an agent-output marker must still match the C string
+constants, seconds instead of a suite).
+
 ## Tier 2 — bigger bets
 
 Shipped (2026-11-23), all three, in the proposed build order:
