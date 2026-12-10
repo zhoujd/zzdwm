@@ -28,6 +28,7 @@ typedef int (*TinyLispStepHook)(void);
 int tiny_lisp_define_host(const char *name, TinyLispHostFunction function);
 void tiny_lisp_set_step_hook(TinyLispStepHook hook);
 int tiny_lisp_eval(const char *expression, char *output, size_t output_size);
+int tiny_lisp_eval_raw(const char *expression, char *output, size_t output_size);
 int tiny_lisp_eval_source(const char *source, char *output, size_t output_size);
 
 #endif

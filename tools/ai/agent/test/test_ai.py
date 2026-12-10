@@ -1,6 +1,11 @@
+import json
 import os
+import shutil
 import subprocess
+import threading
 import unittest
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import test_agent
 from test_agent import (
@@ -11,12 +16,52 @@ from test_agent import (
 )
 
 
+class SearchEngine:
+    """The engine half of examples/searchmock.py: serves the Brave reply
+    shape for any GET, echoing the query into each title, so a passing run
+    proves the query reached the server URL-encoded. The model half is
+    unnecessary here - run_agent's Endpoint already scripts the model."""
+
+    def __init__(self):
+        self.queries = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                query = urllib.parse.parse_qs(
+                    urllib.parse.urlparse(self.path).query).get("q", [""])[0]
+                outer.queries.append(query)
+                body = json.dumps({"web": {"results": [
+                    {"title": "Result one for " + query,
+                     "url": "https://example.com/one"},
+                    {"title": "Result two for " + query,
+                     "url": "https://example.com/two"},
+                ]}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
 class AITests(unittest.TestCase):
     # Borrow the AgentTests harness as plain functions, and keep the class
     # itself out of this module's namespace: unittest.main() runs every
     # TestCase subclass it finds here, imported or not, and subclassing
     # AgentTests would re-run all of its test methods a second time too.
     run_agent = test_agent.AgentTests.run_agent
+    scratch_home = test_agent.AgentTests.scratch_home
     make_workspace = test_agent.AgentTests.make_workspace
     tool_replies = test_agent.AgentTests.tool_replies
     pinned_ledger = test_agent.AgentTests.pinned_ledger
@@ -367,6 +412,45 @@ class AITests(unittest.TestCase):
                 for message in followup["messages"]
             )
         )
+
+    @unittest.skipUnless(
+        shutil.which("curl") and shutil.which("jq"),
+        "the search example shells out to curl and jq")
+    def test_example_search_plugin_composes_offline(self):
+        # examples/search.l installed from the repo, a mock engine where
+        # Brave would be (AI_SEARCH_URL), and the model's web_search call:
+        # the schema carries the plugin tool after the built-ins, the
+        # handler's curl|jq pipeline runs under full access, and the
+        # compacted results ride back as the tool result - the
+        # add-lisp-tools.md §5 composition pinned against the shipped
+        # example file.
+        with open(os.path.join(os.path.dirname(__file__), "..",
+                               "examples", "search.l")) as handle:
+            plugin = handle.read()
+        workspace = self.make_workspace({".agents/lisp/search.l": plugin})
+        engine = SearchEngine()
+        self.addCleanup(engine.close)
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("web_search", {"query": "rust async"}),
+                text_response("done"),
+            ],
+            exec_prompt="search the web for rust async",
+            full_access=True,
+            cwd=workspace,
+            extra_env={"AI_SEARCH_URL": "http://127.0.0.1:%d/search" % engine.port},
+        )
+        names = [tool["function"]["name"] for tool in endpoint.requests[0]["tools"]]
+        self.assertIn("web_search", names)
+        self.assertIn("[AI runs lisp tool]: web_search", result.stdout)
+        self.assertIn("[plugin requests command]: curl", result.stdout)
+        # The engine saw the query URL-encoded, and the tool result rode
+        # back compacted by jq.
+        self.assertEqual(engine.queries, ["rust async"])
+        replies = self.tool_replies(endpoint)
+        self.assertIn("Result one for rust async\thttps://example.com/one",
+                      replies[0]["content"])
+        self.assertIn("done", result.stdout)
 
 
 if __name__ == "__main__":

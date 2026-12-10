@@ -143,6 +143,46 @@ this is the curl-delegate route, executable as pure plugin):
   the engine endpoint, so a local mock returning the Brave reply shape is
   how the composition is tested without network or a key.
 
+### Testing the example
+
+Offline, no key and no network — `examples/searchmock.py` provides both
+stand-ins:
+
+```sh
+python3 tools/ai/agent/examples/searchmock.py engine &   # Brave stand-in, 8123
+python3 tools/ai/agent/examples/searchmock.py model \
+  > /tmp/searchmock-model.log 2>&1 &                     # model stand-in, 8124
+mkdir -p /tmp/searchtest/.agents/lisp
+cp tools/ai/agent/examples/search.l /tmp/searchtest/.agents/lisp/
+
+# human front: /search, approve the curl pipeline with a (or t to trust curl)
+printf '/search rust async\n\na\n/exit\n\n' | \
+  AI_SEARCH_URL=http://127.0.0.1:8123/search AI_API_URL=http://127.0.0.1:9/v1 \
+  tools/ai/agent/ai -C /tmp/searchtest
+
+# model front: the mock model issues the web_search call; the log shows
+# the schema it was handed and the tool result that rode back
+AI_SEARCH_URL=http://127.0.0.1:8123/search AI_API_URL=http://127.0.0.1:8124/v1 \
+  tools/ai/agent/ai -C /tmp/searchtest --full-access \
+  -e "search the web for rust async"
+cat /tmp/searchmock-model.log
+```
+
+The composition is also pinned by
+`test/test_ai.py::test_example_search_plugin_composes_offline`
+(`make test-ai`): it installs the shipped example file, stands up the
+engine mock on an ephemeral port, runs the model call, and asserts the
+compacted results rode back — skipping cleanly where curl or jq is
+missing.
+
+Two constraints the offline runs surfaced: the pipeline's executables
+must live where the exec child's Landlock rules grant execution (`curl`
+in /usr/bin and `jq` in /usr/local/bin run; a helper script in /tmp
+scratch is refused — the /tmp rule is read/write without execute, "not
+for planting binaries"), and a live run needs an engine key
+(`AI_SEARCH_API_KEY` for Brave; keyless DDG is bot-walled from this
+egress IP).
+
 ## 6. Implementation TODO Checklist
 
 ### Phase 1: Registry and trust context (lisp.h / lisp.c)
@@ -205,6 +245,15 @@ Review fixes folded in during maintainer close-out:
   (§2's format, names the tool).
 • The `--no-lisp-tools` refusal classifies as unsupported after the
   argument parse (§2 above), not malformed.
+• The tool result renders raw (`tiny_lisp_eval_raw`): the handler's
+  return value is data for the model, so a string rides back as its own
+  bytes — tabs and newlines as themselves — instead of the quoted,
+  escape-laden printed form; pinned by the search e2e test.
+• `make test-ai` had been dead since `run_agent` gained its scratch
+  HOME: every test in test_ai.py AttributeError'd on the unborrowed
+  `scratch_home` helper (the target is excluded from `make test`, so
+  nothing noticed). The borrow list now includes it, and the target runs
+  four tests green.
 
 Residuals, by design (see also the search trade in §5): no `let` and no
 string↔number conversion in tinylisp (handlers use `setq` globals), the

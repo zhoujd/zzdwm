@@ -2483,7 +2483,7 @@ tiny_lisp_set_step_hook(TinyLispStepHook hook)
 
 static int
 eval_source(const char *source, char *output, size_t output_size,
-            bool single_expression)
+            bool single_expression, bool raw)
 {
   Object *gcRoots = hostRoots == NULL ? nil : hostRoots;
   Object envRoot = { TYPE_CONS, .car = NULL, .cdr = gcRoots };
@@ -2562,7 +2562,7 @@ eval_source(const char *source, char *output, size_t output_size,
         environment = *gcEnv;
       }
 
-  writeObject(*gcObject, true, &outputBuffer);
+  writeObject(*gcObject, !raw, &outputBuffer);
   outputBuffer = context->previousOutput;
   exceptionEnv = context->previousException;
   --evalContextCount;
@@ -2572,11 +2572,20 @@ eval_source(const char *source, char *output, size_t output_size,
 int
 tiny_lisp_eval(const char *expression, char *output, size_t output_size)
 {
-  return eval_source(expression, output, output_size, true);
+  return eval_source(expression, output, output_size, true, false);
+}
+
+/* Same single-expression evaluation, but the final value renders raw
+   - a string prints as its own bytes, not the quoted and escaped source
+   form - for callers that consume the value as data. */
+int
+tiny_lisp_eval_raw(const char *expression, char *output, size_t output_size)
+{
+  return eval_source(expression, output, output_size, true, true);
 }
 
 int
 tiny_lisp_eval_source(const char *source, char *output, size_t output_size)
 {
-  return eval_source(source, output, output_size, false);
+  return eval_source(source, output, output_size, false, false);
 }

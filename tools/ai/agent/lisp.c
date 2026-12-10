@@ -412,7 +412,10 @@ lisp_run_tool (const char *name, const char *arguments, char *result, size_t res
 
   snprintf (expression, sizeof (expression), "(%s)", tool->function);
   in_tool_handler = 1;
-  status = tiny_lisp_eval (expression, output, sizeof (output));
+  /* The handler's value is the tool result body - data for the model,
+     not lisp source - so it renders raw: a string rides back as its own
+     bytes instead of the quoted, escape-laden printed form. */
+  status = tiny_lisp_eval_raw (expression, output, sizeof (output));
   in_tool_handler = 0;
   tool_arg_count = 0;
   if (status == 0)
