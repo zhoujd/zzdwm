@@ -32,6 +32,7 @@ typedef enum
   TOOL_JOB_STATUS,
   TOOL_STOP_JOB,
   TOOL_TASK,
+  TOOL_LISP,
 } ToolKind;
 
 typedef struct
@@ -42,6 +43,7 @@ typedef struct
   char task_args[MAX_TASK_ARGS];
   char path[PATH_MAX];
   char patch[MAX_PATCH];
+  char tool_args[MAX_TOOL_ARGS];
   long offset;
   long limit;
   int job_id;

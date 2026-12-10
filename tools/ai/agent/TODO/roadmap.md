@@ -107,7 +107,22 @@ workspaces is two sessions; HOME unset with `-S` or `--continue` is a
 clean exit-2 startup error, as is a store path too long for the buffer;
 no auto-migration — legacy workspace `.ai/*.jsonl` stay reachable
 through `--resume` only — and renaming a workspace orphans its
-sessions; `.gitignore` drops the workspace `.ai/`).
+sessions; `.gitignore` drops the workspace `.ai/`);
+add-lisp-tools.md (Lisp plugins register model-visible tools beside
+their slash commands — `(ai-define-tool "name" "description" #'fn
+"param"...)` with at most 8 plain-word parameters, all string-typed
+and required in the emitted schema; a registry fallback in the
+name→kind chain classifies the call as TOOL_LISP, the raw arguments
+JSON parks verbatim in the call (16 KiB bound) for
+`(ai-tool-arg "param")`, and the handler's return value rides back as
+the bounded tool result, failures as `Error: tool <name>:`; the new
+model-invoked context gates the effectful hosts — ai-send and
+ai-complete refused, ai-define-tool refused inside it so the model
+cannot grow its own toolset mid-session, ai-run behind the same
+approval prompt as the shell tool — and ai-shell-quote escapes model
+text interpolated into trusted-prefix commands; plugins auto-load in
+one-shot too, `--no-lisp-tools` strips the registry from the schema
+and propagates to subagents, and `/plugins` lists tools).
 
 ## Tier 2 — bigger bets
 

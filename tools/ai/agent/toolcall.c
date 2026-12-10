@@ -5,6 +5,8 @@
 #include "cJSON.h"
 #include "def.h"
 #include "json.h"
+#include "cli.h"
+#include "lisp.h"
 #include "tool.h"
 #include "toolcall.h"
 #include "util.h"
@@ -66,12 +68,14 @@ toolcall_append_call_arguments (Buffer *buffer, const ToolCall *call)
   /* Re-encode the argument keys of the called built-in tool. The arguments
      are a JSON string nested inside the message JSON, so each value is
      escaped for the argument object and the whole argument text is escaped
-     again for the enclosing message string. The task_state arguments are
-     already a validated JSON object, so they ride verbatim as the argument
-     text instead of being rebuilt field by field. */
-  if (call->kind == TOOL_TASK_STATE)
+     again for the enclosing message string. The task_state and plugin tool
+     arguments are already validated JSON objects, so they ride verbatim as
+     the argument text instead of being rebuilt field by field. */
+  if (call->kind == TOOL_TASK_STATE || call->kind == TOOL_LISP)
     {
-      if (buffer_append_string (&inner, call->task_args) < 0)
+      const char *raw = call->kind == TOOL_LISP ? call->tool_args : call->task_args;
+
+      if (buffer_append_string (&inner, raw) < 0)
         return -1;
     }
   else
@@ -114,7 +118,8 @@ toolcall_append_call_arguments (Buffer *buffer, const ToolCall *call)
          || buffer_append_string (buffer, "\"") < 0;
 }
 
-/* The tool's wire name picks its kind; an unrecognized name keeps
+/* The tool's wire name picks its kind; a name no built-in claims but a
+   plugin registered dispatches as a Lisp tool, and anything else keeps
    TOOL_UNKNOWN so the loop can report the call as unsupported. */
 static void
 classify_tool_call (ToolCall *call)
@@ -137,6 +142,8 @@ classify_tool_call (ToolCall *call)
     call->kind = TOOL_STOP_JOB;
   else if (strcmp (call->name, "task") == 0)
     call->kind = TOOL_TASK;
+  else if (lisp_tool_exists (call->name))
+    call->kind = TOOL_LISP;
   else
     call->kind = TOOL_UNKNOWN;
   call->supported = call->kind != TOOL_UNKNOWN;
@@ -154,6 +161,22 @@ parse_task_state_arguments (ToolCall *call, cJSON *argument_object, const cJSON 
      of the generic malformed-arguments reply. A raw text that cannot be
      carried at all stays -1. */
   if (copy_json_string (raw_arguments, call->task_args, sizeof (call->task_args)) < 0)
+    {
+      cJSON_Delete (argument_object);
+      return -1;
+    }
+  call->valid = cJSON_IsObject (argument_object);
+  cJSON_Delete (argument_object);
+  return 0;
+}
+
+/* A plugin tool's arguments ride raw, like task_state's: the plugin
+   declares its own parameters, so their shape is its business - the run
+   entry parks the text and ai-tool-arg reads the values out. */
+static int
+parse_lisp_arguments (ToolCall *call, cJSON *argument_object, const cJSON *raw_arguments)
+{
+  if (copy_json_string (raw_arguments, call->tool_args, sizeof (call->tool_args)) < 0)
     {
       cJSON_Delete (argument_object);
       return -1;
@@ -296,6 +319,23 @@ toolcall_parse (const cJSON *tool_call, ToolCall *call)
 
   if (call->kind == TOOL_TASK_STATE)
     return parse_task_state_arguments (call, argument_object, arguments);
+  if (call->kind == TOOL_LISP)
+    {
+      int rc = parse_lisp_arguments (call, argument_object, arguments);
+
+      /* --no-lisp-tools mirrors --no-shell: stripping the plugin tools
+         from the schema means a model that names one anyway is told it
+         is unsupported. The flip lands after the parse on purpose - the
+         lisp parser parks the raw arguments, so the call still parses
+         cleanly and reaches the unsupported-tool refusal instead of the
+         malformed-arguments reply. */
+      if (rc == 0 && cli_no_lisp_tools ())
+        {
+          call->kind = TOOL_UNKNOWN;
+          call->supported = 0;
+        }
+      return rc;
+    }
   if (call->kind == TOOL_READ_FILE || call->kind == TOOL_LIST_DIR)
     return parse_path_arguments (call, argument_object);
   if (call->kind == TOOL_APPLY_PATCH)

@@ -581,6 +581,53 @@ build_request (char *request, size_t capacity, size_t *length)
                                         "\"required\":[\"prompt\"]}}}")
       < 0)
     return -1;
+  /* Plugin tools ride the same array: one function entry per registered
+     Lisp tool, with its description and its declared parameters as plain
+     string properties. --no-lisp-tools strips them for runs that want
+     the built-in set only, mirroring --no-shell. */
+  {
+    size_t tool_index;
+
+    for (tool_index = 0; !cli_no_lisp_tools () && tool_index < lisp_tool_count ();
+         tool_index++)
+      {
+        const LispTool *tool = lisp_tool_at (tool_index);
+        size_t parameter_index;
+
+        if (buffer_append_string (&buffer, ",{\"type\":\"function\",\"function\":{") < 0
+            || buffer_append_string (&buffer, "\"name\":") < 0
+            || append_json_text (&buffer, tool->name) < 0
+            || buffer_append_string (&buffer, ",\"description\":") < 0
+            || append_json_text (&buffer, tool->description) < 0
+            || buffer_append_string (&buffer, ",\"parameters\":{\"type\":\"object\",") < 0
+            || buffer_append_string (&buffer, "\"properties\":{") < 0)
+          return -1;
+        for (parameter_index = 0; parameter_index < tool->parameter_count; parameter_index++)
+          {
+            if (buffer_append_string (&buffer, parameter_index > 0 ? "," : "") < 0
+                || append_json_text (&buffer, tool->parameters[parameter_index]) < 0
+                || buffer_append_string (&buffer, ":{\"type\":\"string\"}") < 0)
+              return -1;
+          }
+        if (buffer_append_string (&buffer, "}") < 0)
+          return -1;
+        if (tool->parameter_count > 0)
+          {
+            if (buffer_append_string (&buffer, ",\"required\":[") < 0)
+              return -1;
+            for (parameter_index = 0; parameter_index < tool->parameter_count; parameter_index++)
+              {
+                if (buffer_append_string (&buffer, parameter_index > 0 ? "," : "") < 0
+                    || append_json_text (&buffer, tool->parameters[parameter_index]) < 0)
+                  return -1;
+              }
+            if (buffer_append_string (&buffer, "]") < 0)
+              return -1;
+          }
+        if (buffer_append_string (&buffer, "}}}") < 0)
+          return -1;
+      }
+  }
   if (buffer_append_string (&buffer, "],\"tool_choice\":\"auto\"") < 0)
     return -1;
   if (thinking_effort[0] != 0
@@ -1333,6 +1380,29 @@ handle_terminal (ToolCall *call, const char *scope_root, char *steer)
   return 0;
 }
 
+/* A plugin tool call runs the plugin's Lisp function over the raw
+   argument JSON and returns the handler's value as the tool result: a
+   tool call is model-initiated, so its result is its only channel and
+   nothing is steered here. The hosts the handler calls gate themselves
+   exactly as in a /command handler, and a failure rides back to the
+   model as the tool result so the round continues. */
+static int
+handle_lisp_tool (ToolCall *call, const char *scope_root, char *steer)
+{
+  char result[MAX_COMMAND];
+
+  (void) scope_root;
+  (void) steer;
+  /* The label line every other tool prints: without it a plugin handler
+     runs invisibly, and an approval prompt it raises through ai-run
+     would appear with no tool context around it. */
+  print_labeled_data ("\n[AI runs lisp tool]: ", call->name);
+  lisp_run_tool (call->name, call->tool_args, result, sizeof (result));
+  if (toolcall_append_result (call, result) < 0)
+    return -1;
+  return 0;
+}
+
 static const struct
 {
   ToolKind kind;
@@ -1348,6 +1418,7 @@ static const struct
   {TOOL_JOB_STATUS, handle_job_status},
   {TOOL_STOP_JOB, handle_stop_job},
   {TOOL_TASK, handle_task},
+  {TOOL_LISP, handle_lisp_tool},
 };
 
 static int
@@ -1388,7 +1459,8 @@ process_tool_calls (ToolCall *calls, size_t call_count)
         {
           if (toolcall_append_result (call,
                                       "Error: unsupported tool; use run_terminal_command, read_file, list_dir, "
-                                      "apply_patch, task_state, task, start_job, job_status, or stop_job.")
+                                      "apply_patch, task_state, task, start_job, job_status, stop_job, or a "
+                                      "plugin tool.")
               < 0)
             return -1;
         }
@@ -2073,19 +2145,21 @@ ai_main (int argc, char **argv)
     print_startup_banner ();
   else if (!ui_mode)
     print_one_shot_info ();
-  /* Lisp plugins register commands and may print warnings; one-shot runs
-     have no prompt to type a command at, so they skip the load. */
+  /* Lisp plugins register commands and tools and may print warnings.
+     One-shot runs are exactly where the model does tool work, so the
+     auto-load covers every mode; the load-time tier stays
+     safe-hosts-only, which is what bounds what a cloned repository's
+     plugins can do at load. */
   lisp_setup (cli_workspace_directory () != NULL ? workspace_root : current_directory,
               interrupt_is_pending);
-  if (!one_shot)
-    lisp_load_plugins ();
+  lisp_load_plugins ();
   if (open_session () < 0)
     return 2;
   /* -l files are explicit requests, so they evaluate in every mode —
-     one-shot included, where the auto-load above is skipped — after the
-     session replay, so ai-send context lands after resumed history and
-     ahead of the one-shot prompt. A file that cannot be read ends the
-     run; one that fails to evaluate only warns. */
+     one-shot included — after the session replay, so ai-send context
+     lands after resumed history and ahead of the one-shot prompt. A
+     file that cannot be read ends the run; one that fails to evaluate
+     only warns. */
   {
     int load_index;
 
@@ -2096,8 +2170,9 @@ ai_main (int argc, char **argv)
   /* The banner tail names the Lisp surface when it is live: printed
      after the loads so the count is real, and only when commands exist
      so the default banner keeps its height (the TUI thoughts pane shows
-     only the banner's tail). */
-  if (lisp_command_count () > 0)
+     only the banner's tail). One-shot runs keep their single info
+     line. */
+  if (!one_shot && lisp_command_count () > 0)
     print_formatted ("Lisp plugins: %zu command(s) loaded; /plugins lists them.\n",
                      lisp_command_count ());
   for (;;)
@@ -2184,12 +2259,16 @@ ai_main (int argc, char **argv)
         {
           size_t plugin_index;
 
-          if (lisp_command_count () == 0)
+          if (lisp_command_count () == 0 && lisp_tool_count () == 0)
             print_formatted ("No Lisp commands found; plugins load from .agents/lisp and ~/.ai/lisp.\n");
           for (plugin_index = 0; plugin_index < lisp_command_count (); plugin_index++)
             print_formatted ("/%s: %s (%s)\n", lisp_command_at (plugin_index)->name,
                              lisp_command_at (plugin_index)->description,
                              lisp_command_at (plugin_index)->source);
+          for (plugin_index = 0; plugin_index < lisp_tool_count (); plugin_index++)
+            print_formatted ("tool %s: %s (%s)\n", lisp_tool_at (plugin_index)->name,
+                             lisp_tool_at (plugin_index)->description,
+                             lisp_tool_at (plugin_index)->source);
           continue;
         }
       if (!one_shot && strncmp (prompt, "/skill", 6) == 0)
@@ -2272,7 +2351,7 @@ ai_main (int argc, char **argv)
                            "/model <name>   switch model\n"
                            "/skills         list skills\n"
                            "/skill <name>   load a skill\n"
-                           "/plugins        list Lisp-defined commands\n"
+                          "/plugins        list Lisp-defined commands and tools\n"
                            "/file <path>    attach a text file to the next prompt\n"
                            "@ <path>        same as /file\n"
                            "! <command>     run shell command\n"

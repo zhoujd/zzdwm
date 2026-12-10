@@ -156,6 +156,274 @@ host_define_command (int argc, const char *const *argv, char *result, size_t res
   return 1;
 }
 
+/* A plugin may also register tools the model calls by name, with the
+   same registry shape as commands: the name the model issues, the
+   description the request schema advertises, the zero-argument handler,
+   and the parameter names the model fills. Registered tools are
+   advertised on every request, so the cap stays well below the command
+   cap. */
+#define MAX_LISP_TOOLS 32
+#define MAX_LISP_ARG_VALUE 4096
+
+static LispTool tools[MAX_LISP_TOOLS];
+static size_t tool_count;
+
+/* Set while a model tool call evaluates its handler: ai-tool-arg reads
+   the parked arguments and ai-run answers (its approval prompt still
+   gates every command, exactly as for a /command handler). A tool call
+   is model-initiated, so unlike a command handler it may not ai-send or
+   ai-complete — the tool result it returns is its only channel. */
+static int in_tool_handler;
+
+/* The current call's argument values, parked by name after one cJSON
+   parse; ai-tool-arg is a lookup, not a parser. */
+static char tool_arg_names[MAX_LISP_TOOL_PARAMS][MAX_NAME];
+static char tool_arg_values[MAX_LISP_TOOL_PARAMS][MAX_LISP_ARG_VALUE];
+static size_t tool_arg_count;
+
+/* The built-in tool names, mirroring the classification table in
+   toolcall.c: classify claims these first, so a plugin registering one
+   would advertise a tool that never dispatches. */
+static const char *builtin_tools[] = {
+  "run_terminal_command",
+  "read_file",
+  "list_dir",
+  "apply_patch",
+  "task_state",
+  "task",
+  "start_job",
+  "job_status",
+  "stop_job"
+};
+
+static int
+is_builtin_tool_name (const char *name)
+{
+  size_t index;
+
+  for (index = 0; index < sizeof (builtin_tools) / sizeof (builtin_tools[0]); index++)
+    if (strcmp (builtin_tools[index], name) == 0)
+      return 1;
+  return 0;
+}
+
+static LispTool *
+find_tool (const char *name)
+{
+  size_t index;
+
+  for (index = 0; index < tool_count; index++)
+    if (strcmp (tools[index].name, name) == 0)
+      return &tools[index];
+  return NULL;
+}
+
+/* ai-define-tool "name" "description" #'handler ["param"]... — register
+   a tool the model can call. The handler is a zero-argument function;
+   it reads each parameter through (ai-tool-arg "param"). Trailing
+   string arguments name the parameters, in schema order. Registering
+   again replaces the earlier entry. */
+static int
+host_define_tool (int argc, const char *const *argv, char *result, size_t result_size)
+{
+  LispTool *tool;
+  size_t index;
+
+  (void) result;
+  (void) result_size;
+  /* A model-invoked handler may not register tools: the model would
+     otherwise grow its own toolset mid-session, advertising and then
+     dispatching handlers the human never saw load. */
+  if (in_tool_handler)
+    {
+      print_formatted ("error: ai-define-tool is only callable at load time, from a --load file, "
+                       "or from a /command handler\n");
+      return 0;
+    }
+  if (argc < 3 || (size_t) (argc - 3) > MAX_LISP_TOOL_PARAMS)
+    return 0;
+  if (argv[0][0] == 0 || strlen (argv[0]) >= sizeof (tools[0].name)
+      || argv[1][0] == 0 || strlen (argv[1]) >= sizeof (tools[0].description)
+      || argv[2][0] == 0 || strlen (argv[2]) >= sizeof (tools[0].function))
+    return 0;
+  if (!is_plain_word (argv[0]) || !is_symbol_name (argv[2]))
+    return 0;
+  for (index = 3; index < (size_t) argc; index++)
+    if (argv[index][0] == 0 || strlen (argv[index]) >= sizeof (tools[0].parameters[0])
+        || !is_plain_word (argv[index]))
+      return 0;
+  if (is_builtin_tool_name (argv[0]))
+    return 0;
+
+  tool = find_tool (argv[0]);
+  if (tool == NULL)
+    {
+      if (tool_count == MAX_LISP_TOOLS)
+        return 0;
+      tool = &tools[tool_count++];
+    }
+  snprintf (tool->name, sizeof (tool->name), "%s", argv[0]);
+  snprintf (tool->description, sizeof (tool->description), "%s", argv[1]);
+  snprintf (tool->function, sizeof (tool->function), "%s", argv[2]);
+  tool->parameter_count = (size_t) (argc - 3);
+  for (index = 0; index < tool->parameter_count; index++)
+    snprintf (tool->parameters[index], sizeof (tool->parameters[index]), "%s", argv[3 + index]);
+  snprintf (tool->source, sizeof (tool->source), "%s",
+            current_source[0] != 0 ? current_source : "(eval)");
+  return 1;
+}
+
+/* ai-tool-arg "param" — the string the model passed for that parameter
+   of the current tool call. Nil when the call left the parameter out,
+   and nil outside a tool handler, so one handler body can serve both a
+   /command (reading ai-args) and a tool. */
+static int
+host_tool_arg (int argc, const char *const *argv, char *result, size_t result_size)
+{
+  size_t index;
+
+  if (argc != 1 || argv[0][0] == 0)
+    return 0;
+  if (!in_tool_handler)
+    return TINY_LISP_HOST_NIL;
+  for (index = 0; index < tool_arg_count; index++)
+    if (strcmp (tool_arg_names[index], argv[0]) == 0)
+      {
+        snprintf (result, result_size, "%s", tool_arg_values[index]);
+        return TINY_LISP_HOST_STRING;
+      }
+  return TINY_LISP_HOST_NIL;
+}
+
+/* ai-shell-quote "text" — single-quote-escape text so it interpolates
+   into an ai-run command line as one shell word. Model-controlled
+   argument text must pass through this: a raw query could otherwise
+   carry `;` or `$(...)` into a command whose trusted prefix would run
+   without a prompt. */
+static int
+host_shell_quote (int argc, const char *const *argv, char *result, size_t result_size)
+{
+  size_t used = 0;
+  size_t index;
+
+  if (argc != 1)
+    return 0;
+  /* A quote byte expands to four, plus the wrapping pair and the NUL. */
+  if (strlen (argv[0]) * 4 + 3 > result_size)
+    return 0;
+  result[used++] = '\'';
+  for (index = 0; argv[0][index] != 0; index++)
+    if (argv[0][index] == '\'')
+      {
+        result[used++] = '\'';
+        result[used++] = '\\';
+        result[used++] = '\'';
+        result[used++] = '\'';
+      }
+    else
+      result[used++] = argv[0][index];
+  result[used++] = '\'';
+  result[used] = 0;
+  return TINY_LISP_HOST_STRING;
+}
+
+size_t
+lisp_tool_count (void)
+{
+  return tool_count;
+}
+
+const LispTool *
+lisp_tool_at (size_t index)
+{
+  if (index >= tool_count)
+    return NULL;
+  return &tools[index];
+}
+
+int
+lisp_tool_exists (const char *name)
+{
+  return find_tool (name) != NULL;
+}
+
+/* Run one model tool call. The arguments arrive as raw JSON text, like
+   task_state's, so each declared parameter's string value is parked by
+   name from one parse - ai-tool-arg is a lookup, not a parser - and the
+   tool's function is then evaluated with the tool-handler flag set. The
+   handler's return value is its only channel to the model: a tool call
+   is model-initiated, so it may not ai-send or ai-complete the way a
+   /command handler can. Returns 0 with the result text in `result`; -1
+   with the failure text there when the tool is unknown, an argument is
+   unusable, or the evaluation errors. */
+int
+lisp_run_tool (const char *name, const char *arguments, char *result, size_t result_size)
+{
+  static char output[TINY_LISP_HOST_RESULT_SIZE];
+  char expression[sizeof (tools[0].function) + 4];
+  LispTool *tool;
+  cJSON *object;
+  size_t index;
+  int status;
+
+  tool = find_tool (name);
+  if (tool == NULL)
+    {
+      snprintf (result, result_size, "unknown Lisp tool %s", name);
+      return -1;
+    }
+  object = cJSON_Parse (arguments);
+  if (object == NULL || !cJSON_IsObject (object))
+    {
+      if (object != NULL)
+        cJSON_Delete (object);
+      snprintf (result, result_size, "tool %s arguments are not a JSON object", tool->name);
+      return -1;
+    }
+  tool_arg_count = 0;
+  for (index = 0; index < tool->parameter_count; index++)
+    {
+      const cJSON *value = cJSON_GetObjectItemCaseSensitive (object, tool->parameters[index]);
+      const char *text;
+
+      if (value == NULL)
+        continue;
+      if (!cJSON_IsString (value))
+        {
+          cJSON_Delete (object);
+          snprintf (result, result_size, "tool %s parameter %s must be a string", tool->name,
+                    tool->parameters[index]);
+          return -1;
+        }
+      text = cJSON_GetStringValue (value);
+      if (strlen (text) >= sizeof (tool_arg_values[0]))
+        {
+          cJSON_Delete (object);
+          snprintf (result, result_size, "tool %s parameter %s is too long", tool->name,
+                    tool->parameters[index]);
+          return -1;
+        }
+      snprintf (tool_arg_names[tool_arg_count], sizeof (tool_arg_names[0]), "%s",
+                tool->parameters[index]);
+      snprintf (tool_arg_values[tool_arg_count], sizeof (tool_arg_values[0]), "%s", text);
+      tool_arg_count++;
+    }
+  cJSON_Delete (object);
+
+  snprintf (expression, sizeof (expression), "(%s)", tool->function);
+  in_tool_handler = 1;
+  status = tiny_lisp_eval (expression, output, sizeof (output));
+  in_tool_handler = 0;
+  tool_arg_count = 0;
+  if (status == 0)
+    {
+      snprintf (result, result_size, "Error: tool %s: %s", tool->name, output);
+      return -1;
+    }
+  snprintf (result, result_size, "%s", output);
+  return 0;
+}
+
 /* ai-args — the argument text after /name, verbatim; empty when the
    command was typed bare or called outside a handler. */
 static int
@@ -279,7 +547,9 @@ host_send (int argc, const char *const *argv, char *result, size_t result_size)
 /* ai-run "command" — the full model-command path: workspace validation,
    the allow/edit/steer/refuse/force prompt (skipped under full access),
    timeout, live output, and Landlock confinement. Output and exit status
-   return to the handler as a string. */
+   return to the handler as a string. A --load file, a /command handler,
+   or a tool handler may call it; every path still shows the approval
+   prompt unless --full-access. */
 static int
 host_run (int argc, const char *const *argv, char *result, size_t result_size)
 {
@@ -295,9 +565,10 @@ host_run (int argc, const char *const *argv, char *result, size_t result_size)
 
   if (argc != 1 || argv[0][0] == 0)
     return 0;
-  if (!in_handler && !in_startup_file)
+  if (!in_handler && !in_startup_file && !in_tool_handler)
     {
-      print_formatted ("error: ai-run is only callable from a --load file or a /command handler\n");
+      print_formatted ("error: ai-run is only callable from a --load file, a /command handler, "
+                       "or a tool handler\n");
       return 0;
     }
   if (cli_no_shell ())
@@ -456,7 +727,10 @@ static const struct
   int (*eval) (int argc, const char *const *argv, char *result, size_t result_size);
 } hosts[] = {
   {"ai-define-command", host_define_command},
+  {"ai-define-tool", host_define_tool},
   {"ai-args", host_args},
+  {"ai-tool-arg", host_tool_arg},
+  {"ai-shell-quote", host_shell_quote},
   {"ai-read-file", host_read_file},
   {"ai-list-dir", host_list_dir},
   {"ai-print", host_print},

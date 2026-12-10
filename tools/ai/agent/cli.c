@@ -19,6 +19,7 @@ static const char *think_override;
 static const char *exec_prompt;
 static int timeout_override = -1;
 static int no_shell;
+static int no_lisp_tools;
 static int quiet_output;
 static int session_continue;
 static const char *session_resume_path;
@@ -44,7 +45,8 @@ usage (FILE *stream)
                    "Options:\n"
                    "-C, --cwd <dir>      set the workspace directory\n"
                    "--full-access        run commands without approval\n"
-                   "--no-shell           file tools and task_state only; no terminal or job tools\n"
+                  "--no-shell           file tools and task_state only; no terminal or job tools\n"
+                  "--no-lisp-tools      strip plugin-defined tools from the model's tool list\n"
                    "--quiet              fold AI command output on screen (same as /quiet)\n"
                    "-S, --session <name> save under ~/.ai/projects/<workspace>/<name>.jsonl\n"
                    "--continue           resume the newest saved session, or -S <name>'s\n"
@@ -413,6 +415,8 @@ cli_parse_arguments (int argc, char **argv)
         full_access = 1;
       else if (strcmp (argv[index], "--no-shell") == 0)
         no_shell = 1;
+      else if (strcmp (argv[index], "--no-lisp-tools") == 0)
+        no_lisp_tools = 1;
       else if (strcmp (argv[index], "--quiet") == 0)
         quiet_output = 1;
       else if (strcmp (argv[index], "-S") == 0 || strcmp (argv[index], "--session") == 0)
@@ -555,6 +559,12 @@ int
 cli_no_shell (void)
 {
   return no_shell;
+}
+
+int
+cli_no_lisp_tools (void)
+{
+  return no_lisp_tools;
 }
 
 int

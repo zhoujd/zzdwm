@@ -13,6 +13,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "cli.h"
 #include "def.h"
 #include "landlock.h"
 #include "run.h"
@@ -312,7 +313,7 @@ self_executable (void)
 static void
 spawn_task_child (int pipe_fds[2], const char *self, const char *prompt)
 {
-  char *arguments[8];
+  char *arguments[9];
   int count = 0;
   int null_fd;
 
@@ -326,6 +327,12 @@ spawn_task_child (int pipe_fds[2], const char *self, const char *prompt)
     arguments[count++] = (char *) "--full-access";
   else if (ui_mode)
     arguments[count++] = (char *) "--no-shell";
+  /* The parent's --no-lisp-tools travels with the subagent so a
+     delegated run keeps the built-in tool set only, mirroring how
+     --no-shell limits it above. Subagents are one-shot runs, so the
+     plugin auto-load applies to them too. */
+  if (cli_no_lisp_tools ())
+    arguments[count++] = (char *) "--no-lisp-tools";
   arguments[count++] = (char *) "-exec";
   arguments[count++] = (char *) prompt;
   arguments[count] = NULL;

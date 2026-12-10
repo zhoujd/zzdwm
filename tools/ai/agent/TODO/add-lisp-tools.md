@@ -1,6 +1,9 @@
 # Proposal: Lisp-Defined Agent Tools (`ai-define-tool`)
 
-Status: Draft — design only, no code
+Status: done — implemented across lisp.c/toolcall.c/ai.c/run.c/cli.c
+(+683/-30 over 10 files, ~440 of them C); Phase 4 pinned by 24 tests in
+test/test_lisp.py; `build.sh -p` static, 509392 bytes. Close-out notes in
+§7.
 
 ## Goal
 Let `.agents/lisp` / `~/.ai/lisp` plugins register model-visible tools beside
@@ -44,11 +47,16 @@ model called its tool.
 
 ```lisp
 (ai-define-tool "web_search" "Search the web; returns title, URL, snippet per result."
-                "query,limit" #'web-search)
+                #'web-search "query" "limit")
 ```
 
-• Parameters are a comma-separated name list; C emits every parameter as
-  string-typed JSON in the schema. No JSON is authored or parsed in Lisp:
+• The function symbol comes third, the parameter names trail as plain
+  words (the variadic tail must be last, matching `ai-define-command`'s
+  trailing-symbol shape as closely as it can). C emits every parameter
+  as string-typed JSON in the schema, and every declared parameter is
+  required — optional parameters would need a default convention Lisp
+  does not have, and `ai-tool-arg` returning nil for an absent one is
+  the handler's business anyway. No JSON is authored or parsed in Lisp:
   handlers convert numbers themselves if a tool wants them.
 • `(ai-tool-arg "query")` — the current call's argument text, nil when absent
   or when called outside a model-invoked handler (parks like `current_args`).
@@ -66,9 +74,13 @@ model called its tool.
 • `tool.h`: add `TOOL_LISP` to the `ToolKind` enum (tool.h:23).
 • `toolcall.c`: the name→kind chain (toolcall.c:122) gains a fallback — no
   built-in match, name found in the Lisp registry → `TOOL_LISP`. The raw
-  arguments JSON must be captured verbatim into the call (bounded, ~4 KiB):
-  built-in calls re-encode from typed C fields (toolcall.c:59-113), which
-  Lisp tools do not have.
+  arguments JSON must be captured verbatim into the call (bounded,
+  `MAX_TOOL_ARGS` 16 KiB, def.h:51): built-in calls re-encode from typed
+  C fields (toolcall.c:59-113), which Lisp tools do not have. A call the
+  `--no-lisp-tools` flag refuses keeps `TOOL_LISP` through the parse and
+  flips to `TOOL_UNKNOWN` after it, so the model is told "unsupported
+  tool" rather than "malformed arguments" — the arguments were fine, the
+  flag is the refusal.
 • `ai.c`: `tool_handlers[]` (ai.c:1340) gains `{TOOL_LISP, handle_lisp_tool}`.
   The handler parses the captured arguments with cJSON once, parks the values
   for `(ai-tool-arg)`, evaluates `(handler)`, and returns the eval output as
@@ -102,8 +114,7 @@ this is the curl-delegate route, executable as pure plugin):
 ```lisp
 ;; .agents/lisp/search.l
 (defun web-search ()
-  (setq query (or (ai-tool-arg "query")
-                  (if (equal (ai-args) "") nil (ai-args))))
+  (setq query (or (ai-tool-arg "query") (ai-args)))
   (ai-run (concat "curl -sS -G --max-time 20 "
                   "https://api.search.brave.com/res/v1/web/search"
                   " --data-urlencode " (ai-shell-quote (concat "q=" query))
@@ -113,7 +124,7 @@ this is the curl-delegate route, executable as pure plugin):
                   " | jq -r '.web.results[:5][] | \"\\(.title)\\t\\(.url)\"'")))
 
 (ai-define-tool "web_search" "Search the web via Brave; returns title and URL per result."
-                "query,limit" #'web-search)
+                #'web-search "query" "limit")
 (ai-define-command "search" "search the web" #'web-search)
 ```
 
@@ -132,32 +143,68 @@ this is the curl-delegate route, executable as pure plugin):
 ## 6. Implementation TODO Checklist
 
 ### Phase 1: Registry and trust context (lisp.h / lisp.c)
-• [ ] `LispTool` table (name, description, params, function, source) with the
+• [x] `LispTool` table (name, description, params, function, source) with the
       same replace-on-reregister semantics as commands; count/at accessors.
-• [ ] Hosts: `ai-define-tool`, `ai-tool-arg`, `ai-shell-quote`.
-• [ ] The `in_tool_handler` context flag; gate `host_send` / `host_complete`
+• [x] Hosts: `ai-define-tool`, `ai-tool-arg`, `ai-shell-quote`.
+• [x] The `in_tool_handler` context flag; gate `host_send` / `host_complete`
       to refuse it; allow `host_run` (approval path unchanged); refuse
       `ai-define-tool` inside it.
-• [ ] Reject built-in tool-name collisions and oversize descriptions.
+• [x] Reject built-in tool-name collisions and oversize descriptions.
 
 ### Phase 2: Dispatch wire-up (toolcall.c / ai.c / tool.h)
-• [ ] `TOOL_LISP` kind; registry fallback in the name match; raw-arguments
+• [x] `TOOL_LISP` kind; registry fallback in the name match; raw-arguments
       capture with a bound.
-• [ ] `handle_lisp_tool` in `tool_handlers[]`; result via
+• [x] `handle_lisp_tool` in `tool_handlers[]`; result via
       `toolcall_append_result`; error path per §2.
-• [ ] Schema append from the registry in the request builder.
+• [x] Schema append from the registry in the request builder.
 
 ### Phase 3: Loading and flags
-• [ ] Extend `lisp_load_plugins` to one-shot and ui sessions (ai.c:2080).
-• [ ] `--no-lisp-tools` to strip registry tools from the schema (mirrors
+• [x] Extend `lisp_load_plugins` to one-shot and ui sessions (ai.c:2080).
+• [x] `--no-lisp-tools` to strip registry tools from the schema (mirrors
       `--no-shell`), for runs that want the built-in set only.
-• [ ] `/plugins` lists tools beside commands; usage text.
+• [x] `/plugins` lists tools beside commands; usage text.
 
 ### Phase 4: Verification & build
-• [ ] Unit tests: registry replace/collision rules, `(ai-tool-arg)` parking
+• [x] Unit tests: registry replace/collision rules, `(ai-tool-arg)` parking
       and context nils, `ai-shell-quote` quoting table, trust gating matrix
       of §0.
-• [ ] Suite e2e: a fixture plugin defining a tool, one-shot `-e` run whose
+• [x] Suite e2e: a fixture plugin defining a tool, one-shot `-e` run whose
       model call round-trips the tool (the existing e2e fixture pattern).
-• [ ] `build.sh -p`; `ldd ./ai` reports "not a dynamic executable"; ~300
+• [x] `build.sh -p`; `ldd ./ai` reports "not a dynamic executable"; ~300
       lines of C, no new vendored code.
+
+## 7. Close-out notes — what shipped vs. this brief
+
+Deviations from the draft, all deliberate:
+
+• **Signature** (§1 above): function symbol third, parameter names as the
+  trailing variadic plain-word list, not a single comma-separated string.
+• **Registry bounds**: description 256 bytes as drafted; at most 8
+  parameters, each a plain word (lisp.h:26).
+• **Schema provenance not labeled**: §0 floated tagging each entry's
+  description with "defined by a workspace Lisp plugin"; the emitted schema
+  carries the plugin's own description only. `/plugins` names the defining
+  file, which was judged enough.
+• **All declared parameters are required** in the schema (see §1).
+• **`--no-lisp-tools` propagates to subagents** (run.c:330): a parent run
+  that stripped plugin tools does not let a `task` child re-grow them.
+• **Plugins load in every mode now** — interactive, ui, and one-shot (§4);
+  the previous `!one_shot` skip became a load warning instead.
+
+Review fixes folded in during maintainer close-out:
+
+• `ai-define-tool` refuses inside a model-invoked handler (the §0 matrix
+  row the first patch dropped; without it the model grows its own toolset).
+• `handle_lisp_tool` prints `[AI runs lisp tool]: <name>` — the label every
+  other tool prints, so an approval prompt an `ai-run` handler raises has
+  its tool context around it.
+• A failing handler rides back as `Error: tool <name>: <lisp error text>`
+  (§2's format, names the tool).
+• The `--no-lisp-tools` refusal classifies as unsupported after the
+  argument parse (§2 above), not malformed.
+
+Residuals, by design (see also the search trade in §5): no `let` and no
+string↔number conversion in tinylisp (handlers use `setq` globals), the
+4 KiB host-result bound double-bites `ai-run` tails and tool results, and
+a Lisp JSON bridge (`read`/`ai-json`/`equal`) would remove the `jq`
+dependency from typical plugins — candidates for future TODOs.
