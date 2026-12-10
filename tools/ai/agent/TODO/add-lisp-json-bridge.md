@@ -20,7 +20,7 @@ TYPE_NUMBER, string → lisp string. Four additions carry it:
 
 • `read` — a tinylisp primitive (pure language, shared with MicroEMACS):
   parse ONE form from a string using the reader eval_source already
-  drives (the stream over a buffer, tinylisp.c:2546-2560). read is to
+  drives (the stream over a buffer, tinylisp.c:2591-2605). read is to
   strings what the loader is to files; it returns the object, and
   trailing text after the form is an exception, matching the loader's
   "unexpected data after expression" rule.
@@ -33,21 +33,22 @@ TYPE_NUMBER, string → lisp string. Four additions carry it:
   that cares about false-vs-absent can check assoc's pair tail.
 • `equal` — a structural comparison primitive: strings by content,
   numbers by value, conses recursively, t/nil by identity. The
-  relational `=` (tinylisp.c:1267) is numbers-only and `eq` is atom
+  relational `=` (tinylisp.c:1301) is numbers-only and `eq` is atom
   identity; nothing compares strings today, which the /ask-style
   fallbacks keep working around.
 • `assoc` and `nth` — extraction helpers; neither exists
-  (the primitives table, tinylisp.c:1235-1273). `(assoc "key" alist)`
+  (the primitives table, tinylisp.c:1269-1307). `(assoc "key" alist)`
   returns the pair or nil; `(nth n list)` returns the n-th element.
   Without them the bridge's value drops sharply.
 
 ## The composition
 
 ```lisp
-;; extracting one title from a search reply, jq gone
-(setq reply (ai-run "curl -sS -G ... "))       ;; text, status header + JSON
-(setq json (nth 1 (split reply "\n")))          ;; strip the status header line
-(cdr (assoc "title" (nth 0 (read (ai-json json)))))
+;; extracting one title from a search reply, jq gone — let* (now shipped,
+;; add-lisp-let.md) carries the dependent chain as one form
+(let* ((reply (ai-run "curl -sS -G ... "))      ;; text, status header + JSON
+       (json (nth 1 (split reply "\n"))))       ;; strip the status header line
+  (cdr (assoc "title" (nth 0 (read (ai-json json))))))
 ```
 
 The strip is real and stays explicit: ai-run's return carries
