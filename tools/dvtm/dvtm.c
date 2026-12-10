@@ -184,6 +184,7 @@ static void recreate(const char *args[]);
 static void cstack(const char *args[]);
 static void copymode(const char *args[]);
 static void focusn(const char *args[]);
+static void mouse_setup(void);
 static void focusid(const char *args[]);
 static void focusnext(const char *args[]);
 static void swapnext(const char *args[]);
@@ -700,6 +701,7 @@ focus(Client *c) {
 		}
 	}
 	curs_set(c && !c->minimized && vt_cursor_visible(c->term));
+	mouse_setup(); /* the relay follows the focused client */
 }
 
 static void
@@ -1083,19 +1085,21 @@ mouse_setup(void) {
 		for (unsigned int i = 0; i < LENGTH(buttons); i++)
 			mask |= buttons[i].mask;
 	} else {
-		/* no local bindings, but a client tracking the mouse (DECSET
-		 * 1000) needs the outer terminal to report on its behalf:
-		 * presses, releases and drag motion (button 1 held), so the
-		 * client can anchor and extend selections */
-		for (Client *c = clients; c; c = c->next) {
-			if (vt_mousemode(c->term)) {
-				mask = BUTTON1_PRESSED | BUTTON1_RELEASED
-				     | BUTTON2_PRESSED | BUTTON2_RELEASED
-				     | BUTTON3_PRESSED | BUTTON3_RELEASED
-				     | REPORT_MOUSE_POSITION
-				     | BUTTON4_PRESSED | BUTTON5_PRESSED;
-				break;
-			}
+		/* no local bindings, but the focused client tracking the mouse
+		 * (DECSET 1000) needs the outer terminal to report on its
+		 * behalf: presses, releases and drag motion (button 1 held),
+		 * so the client can anchor and extend selections.  Only the
+		 * focused client arms the relay, as in screen, whose
+		 * foreground window owns the mouse: while a background client
+		 * tracks, the outer terminal stays disarmed and keeps its
+		 * native selection and scrollback, and focusing that client
+		 * re-arms the relay for it */
+		if (sel && vt_mousemode(sel->term)) {
+			mask = BUTTON1_PRESSED | BUTTON1_RELEASED
+			     | BUTTON2_PRESSED | BUTTON2_RELEASED
+			     | BUTTON3_PRESSED | BUTTON3_RELEASED
+			     | REPORT_MOUSE_POSITION
+			     | BUTTON4_PRESSED | BUTTON5_PRESSED;
 		}
 	}
 	if (mask != armed) {
@@ -1252,6 +1256,7 @@ destroy(Client *c) {
 			toggleminimize(NULL);
 		} else {
 			sel = NULL;
+			mouse_setup(); /* no window left to own the relay */
 		}
 	}
 	if (lastsel == c)
@@ -2114,8 +2119,11 @@ handle_mouse(void) {
 
 	/* forward coordinates relative to the client's content: the title
 	 * line, when shown, is the first row of the client window and not
-	 * part of what the client draws */
-	{
+	 * part of what the client draws.  Like screen, the mouse belongs
+	 * to the focused window: a click over another window, tracking or
+	 * not, reaches no client - with the local bindings on it focuses
+	 * that window first, and the next click interacts */
+	if (msel == sel) {
 		int cx = event.x - msel->x;
 		int cy = event.y - msel->y - msel->has_title_line;
 
@@ -2126,10 +2134,12 @@ handle_mouse(void) {
 
 	for (i = 0; mouse_events_enabled && i < LENGTH(buttons); i++) {
 		if (event.bstate & buttons[i].mask) {
-			/* the wheel belongs to a client that tracks the
-			 * mouse, not to the local scrollback view */
+			/* the wheel belongs to the focused client when it
+			 * tracks the mouse, not to the local scrollback
+			 * view; over an unfocused window the wheel scrolls
+			 * dvtm's own view of it */
 			if ((event.bstate & (BUTTON4_PRESSED | BUTTON5_PRESSED))
-			    && vt_mousemode(msel->term))
+			    && msel == sel && vt_mousemode(msel->term))
 				continue;
 			buttons[i].action.cmd(buttons[i].action.args);
 		}
