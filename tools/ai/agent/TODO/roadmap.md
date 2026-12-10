@@ -122,26 +122,32 @@ cannot grow its own toolset mid-session, ai-run behind the same
 approval prompt as the shell tool — and ai-shell-quote escapes model
 text interpolated into trusted-prefix commands; plugins auto-load in
 one-shot too, `--no-lisp-tools` strips the registry from the schema
-and propagates to subagents, and `/plugins` lists tools).
+and propagates to subagents, and `/plugins` lists tools);
+add-lisp-let.md (the `let`/`let*` special forms — bindLet conses each
+binding into a fresh child environment frame with envAdd, plain `let`
+evaluating values in the enclosing environment and `let*` against the
+frame built so far, so setq on a bound name writes the binding and
+dies with the frame; the prelude's shadowing `let` macro, which
+bypassed binding validation on the compiled path, was removed, with
+`dotimes` still expanding through the real form; malformed bindings
+raise naming the binding; implemented by a supervised one-shot
+session);
+add-lisp-number-strings.md (`string-to-number` with strtod required to
+consume the whole string — "42x", "abc", and "" raise — and
+`number-to-string` printing `%g` exactly as writeObject renders
+numbers, both 1-1-arity primitives shared with the MicroEMACS
+embedder).
 
 Proposed (2026-12-10) from the lisp-tools close-out and the
-supervised-run monitoring: add-lisp-let.md (the `let`/`let*`
-pair — one frame consed onto the environment's assoc chain, binding
-not assignment, `let*` initializing each value against the frame built
-so far so dependent locals stop nesting; handler temporaries stop
-being session globals);
-add-lisp-number-strings.md (`string-to-number` with full-string strtod
-acceptance and `number-to-string` printing `%g` like writeObject, the
-conversion the all-string tool parameters have always lacked);
-add-lisp-json-bridge.md (`read`, an `ai-json` host over the vendored
-cJSON, and `equal`/`assoc`/`nth` — extraction becomes lisp and typical
-plugins drop their jq dependency); add-compaction-worklog.md (an
-applied-patches ledger synthesized beside the read ledger, so a
-compacted model stops spending rounds re-reading files it just
-patched); and add-pin-lint.md (`test/lint_pins.py` in `make test`:
-TODO `file.c:123` anchors must resolve in-range and message pins
-carrying an agent-output marker must still match the C string
-constants, seconds instead of a suite).
+supervised-run monitoring: add-lisp-json-bridge.md (`read`, an
+`ai-json` host over the vendored cJSON, and `equal`/`assoc`/`nth` —
+extraction becomes lisp and typical plugins drop their jq dependency);
+add-compaction-worklog.md (an applied-patches ledger synthesized
+beside the read ledger, so a compacted model stops spending rounds
+re-reading files it just patched); and add-pin-lint.md
+(`test/lint_pins.py` in `make test`: TODO `file.c:123` anchors must
+resolve in-range and message pins carrying an agent-output marker must
+still match the C string constants, seconds instead of a suite).
 
 ## Tier 2 — bigger bets
 

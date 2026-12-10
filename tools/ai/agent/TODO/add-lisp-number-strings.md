@@ -1,6 +1,11 @@
 # Add number-string conversion to tinylisp
 
-Status: Draft — design only, no code
+Status: done (2026-12-10) — shipped as proposed. `number-to-string`
+prints with "%g" (42 → "42", 42.5 → "42.5") and `string-to-number`
+parses with strtod requiring the whole string to be consumed, so "42x",
+"abc", and "" raise `"<text>" is not a number`. Both take exactly one
+argument. Covered by test_lisp.py (round trips, integer and fractional
+rendering, negative numbers, junk/empty/non-numeric input, arity).
 
 Goal:
 

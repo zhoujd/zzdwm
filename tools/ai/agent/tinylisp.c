@@ -1232,6 +1232,40 @@ typedef struct Primitive {
   Object *(* eval)(Object **args, GC_PARAM);
 } Primitive;
 
+/* Convert a tool-parameter string into a number. strtod must consume the
+ * whole string: "42x", "", and "abc" raise rather than parse partially.
+ */
+Object *primitiveStringToNumber(Object **args, GC_PARAM) {
+  Object *object = (*args)->car;
+
+  if (object->type != TYPE_STRING)
+    exceptionWithObject(object, "is not a string");
+
+  char *end = NULL;
+  double value = strtod(object->string, &end);
+  if (end == object->string || *end != '\0')
+    exceptionWithObject(object, "is not a number");
+
+  return newNumber(value, GC_ROOTS);
+}
+
+/* Print with the same "%g" writeObject uses, so numbers round-trip
+ * identically: 42 stays "42", never "42.000000".
+ */
+Object *primitiveNumberToString(Object **args, GC_PARAM) {
+  Object *object = (*args)->car;
+
+  if (object->type != TYPE_NUMBER)
+    exceptionWithObject(object, "is not a number");
+
+  char buffer[64];
+  int length = snprintf(buffer, sizeof buffer, "%g", object->number);
+  if (length < 0 || (size_t)length >= sizeof buffer)
+    exceptionWithObject(object, "cannot be converted to a string");
+
+  return newString(buffer, GC_ROOTS);
+}
+
 Primitive primitives[] = {
   { "quote",  1,  1, NULL /* special form */ },
   { "function", 1, 1, NULL /* special form */ },
@@ -1243,11 +1277,15 @@ Primitive primitives[] = {
   { "macro",  1, -1, NULL /* special form */ },
   { "interactive", 0, 1, NULL /* special form */ },
   { "compile", 1, 1, NULL /* special form */ },
+  { "let",    2, -1, NULL /* special form */ },
+  { "let*",   2, -1, NULL /* special form */ },
   { "atom",   1,  1, primitiveAtom         },
   { "eq",     2,  2, primitiveEq           },
   { "fboundp", 1, 1, primitiveFboundp      },
   { "count-char", 2, 2, primitiveCountChar },
   { "string-length", 1, 1, primitiveStringLength },
+  { "string-to-number", 1, 1, primitiveStringToNumber },
+  { "number-to-string", 1, 1, primitiveNumberToString },
   { "substring", 2, 3, primitiveSubstring },
   { "concat", 0, -1, primitiveConcat },
   { "split", 1, 2, primitiveSplit },
@@ -1280,7 +1318,9 @@ enum {
   PRIMITIVE_LAMBDA,
   PRIMITIVE_MACRO,
   PRIMITIVE_INTERACTIVE,
-  PRIMITIVE_COMPILE
+  PRIMITIVE_COMPILE,
+  PRIMITIVE_LET,
+  PRIMITIVE_LETSTAR
 };
 
 // EVALUATION /////////////////////////////////////////////////////////////////
@@ -1330,6 +1370,74 @@ Object *evalProgn(Object **args, Object **env, GC_PARAM) {
     evalExpr(gcObject, env, GC_ROOTS);
     return evalProgn(gcArgs, env, GC_ROOTS);
   }
+}
+
+/* Add each (symbol value) binding to *env with envAdd, evaluating values
+ * against outer — the environment let was called in, so plain let
+ * bindings cannot see each other, or against *env itself when let* wants
+ * each value to see the bindings made so far. envAdd conses onto the
+ * frame's vars/vals lists, so setq inside the body writes the let binding
+ * where envSet finds it: the change is visible in the body and dies with
+ * the frame instead of leaking into the global session. */
+static void bindLet(Object **args, Object **env, Object **outer, GC_PARAM) {
+  if (*args == nil)
+    return;
+  else {
+    if ((*args)->type != TYPE_CONS)
+      exceptionWithObject(*args, "is not a binding list");
+
+    GC_TRACE(gcArgs, (*args)->cdr);
+    GC_TRACE(gcPair, (*args)->car);
+
+    if ((*gcPair)->type != TYPE_CONS || (*gcPair)->cdr == nil ||
+        (*gcPair)->cdr->type != TYPE_CONS || (*gcPair)->cdr->cdr != nil)
+      exceptionWithObject(*gcPair, "is not a (symbol value) binding");
+
+    GC_TRACE(gcVar, (*gcPair)->car);
+    GC_TRACE(gcVal, (*gcPair)->cdr->car);
+
+    if ((*gcVar)->type != TYPE_SYMBOL)
+      exceptionWithObject(*gcVar, "is not a symbol");
+
+    *gcVal = evalExpr(gcVal, outer, GC_ROOTS);
+
+    envAdd(gcVar, gcVal, env, GC_ROOTS);
+
+    bindLet(gcArgs, env, outer, GC_ROOTS);
+  }
+}
+
+/* (let ((symbol value)...) body...) — evaluate every value in the
+ * environment let was called in, bind the symbols, then evaluate the body
+ * in the extended environment. */
+Object *evalLet(Object **args, Object **env, GC_PARAM) {
+  GC_TRACE(gcBindings, (*args)->car);
+  GC_TRACE(gcBody, (*args)->cdr);
+  GC_TRACE(gcOuter, *env);
+
+  GC_TRACE(gcFrame, newEnv(&nil, &nil, GC_ROOTS));
+  (*gcFrame)->parent = *gcOuter;
+  *env = *gcFrame;
+
+  bindLet(gcBindings, env, gcOuter, GC_ROOTS);
+
+  return evalProgn(gcBody, env, GC_ROOTS);
+}
+
+/* (let* ((symbol value)...) body...) — like let, but each value sees the
+ * bindings before it. */
+Object *evalLetStar(Object **args, Object **env, GC_PARAM) {
+  GC_TRACE(gcBindings, (*args)->car);
+  GC_TRACE(gcBody, (*args)->cdr);
+  GC_TRACE(gcOuter, *env);
+
+  GC_TRACE(gcFrame, newEnv(&nil, &nil, GC_ROOTS));
+  (*gcFrame)->parent = *gcOuter;
+  *env = *gcFrame;
+
+  bindLet(gcBindings, env, env, GC_ROOTS);
+
+  return evalProgn(gcBody, env, GC_ROOTS);
 }
 
 Object *evalIf(Object **args, Object **env, GC_PARAM) {
@@ -1560,6 +1668,12 @@ Object *evalExpr(Object **object, Object **env, GC_PARAM) {
                              return evalInteractive(gcArgs, gcEnv, GC_ROOTS);
       case PRIMITIVE_COMPILE:
                              return evalCompile(gcArgs, gcEnv, GC_ROOTS);
+      case PRIMITIVE_LET:
+                             *gcObject = evalLet(gcArgs, gcEnv, GC_ROOTS);
+                             break;
+      case PRIMITIVE_LETSTAR:
+                             *gcObject = evalLetStar(gcArgs, gcEnv, GC_ROOTS);
+                             break;
       default:               *gcArgs = evalList(gcArgs, gcEnv, GC_ROOTS);
                              return primitive->eval(gcArgs, GC_ROOTS);
       }
@@ -2378,14 +2492,6 @@ static const char *stdlib = TINY_LISP_SOURCE(
         (cons (car xs) (append (cdr xs) y))))
 
   (defun cadr (x) (car (cdr x)))
-
-  (defun binding-value (binding)
-    (if (cdr binding) (cadr binding) nil))
-
-  (defmacro let (bindings . body)
-    (cons (cons (quote lambda)
-                (cons (map1 car bindings) body))
-          (map1 binding-value bindings)))
 
   (defmacro unless (condition . body)
     (list (quote if) condition nil (cons (quote progn) body)))

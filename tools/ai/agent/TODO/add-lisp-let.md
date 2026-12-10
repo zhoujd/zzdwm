@@ -1,6 +1,16 @@
 # Add let and let* to tinylisp
 
-Status: Draft — design only, no code
+Status: done (2026-12-10) — shipped as proposed, with one deviation: `let`
+and `let*` are special forms in tinylisp.c's evaluator (bindLet), not
+compiler macros. The old prelude shipped a shadowing `let` macro that
+bypassed bindLet's validation on the compiled/defun path, so that macro
+was removed; `dotimes`, which expanded into `let`, still works through
+the real form. `let` evaluates all values in the enclosing environment
+and runs the body as an implicit progn in a child frame; `let*` sees the
+frame built so far. Malformed bindings raise errors naming the binding —
+`(bad) is not a (symbol value) binding`. Covered by test_lisp.py
+(let scoping/mutation/shadowing, let* sequencing, five malformed-binding
+cases, and a dotimes regression).
 
 Goal:
 
@@ -27,9 +37,10 @@ Goal:
   level per link. The two share the frame shape and the body
   evaluation; they differ only in which environment a value
   initializes against.
-- let is binding, not assignment: `setq` inside the body still writes
-  the global, shadowing ends with the body. That distinction is the
-  point — a handler's temporaries stop being session state.
+- let is binding, not assignment: `setq` on a bound name writes the
+  binding and dies with the frame, while `setq` on any other name still
+  reaches the global; shadowing ends with the body. That distinction is
+  the point — a handler's temporaries stop being session state.
 - The environment is already an assoc chain (evalSetq walks it,
   tinylisp.c:1297); a let frame is a list of `(symbol . value)` pairs
   consed onto the front, so evalExpr's lookup finds the frame before

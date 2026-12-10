@@ -578,8 +578,10 @@ itself reads and injects.
 Lisp plugins add human-typed slash commands written in the Tiny Lisp
 interpreter — the same bytecode compiler and stack VM embeds,
 kept here as a self-contained copy that may grow with the agent — with
-`defmacro` and the string primitives `string-length`, `substring`,
-`concat`, and `split`. At startup the agent evaluates `.agents/lisp/*.l`
+`defmacro`, the binding forms `let` and `let*`, the numeric primitives
+`number-to-string` and `string-to-number`, and the string primitives
+`string-length`, `substring`, `concat`, and `split`. At startup the agent
+evaluates `.agents/lisp/*.l`
 from the working directory, then `~/.ai/lisp/*.l` (`.lisp` and `.mel`
 count too). Files load in sorted name order within budgets of 64 files
 and 256 KiB each, a user-level file whose name a project plugin already

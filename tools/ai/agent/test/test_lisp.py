@@ -561,6 +561,136 @@ class LispPluginTests(unittest.TestCase):
                       endpoint.requests[1]["messages"][-1]["content"])
         self.assertIn("done", result.stdout)
 
+    def test_let_binds_and_scopes_values_to_the_body(self):
+        workspace = self.make_workspace({
+            ".agents/lisp/let.l": (
+                '(setq outer 31)\n'
+                '(setq x 404)\n'
+                '(defun bind () (ai-print (let ((a 2) (b outer)) (+ a (+ b 48)))))\n'
+                '(defun mut () (let ((x 909)) (setq x 123) (ai-print x)) (ai-print x))\n'
+                '(defun shadow () (ai-print (let ((outer 88)) outer)))\n'
+                '(ai-define-command "bind" "bind two values" #\'bind)\n'
+                '(ai-define-command "mut" "mutate a let binding" #\'mut)\n'
+                '(ai-define-command "shadow" "shadow an outer value" #\'shadow)\n'
+            ),
+        })
+        result, _ = self.run_agent(
+            [],
+            "/bind\n\n/mut\n\n/shadow\n\n/exit\n\n",
+            cwd=workspace,
+        )
+        # 2 + 31 + 48: let values are evaluated in the enclosing environment.
+        self.assertIn("81", result.stdout)
+        # setq inside the body rebinds the local binding, and the outer x
+        # keeps its value once the body is done.
+        self.assertIn("123", result.stdout)
+        self.assertIn("404", result.stdout)
+        # A binding may shadow an outer value with the same name.
+        self.assertIn("88", result.stdout)
+
+    def test_let_star_binds_each_value_against_the_frame_so_far(self):
+        workspace = self.make_workspace({
+            ".agents/lisp/seq.l": (
+                '(defun seq () (ai-print (let* ((a 4) (b (+ a 1)) (c (+ b 495))) c)))\n'
+                '(ai-define-command "seq" "sequential bindings" #\'seq)\n'
+            ),
+        })
+        result, _ = self.run_agent(
+            [],
+            "/seq\n\n/exit\n\n",
+            cwd=workspace,
+        )
+        # b sees a, c sees b: 4 + 1 = 5, then 5 + 495 = 500.
+        self.assertIn("500", result.stdout)
+
+    def test_malformed_let_bindings_raise_errors(self):
+        workspace = self.make_workspace({
+            ".agents/lisp/badlet.l": (
+                '(defun np () (let (bad) (ai-print "silent")))\n'
+                '(defun ns () (let ((5 1)) (ai-print "silent")))\n'
+                '(defun ts () (let ((bad)) (ai-print "silent")))\n'
+                '(defun tl () (let ((a 1 2)) (ai-print "silent")))\n'
+                '(defun iso () (let ((a 4) (b (+ a 1))) (ai-print "silent")))\n'
+                '(ai-define-command "np" "binding is not a pair" #\'np)\n'
+                '(ai-define-command "ns" "binding name is not a symbol" #\'ns)\n'
+                '(ai-define-command "ts" "binding has no value" #\'ts)\n'
+                '(ai-define-command "tl" "binding has extra elements" #\'tl)\n'
+                '(ai-define-command "iso" "plain let is not sequential" #\'iso)\n'
+            ),
+        })
+        result, _ = self.run_agent(
+            [],
+            "/np\n\n/ns\n\n/ts\n\n/tl\n\n/iso\n\n/exit\n\n",
+            cwd=workspace,
+        )
+        self.assertIn("bad is not a (symbol value) binding", result.stdout)
+        self.assertIn("5 is not a symbol", result.stdout)
+        self.assertIn("(bad) is not a (symbol value) binding", result.stdout)
+        self.assertIn("(a 1 2) is not a (symbol value) binding", result.stdout)
+        # Plain let evaluates values in the enclosing environment, so b
+        # cannot refer to a.
+        self.assertIn("a has no value", result.stdout)
+        self.assertNotIn("silent", result.stdout)
+
+    def test_number_string_conversions(self):
+        workspace = self.make_workspace({
+            ".agents/lisp/nums.l": (
+                '(defun frac () (ai-print (concat "frac=" (number-to-string 42.5))))\n'
+                '(defun int () (ai-print (concat "int=" (number-to-string 42))))\n'
+                '(defun rt () (ai-print (concat "rt=" (number-to-string (string-to-number "42.5")))))\n'
+                '(defun neg () (ai-print (concat "neg=" (number-to-string (string-to-number "-7")))))\n'
+                '(defun junk () (ai-print (string-to-number "42x")))\n'
+                '(defun word () (ai-print (string-to-number "abc")))\n'
+                '(defun blank () (ai-print (string-to-number "")))\n'
+                '(defun many () (ai-print (string-to-number "1" "2")))\n'
+                '(defun none () (ai-print (number-to-string)))\n'
+                '(ai-define-command "frac" "42.5 as a string" #\'frac)\n'
+                '(ai-define-command "int" "42 as a string" #\'int)\n'
+                '(ai-define-command "rt" "round trip" #\'rt)\n'
+                '(ai-define-command "neg" "negative round trip" #\'neg)\n'
+                '(ai-define-command "junk" "trailing junk" #\'junk)\n'
+                '(ai-define-command "word" "not numeric" #\'word)\n'
+                '(ai-define-command "blank" "empty string" #\'blank)\n'
+                '(ai-define-command "many" "too many arguments" #\'many)\n'
+                '(ai-define-command "none" "missing argument" #\'none)\n'
+            ),
+        })
+        result, _ = self.run_agent(
+            [],
+            "/frac\n\n/int\n\n/rt\n\n/neg\n\n/junk\n\n/word\n\n/blank\n\n/many\n\n/none\n\n/exit\n\n",
+            cwd=workspace,
+        )
+        self.assertIn("frac=42.5", result.stdout)
+        self.assertIn("int=42", result.stdout)
+        self.assertIn("rt=42.5", result.stdout)
+        self.assertIn("neg=-7", result.stdout)
+        self.assertIn('"42x" is not a number', result.stdout)
+        self.assertIn('"abc" is not a number', result.stdout)
+        self.assertIn('"" is not a number', result.stdout)
+        self.assertIn("string-to-number> expects at most 1 arguments",
+                      result.stdout)
+        self.assertIn("number-to-string> expects at least 1 arguments",
+                      result.stdout)
+
+    def test_dotimes_still_expands_after_let_became_a_primitive(self):
+        workspace = self.make_workspace({
+            ".agents/lisp/dt.l": (
+                '(defun dt () (dotimes (i 3) (ai-print (concat "i" (number-to-string i)))))\n'
+                '(ai-define-command "dt" "count to three" #\'dt)\n'
+            ),
+        })
+        result, _ = self.run_agent(
+            [],
+            "/dt\n\n/exit\n\n",
+            cwd=workspace,
+        )
+        # dotimes expands into let; removing the shadowing let macro must
+        # not break it.
+        self.assertIn("i0", result.stdout)
+        self.assertIn("i1", result.stdout)
+        self.assertIn("i2", result.stdout)
+        self.assertNotIn("i3", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(testRunner=ProgressTestRunner)
