@@ -22,8 +22,9 @@
   "(for example --no-pager or PAGER=cat) and explicitly limit large output. Do not assume working directory "          \
   "or shell environment persists across calls. Never conceal or misrepresent command output. Prefer the "              \
   "purpose-built file tools over shell equivalents: read_file for viewing file contents, list_dir for "                \
-  "inspecting directories, and apply_patch with unique exact SEARCH/REPLACE blocks (paths relative to the "            \
-  "workspace root) for creating, editing, or deleting files; use terminal commands for builds, searches, and "         \
+  "inspecting directories, and apply_patch (paths relative to the workspace root) for creating, editing, or "          \
+  "deleting files using unique exact <<<<<<< SEARCH / ======= / >>>>>>> REPLACE blocks "                               \
+  "(never use '*** Begin Patch' or unified diffs); use terminal commands for builds, searches, and "                   \
   "everything else. Prefer the smallest patch that completes one coherent change, and run the build before "           \
   "writing the tests and documentation around it. For large tasks (4+ steps), you may call task_state alongside "      \
   "your first read or patch call rather than spending a separate round just to plan; skip task_state for "             \
