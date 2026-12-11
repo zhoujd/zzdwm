@@ -157,7 +157,23 @@ applied this session]" block so a compacted model stops re-reading
 files it just patched; the fold request carries the same text for
 the summarizer, sessions log `_patch` lines that replay on resume,
 five tests in test_agent.py; implemented by a supervised one-shot
-session).
+session); add-task-notes.md (each task_state entry gains an optional
+bounded notes string — MAX_TASK_NOTES 512, described to the model as
+pointers, never file contents — parsed in both the replace and
+updates paths, where an empty or whitespace-only string clears the
+field, a notes-only update counts as a change, and oversize or
+non-string values die in the house error style; the render shows a
+6-space-indented notes: line under the task, the `_tasks` state JSON
+carries notes always so resume restores them; the bounds re-sized
+rather than truncated — MAX_TASK_RENDER 24K→64K, MAX_TASK_JSON
+64K→256K — a 64-task worst-case list riding the pin whole, pinned by
+a test that delivers the notes in update batches under the tool
+argument cap; the request-side task_json buffer moved to static
+storage after the musl worker thread's 128 KiB stack overflowed on
+it — glibc's 8 MiB secondary stack hid the crash from the gcc suite,
+so the musl subset is now part of the gate; implemented by a
+supervised one-shot session, reviewed and steered through
+--continue).
 
 Shipped (2026-12-11) from the lisp-tools close-out and the
 supervised-run monitoring: add-pin-lint.md (`test/lint_pins.py`, the
@@ -169,15 +185,8 @@ allowlisted syntax examples — the marker list grew to cover the
 worklog's `[patch` family the day it landed, per the brief's own
 growth rule; implemented by a supervised one-shot session).
 
-Proposed (2026-12-11) from the json-bridge treadmill diagnosis: add-
-task-notes.md (each task in the task_state list gains a bounded
-optional notes string — the working detail behind a pending patch:
-insertion points, hunk sketches, the test matrix — riding the
-per-request pin, `_tasks` transcript record, and resume the task list
-already has; the worklog pinned what landed, notes pin what is still
-pending, and the model already reaches for task_state as its
-compaction-proof store, sixteen uses to zero scratch files in the
-worklog run); and add-tool-args-recovery.md (an apply_patch call whose
+Proposed (2026-12-11) from the json-bridge treadmill diagnosis:
+add-tool-args-recovery.md (an apply_patch call whose
 streamed arguments exceed MAX_STREAM_ARGUMENTS kills the whole run
 today — state->failed, five retries regenerating the same
 deterministic oversize call, exit 1 — where a malformed call one

@@ -1,6 +1,10 @@
 # Add a notes field to the task state
 
-Status: proposed (2026-12-11)
+Status: done (2026-12-11) — the steering round additionally moved
+the request-side task_json buffer to static storage: 131 KiB on the
+musl worker thread's 128 KiB stack segfaulted every task_state run
+on the published binary, while glibc's 8 MiB secondary stacks hid it
+from the gcc suite.
 
 Goal:
 

@@ -2925,11 +2925,195 @@ class AgentTests(unittest.TestCase):
             json.loads(tasks_records[0]["content"]),
             {
                 "tasks": [
-                    {"id": 1, "title": "First", "status": "pending"},
-                    {"id": 2, "title": "Second", "status": "in_progress", "depends": [1]},
+                    {"id": 1, "title": "First", "status": "pending", "notes": ""},
+                    {"id": 2, "title": "Second", "status": "in_progress", "depends": [1], "notes": ""},
                 ]
             },
         )
+
+    def test_task_state_notes_round_trip(self):
+        tasks = [
+            {"id": 1, "title": "Patch the parser", "notes": "parse_notes in tasks.c after parse_title"},
+            {"id": 2, "title": "Run the suite", "depends": [1]},
+        ]
+        with tempfile.TemporaryDirectory() as workspace:
+            result, endpoint = self.run_agent(
+                [task_state_response({"replace": tasks}), text_response("done")],
+                "diagnose\n\n/exit\n\n",
+                cwd=workspace,
+                flags=("-S", "notes"),
+            )
+            with open(
+                os.path.join(self.session_store(workspace), "notes.jsonl"),
+                encoding="utf-8",
+            ) as handle:
+                saved = handle.read()
+        self.assertIn("[Task state updated]:", result.stdout)
+        replies = self.tool_replies(endpoint)
+        self.assertIn("Task state updated; the pinned list now reads:", replies[0]["content"])
+        self.assertIn("notes: parse_notes in tasks.c after parse_title", replies[0]["content"])
+        pinned = [
+            message
+            for message in endpoint.requests[1]["messages"]
+            if message["role"] == "system" and message["content"].startswith("TASK STATE")
+        ]
+        self.assertEqual(len(pinned), 1)
+        body = pinned[0]["content"]
+        self.assertIn("1. pending     Patch the parser", body)
+        self.assertIn("      notes: parse_notes in tasks.c after parse_title", body)
+        # Only the task that carries notes renders a notes line.
+        self.assertEqual(body.count("notes: "), 1)
+        records = [json.loads(line) for line in saved.splitlines()]
+        tasks_records = [record for record in records if record.get("role") == "_tasks"]
+        self.assertEqual(len(tasks_records), 1)
+        saved_tasks = json.loads(tasks_records[0]["content"])["tasks"]
+        self.assertEqual(saved_tasks[0]["notes"], "parse_notes in tasks.c after parse_title")
+        self.assertEqual(saved_tasks[1]["notes"], "")
+
+    def test_task_state_updates_replace_and_clear_notes(self):
+        result, endpoint = self.run_agent(
+            [
+                task_state_response(
+                    {"replace": [{"id": 1, "title": "Patch the parser", "status": "done"}]}
+                ),
+                task_state_response(
+                    {"updates": [{"id": 1, "notes": "fix the parse_notes call in tasks.c"}]}
+                ),
+                task_state_response({"updates": [{"id": 1, "notes": ""}]}),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n\n/exit\n\n",
+        )
+        self.assertIn("[Task state updated]:", result.stdout)
+        pinned = [
+            message
+            for message in endpoint.requests[2]["messages"]
+            if message["role"] == "system" and message["content"].startswith("TASK STATE")
+        ]
+        self.assertEqual(len(pinned), 1)
+        self.assertIn("notes: fix the parse_notes call in tasks.c", pinned[0]["content"])
+        final = [
+            message
+            for message in endpoint.requests[3]["messages"]
+            if message["role"] == "system" and message["content"].startswith("TASK STATE")
+        ]
+        self.assertEqual(len(final), 1)
+        # A notes-only update counts as a change and leaves other fields alone.
+        self.assertIn("1. done        Patch the parser", final[0]["content"])
+        self.assertNotIn("notes:", final[0]["content"])
+
+    def test_task_state_whitespace_only_notes_clear(self):
+        result, endpoint = self.run_agent(
+            [
+                task_state_response(
+                    {"replace": [{"id": 1, "title": "Patch the parser", "status": "done"}]}
+                ),
+                task_state_response({"updates": [{"id": 1, "notes": "   "}]}),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n\n/exit\n\n",
+        )
+        self.assertIn("[Task state updated]:", result.stdout)
+        final = [
+            message
+            for message in endpoint.requests[2]["messages"]
+            if message["role"] == "system" and message["content"].startswith("TASK STATE")
+        ]
+        self.assertEqual(len(final), 1)
+        # Whitespace-only notes clear the field exactly like an empty
+        # string, and the rest of the task rides along untouched.
+        self.assertIn("1. done        Patch the parser", final[0]["content"])
+        self.assertNotIn("notes:", final[0]["content"])
+
+    def test_task_state_pin_holds_a_max_size_task_list(self):
+        # MAX_TASKS entries with near-limit titles and notes push the
+        # render toward its ceiling; the pin must ride the next request
+        # whole rather than fail. The notes arrive in update batches so
+        # each call stays under the tool argument cap.
+        tasks = [
+            {
+                "id": i,
+                "title": "T%02d %s" % (i, "x" * 118),
+                "status": "pending",
+            }
+            for i in range(1, 65)
+        ]
+        responses = [task_state_response({"replace": tasks})]
+        for start in range(0, 64, 16):
+            responses.append(
+                task_state_response(
+                    {
+                        "updates": [
+                            {"id": i, "notes": "n%02d %s" % (i, "y" * 480)}
+                            for i in range(start + 1, start + 17)
+                        ]
+                    }
+                )
+            )
+        responses.append(text_response("done"))
+        result, endpoint = self.run_agent(responses, "diagnose\n\n\n\n/exit\n\n")
+        self.assertIn("[Task state updated]:", result.stdout)
+        self.assertNotIn("Error: task_state", result.stdout)
+        pinned = [
+            message
+            for message in endpoint.requests[-1]["messages"]
+            if message["role"] == "system" and message["content"].startswith("TASK STATE")
+        ]
+        self.assertEqual(len(pinned), 1)
+        content = pinned[0]["content"]
+        for probe in (1, 32, 64):
+            self.assertIn("T%02d %s" % (probe, "x" * 118), content)
+            self.assertIn("notes: n%02d" % probe, content)
+        # Every entry rode along: the whole list, not a capped head.
+        self.assertEqual(content.count("notes: n"), 64)
+
+    def test_task_state_rejects_oversize_notes(self):
+        tasks = [{"id": 1, "title": "Only step", "notes": "x" * 512}]
+        result, endpoint = self.run_agent(
+            [task_state_response({"replace": tasks}), text_response("done")],
+            "diagnose\n\n/exit\n\n",
+        )
+        self.assertIn(
+            "Error: task_state: task 1: the notes are longer than 511 bytes",
+            result.stdout,
+        )
+        self.assertNotIn("TASK STATE", json.dumps(endpoint.requests[1]["messages"]))
+        replies = self.tool_replies(endpoint)
+        self.assertIn("the notes are longer than 511 bytes", replies[0]["content"])
+
+    def test_task_state_rejects_non_string_notes(self):
+        tasks = [{"id": 1, "title": "Only step", "notes": 7}]
+        result, endpoint = self.run_agent(
+            [task_state_response({"replace": tasks}), text_response("done")],
+            "diagnose\n\n/exit\n\n",
+        )
+        self.assertIn("Error: task_state: task 1: notes must be a string", result.stdout)
+        self.assertNotIn("TASK STATE", json.dumps(endpoint.requests[1]["messages"]))
+        replies = self.tool_replies(endpoint)
+        self.assertIn("notes must be a string", replies[0]["content"])
+
+    def test_resume_restores_task_notes(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            path = os.path.join(workspace, "custom.jsonl")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(
+                    '{"role":"user","content":"start"}\n'
+                    '{"role":"_tasks","content":"{\\"tasks\\":[{\\"id\\":1,\\"title\\":\\"First\\",'
+                    '\\"status\\":\\"done\\",\\"notes\\":\\"parse_notes in tasks.c\\"}]}"}\n'
+                    '{"role":"assistant","content":"recorded"}\n'
+                )
+            result, endpoint = self.run_agent(
+                [text_response("done")],
+                "next\n\n/exit\n\n",
+                cwd=workspace,
+                flags=("--resume", "custom.jsonl"),
+            )
+        self.assertIn("[session] resumed 2 messages from custom.jsonl", result.stdout)
+        self.assertIn("[session] restored task state: 1 task(s)", result.stdout)
+        system = self.system_content(endpoint)
+        self.assertIn("TASK STATE", system)
+        self.assertIn("1. done        First", system)
+        self.assertIn("notes: parse_notes in tasks.c", system)
 
     def test_resume_replays_task_state_last_record_wins(self):
         with tempfile.TemporaryDirectory() as workspace:

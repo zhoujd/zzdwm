@@ -495,7 +495,9 @@ build_request (char *request, size_t capacity, size_t *length)
                                      "every later request, so it survives context pruning across long tasks. Give "
                                      "exactly one of replace or updates per call: replace swaps the whole list (an "
                                      "empty array clears it), updates change tasks in order - an existing id edits "
-                                     "the fields given, a fresh id with a title adds a task.\","
+                                     "the fields given, a fresh id with a title adds a task. A task's optional "
+                                     "notes carry the anchors, function names, and hunk shapes a later round "
+                                     "needs after context pruning - pointers, never file contents.\","
                                      "\"parameters\":{\"type\":\"object\",\"properties\":{"
                                      "\"replace\":{\"type\":\"array\",\"description\":"
                                      "\"The complete task list.\","
@@ -507,7 +509,9 @@ build_request (char *request, size_t capacity, size_t *length)
                                      "\"status\":{\"type\":\"string\",\"enum\":[\"pending\",\"in_progress\",\"done\",\"failed\"],"
                                      "\"description\":\"Initial status; default pending.\"},"
                                      "\"depends\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},"
-                                     "\"description\":\"Ids of tasks that must be done before this one.\"}},"
+                                     "\"description\":\"Ids of tasks that must be done before this one.\"},"
+                                     "\"notes\":{\"type\":\"string\",\"description\":"
+                                     "\"Optional working notes: anchors, function names, hunk shape - pointers, never file contents.\"}},"
                                      "\"required\":[\"id\",\"title\"]}},"
                                      "\"updates\":{\"type\":\"array\",\"description\":"
                                      "\"Incremental changes applied in order.\","
@@ -518,7 +522,9 @@ build_request (char *request, size_t capacity, size_t *length)
                                      "\"New title for the task.\"},"
                                      "\"status\":{\"type\":\"string\",\"enum\":[\"pending\",\"in_progress\",\"done\",\"failed\"]},"
                                      "\"depends\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},"
-                                     "\"description\":\"Replaces the task's dependencies.\"}},"
+                                     "\"description\":\"Replaces the task's dependencies.\"},"
+                                     "\"notes\":{\"type\":\"string\",\"description\":"
+                                     "\"Replaces the task's notes.\"}},"
                                      "\"required\":[\"id\"]}}}}}}")
       < 0)
     return -1;

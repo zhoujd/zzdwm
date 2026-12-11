@@ -34,6 +34,7 @@ typedef struct
 {
   int id;
   char title[MAX_TASK_TITLE];
+  char notes[MAX_TASK_NOTES];
   TaskStatus status;
   int depends[MAX_TASK_DEPS];
   int dep_count;
@@ -112,6 +113,39 @@ parse_title (const cJSON *item, TaskEntry *task, int id, char *error, size_t err
       return -1;
     }
   return copy_json_string (item, task->title, sizeof (task->title)) < 0 ? -1 : 0;
+}
+
+/* Optional free-form working notes for a task. A missing field leaves
+   the stored notes untouched, a string replaces them, and an empty or
+   whitespace-only string clears them - the trim decides emptiness,
+   exactly as in parse_title. */
+static int
+parse_notes (const cJSON *item, TaskEntry *task, int id, char *error, size_t error_capacity)
+{
+  char probe[MAX_TASK_NOTES];
+
+  if (item == NULL)
+    return 0;
+  if (!cJSON_IsString (item))
+    {
+      snprintf (error, error_capacity, "task_state: task %d: notes must be a string", id);
+      return -1;
+    }
+  if (copy_json_string (item, probe, sizeof (probe)) < 0)
+    {
+      snprintf (error, error_capacity, "task_state: task %d: the notes are longer than %d bytes", id, MAX_TASK_NOTES - 1);
+      return -1;
+    }
+  trim_spaces (probe);
+  /* The trimmed probe only decides emptiness here, as in parse_title:
+     whitespace-only notes clear the field without a second copy, and
+     real notes are stored raw, never trimmed. */
+  if (probe[0] == 0)
+    {
+      task->notes[0] = 0;
+      return 0;
+    }
+  return copy_json_string (item, task->notes, sizeof (task->notes)) < 0 ? -1 : 0;
 }
 
 /* Validate and copy the depends array of the task with `id` against the
@@ -287,6 +321,9 @@ build_replace (const cJSON *array, int *count_out, char *error, size_t error_cap
     field = cJSON_GetObjectItemCaseSensitive (item, "depends");
     if (field != NULL && parse_depends (field, task, task->id, scratch_list, count, error, error_capacity) < 0)
       return -1;
+    field = cJSON_GetObjectItemCaseSensitive (item, "notes");
+    if (field != NULL && parse_notes (field, task, task->id, error, error_capacity) < 0)
+      return -1;
     index++;
   }
   if (check_cycles (scratch_list, count, error, error_capacity) < 0)
@@ -370,6 +407,13 @@ build_updates (const cJSON *array, int original_count, char *error, size_t error
     if (field != NULL)
       {
         if (parse_depends (field, task, id, scratch_list, count, error, error_capacity) < 0)
+          return -1;
+        changes++;
+      }
+    field = cJSON_GetObjectItemCaseSensitive (item, "notes");
+    if (field != NULL)
+      {
+        if (parse_notes (field, task, id, error, error_capacity) < 0)
           return -1;
         changes++;
       }
@@ -468,6 +512,10 @@ render_body (Buffer *buffer)
         }
       if (buffer_append_string (buffer, line) < 0 || buffer_append_string (buffer, "\n") < 0)
         return -1;
+      if (task->notes[0] != 0
+          && (buffer_append_string (buffer, "      notes: ") < 0
+              || buffer_append_string (buffer, task->notes) < 0 || buffer_append_string (buffer, "\n") < 0))
+        return -1;
     }
   for (index = 0; index < task_count; index++)
     {
@@ -557,6 +605,8 @@ tasks_state_json (void)
         return NULL;
       if (buffer_append_formatted (&buffer, "{\"id\":%d,\"title\":\"", task->id) < 0
           || append_json_string_body (&buffer, task->title, strlen (task->title)) < 0
+          || buffer_append_string (&buffer, "\",\"notes\":\"") < 0
+          || append_json_string_body (&buffer, task->notes, strlen (task->notes)) < 0
           || buffer_append_string (&buffer, "\",\"status\":\"") < 0
           || buffer_append_string (&buffer, status_names[task->status]) < 0
           || buffer_append_string (&buffer, "\"") < 0)

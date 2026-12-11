@@ -977,7 +977,14 @@ msg_append_context (Buffer *buffer)
      the thread of a long task. */
   if (tasks_active ())
     {
-      char task_json[2 * MAX_TASK_RENDER + 256];
+      /* Static, not on the stack: 2 * MAX_TASK_RENDER + 256 bytes
+         overflows the 128 KiB stack musl hands the worker thread that
+         builds the request body (transport.c); glibc gives that thread
+         8 MiB, which is why the gcc build hides it. One request is in
+         flight at a time - the wait loop joins before the next - and
+         each build resets task_buffer.length, so reuse is safe; the
+         same shape as the static json in tasks_state_json. */
+      static char task_json[2 * MAX_TASK_RENDER + 256];
       Buffer task_buffer = { task_json, sizeof (task_json), 0 };
       const char *render = tasks_render ();
 
