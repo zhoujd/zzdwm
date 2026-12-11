@@ -1,6 +1,6 @@
 # Recover from oversized tool-call arguments
 
-Status: proposed (2026-12-11)
+Status: done (2026-12-11)
 
 Goal:
 

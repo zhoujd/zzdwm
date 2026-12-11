@@ -273,7 +273,8 @@ header_equal (const char *line, size_t length, const char *name)
    polls and once more after the worker joins. */
 
 #define MAX_SSE_EVENT (128 * 1024)
-#define MAX_STREAM_ARGUMENTS (MAX_PATCH + MAX_COMMAND + 1024)
+/* MAX_STREAM_ARGUMENTS is defined in tool.h: the per-call overflow error
+   reported to the model names the same number, so the layers share it. */
 /* Extracted answer text: the assembled reply must still fit the response
    buffer, but reasoning models can easily write more prose than MAX_LINE. */
 #define MAX_STREAM_CONTENT (128 * 1024)
@@ -307,6 +308,9 @@ typedef struct
   size_t name_length;
   char arguments[MAX_STREAM_ARGUMENTS];
   size_t arguments_length;
+  /* Set when the name or arguments outran their buffer: the call is
+     rejected downstream instead of failing the whole stream. */
+  int overflow;
 } StreamToolCall;
 
 typedef struct
@@ -434,13 +438,19 @@ stream_dispatch (StreamState *state)
                 if (cJSON_IsString (fragment))
                   {
                     text = cJSON_GetStringValue (fragment);
-                    if (text[0] != 0
+                    if (text[0] != 0 && call->overflow == 0
                         && stream_append_data (call->name, &call->name_length, sizeof (call->name), text,
                                                strlen (text)) < 0)
                       {
+                        /* One oversized name is one broken call, not a
+                           broken stream: mark the call, drop what partially
+                           arrived, and let the rest of the response through.
+                           The dispatcher reports it to the model. */
+                        call->overflow = 1;
+                        strcpy (call->name, "unknown");
+                        call->name_length = strlen (call->name);
                         print_formatted ("error: AI stream tool name is too long\n");
                         cJSON_Delete (event);
-                        state->failed = 1;
                         return;
                       }
                   }
@@ -448,13 +458,18 @@ stream_dispatch (StreamState *state)
                 if (cJSON_IsString (fragment))
                   {
                     text = cJSON_GetStringValue (fragment);
-                    if (text[0] != 0
+                    if (text[0] != 0 && call->overflow == 0
                         && stream_append_data (call->arguments, &call->arguments_length, sizeof (call->arguments),
                                                text, strlen (text)) < 0)
                       {
+                        /* Same policy as the name above: a call whose
+                           arguments outrun the delivery bound is rejected
+                           per call, after the scan, by the dispatcher. */
+                        call->overflow = 1;
+                        call->arguments[0] = 0;
+                        call->arguments_length = 0;
                         print_formatted ("error: AI stream tool arguments exceed limit\n");
                         cJSON_Delete (event);
-                        state->failed = 1;
                         return;
                       }
                   }
@@ -668,7 +683,15 @@ stream_finish (StreamState *state, char *body, size_t capacity, size_t *response
                && append_json_string_body (&buffer, call->name, call->name_length) >= 0
                && buffer_append_string (&buffer, "\",\"arguments\":\"") >= 0
                && append_json_string_body (&buffer, call->arguments, call->arguments_length) >= 0
-               && buffer_append_string (&buffer, "\"}}") >= 0;
+               && buffer_append_string (&buffer, "\"") >= 0;
+          /* Private transport marker: this call outran the delivery bound
+             and its text was discarded in flight. toolcall_parse turns it
+             into a per-call error instead of a malformed-arguments one;
+             no producer other than the stream scanner sets it. */
+          if (ok && call->overflow)
+            ok = buffer_append_string (&buffer, ",\"overflow\":true") >= 0;
+          if (ok)
+            ok = buffer_append_string (&buffer, "}}") >= 0;
           emitted = 1;
         }
       if (ok)

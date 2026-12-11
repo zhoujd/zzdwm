@@ -1459,6 +1459,23 @@ process_tool_calls (ToolCall *calls, size_t call_count)
             return -1;
           continue;
         }
+      if (call->overflow)
+        {
+          char message[MAX_NAME + 320];
+
+          /* The transport could not deliver this call's arguments whole:
+             report the tool, the bound, and the recovery, then keep going
+             so the sibling calls and the next round still happen. */
+          snprintf (message, sizeof (message),
+                    "Error: the %s call exceeded the %d byte streamed-argument limit and its arguments "
+                    "were discarded, so nothing ran. Land the change as smaller patches, one file per "
+                    "apply_patch call, and read only the range you need.",
+                    call->name, (int) MAX_STREAM_ARGUMENTS);
+          print_formatted ("%s\n", message);
+          if (toolcall_append_result (call, message) < 0)
+            return -1;
+          continue;
+        }
       if (!call->valid)
         {
           print_formatted ("Error: malformed or missing tool arguments.\n");

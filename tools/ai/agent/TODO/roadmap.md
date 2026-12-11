@@ -173,7 +173,21 @@ storage after the musl worker thread's 128 KiB stack overflowed on
 it — glibc's 8 MiB secondary stack hid the crash from the gcc suite,
 so the musl subset is now part of the gate; implemented by a
 supervised one-shot session, reviewed and steered through
---continue).
+--continue); add-tool-args-recovery.md (a streamed call whose
+arguments outrun delivery no longer kills the run: the transport
+marks the one call — overflow on StreamToolCall, set at both
+append sites, partial text dropped, stream finished anyway —
+stream_finish adds a private ,"overflow":true marker,
+toolcall_parse keeps the name but returns parsed-and-rejected, and
+the dispatcher answers the model with the bounded per-call error
+naming the tool, the 82944 byte bound, and the smaller-patches
+recovery while the round's sibling calls still execute; MAX_PATCH
+trimmed 64 KiB → 36 KiB and MAX_STREAM_ARGUMENTS moved to tool.h
+as 2 * MAX_PATCH + MAX_COMMAND + 1024 = 82944, the same number the
+error reports, so a worst-case-escaped full patch always arrives
+and the transport statics derive automatically; pinned by the
+per-call recovery test and the derivation check; implemented by a
+supervised one-shot session).
 
 Shipped (2026-12-11) from the lisp-tools close-out and the
 supervised-run monitoring: add-pin-lint.md (`test/lint_pins.py`, the
@@ -184,16 +198,6 @@ seconds instead of a suite: 94 anchors, 102 message pins, two
 allowlisted syntax examples — the marker list grew to cover the
 worklog's `[patch` family the day it landed, per the brief's own
 growth rule; implemented by a supervised one-shot session).
-
-Proposed (2026-12-11) from the json-bridge treadmill diagnosis:
-add-tool-args-recovery.md (an apply_patch call whose
-streamed arguments exceed MAX_STREAM_ARGUMENTS kills the whole run
-today — state->failed, five retries regenerating the same
-deterministic oversize call, exit 1 — where a malformed call one
-layer up already becomes a bounded per-call tool result the model
-answers; overflow marks the one call instead of the stream, and the
-MAX_PATCH 64 KiB promise is aligned with what delivery can actually
-carry, one direction or the other).
 
 ## Tier 2 — bigger bets
 

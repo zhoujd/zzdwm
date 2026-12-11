@@ -289,6 +289,7 @@ toolcall_parse (const cJSON *tool_call, ToolCall *call)
   const cJSON *id;
   const cJSON *name;
   const cJSON *arguments;
+  const cJSON *overflow;
   cJSON *argument_object;
 
   memset (call, 0, sizeof (*call));
@@ -309,6 +310,18 @@ toolcall_parse (const cJSON *tool_call, ToolCall *call)
   if (copy_json_string (name, call->name, sizeof (call->name)) < 0)
     return -1;
   classify_tool_call (call);
+
+  /* Transport overflow marker: the streamed name or arguments outran the
+     delivery bound, so the arguments were dropped in flight. Surface that
+     as one rejected call rather than the generic malformed-arguments
+     refusal, and never dispatch it. */
+  overflow = cJSON_GetObjectItemCaseSensitive (function, "overflow");
+  if (cJSON_IsTrue (overflow))
+    {
+      call->overflow = 1;
+      call->valid = 0;
+      return 0;
+    }
 
   arguments = cJSON_GetObjectItemCaseSensitive (function, "arguments");
   if (!cJSON_IsString (arguments))

@@ -8568,6 +8568,74 @@ class AgentTests(unittest.TestCase):
         replies = self.tool_replies(endpoint)
         self.assertIn("hi", replies[0]["content"])
 
+    def test_streamed_tool_arguments_overflow_is_reported_per_call(self):
+        # A patch whose streamed arguments outrun the delivery bound is one
+        # broken call, not a broken stream: the sibling call in the same
+        # round still runs, the oversize call answers with the tool, the
+        # bound, and the recovery, and the model sees that error in the
+        # next request so it can retry with smaller patches.
+        oversized = json.dumps({"patch": "b" * 90000})
+        result, endpoint = self.run_agent(
+            [
+                sse_response(
+                    tool_call_deltas=[
+                        {
+                            "index": 0,
+                            "id": "call-oversize",
+                            "type": "function",
+                            "function": {
+                                "name": "apply_patch",
+                                "arguments": oversized[0:30000],
+                            },
+                        },
+                        {"index": 0, "function": {"arguments": oversized[30000:60000]}},
+                        {"index": 0, "function": {"arguments": oversized[60000:]}},
+                        {
+                            "index": 1,
+                            "id": "call-healthy",
+                            "type": "function",
+                            "function": {
+                                "name": "run_terminal_command",
+                                "arguments": '{"command": "echo hi"}',
+                            },
+                        },
+                    ]
+                ),
+                text_response("done"),
+            ],
+            "diagnose\n\na\n\n\n/exit\n\n",
+        )
+        self.assertIn("[AI requests command]: echo hi", result.stdout)
+        self.assertIn("hi", result.stdout)
+        self.assertIn(
+            "Error: the apply_patch call exceeded the 82944 byte "
+            "streamed-argument limit and its arguments were discarded, "
+            "so nothing ran. Land the change as smaller patches, one file "
+            "per apply_patch call, and read only the range you need.",
+            result.stdout,
+        )
+        self.assertIn("done", result.stdout)
+        replies = self.tool_replies(endpoint)
+        self.assertIn(
+            "exceeded the 82944 byte streamed-argument limit", replies[0]["content"]
+        )
+        self.assertIn("hi", replies[1]["content"])
+
+    def test_streamed_argument_bound_is_derived_from_the_patch_limit(self):
+        # The delivery bound must stay derived arithmetic, not a magic
+        # number that drifts from the tool layer: a full patch arrives
+        # JSON-escaped, worst case roughly doubling it, so the stream limit
+        # is 2 * MAX_PATCH plus the command buffer and headroom, and the
+        # dispatcher reports that same number in its recovery message.
+        with open(os.path.join(ROOT, "tool.h"), encoding="utf-8") as header:
+            defines = header.read()
+        self.assertIn("#define MAX_PATCH (36 * 1024)", defines)
+        self.assertIn(
+            "#define MAX_STREAM_ARGUMENTS (2 * MAX_PATCH + MAX_COMMAND + 1024)",
+            defines,
+        )
+        self.assertNotIn("#define MAX_PATCH (64 * 1024)", defines)
+
     def test_stream_falls_back_to_buffered_json(self):
         result, endpoint = self.run_agent(
             [text_response("buffered")],

@@ -12,7 +12,19 @@
 #define PATH_MAX 4096
 #endif
 
-#define MAX_PATCH (64 * 1024)
+/* A patch must also survive stream delivery: tool-call arguments arrive
+   as a JSON-escaped string, and a newline-heavy patch roughly doubles, so
+   MAX_STREAM_ARGUMENTS below is sized for 2 * MAX_PATCH. A full patch
+   therefore always arrives unless its escape density is pathological
+   (every byte escaped six ways), which lands in the recoverable per-call
+   overflow error instead of a megabyte-scale static buffer. 36 KiB also
+   clears every patch observed in practice with room to spare. */
+#define MAX_PATCH (36 * 1024)
+/* Delivery bound for one call's assembled arguments: a worst-case-escaped
+   MAX_PATCH patch plus a full command's worth of JSON wrapper slack. The
+   tool layer reports this number in its overflow error, so both layers
+   must share it. */
+#define MAX_STREAM_ARGUMENTS (2 * MAX_PATCH + MAX_COMMAND + 1024)
 #define MAX_PATCHABLE_FILE (1024 * 1024)
 #define TOOL_OUTPUT_SIZE (64 * 1024)
 
@@ -50,6 +62,9 @@ typedef struct
   ToolKind kind;
   int supported;
   int valid;
+  /* Set by the transport when this call's streamed name or arguments hit
+     the delivery bound: the call parses, but never dispatches. */
+  int overflow;
 } ToolCall;
 
 /* One file-tool outcome. `body` points at storage owned by the tool module
