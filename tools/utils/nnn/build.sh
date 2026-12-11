@@ -17,12 +17,8 @@ make O_STATIC=1 \
 echo "==> Stripping remaining debug symbols..."
 strip --strip-all nnn 2>/dev/null || true
 
-if command -v upx >/dev/null 2>&1; then
-    echo "==> Compressing with UPX..."
-    upx --ultra-brute nnn 2>/dev/null || upx --best nnn
-else
-    echo "==> UPX not found, skipping compression."
-fi
+#echo "==> Compressing with UPX..."
+#upx --ultra-brute nnn 2>/dev/null || upx --best nnn
 
 echo ""
 echo "--- Final Size ---"
