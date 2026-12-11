@@ -6310,6 +6310,69 @@ class AgentTests(unittest.TestCase):
         self.assertNotIn("\n7\n8\n9\n", output, "command output reached the TUI screen")
         self.assertNotIn("199\n200", output, "the fold peeked at the output tail")
 
+    def test_tui_wrapped_command_keeps_marker_color(self):
+        # A long command wraps onto a second pane row; the continuation
+        # must keep the [AI requests command] styling instead of dropping
+        # to plain text after the wrap, matching the raw tty stream where
+        # the SGR escape persists across the terminal's own wrap.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI command rendering")
+        endpoint = Endpoint([tool_response("echo " + "a" * 90), text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-wrap-color-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "2",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        # 62 columns: the pane holds 60, so "[AI requests command]: echo "
+        # plus 90 a's wraps onto a second row.
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "62", "-y", "24",
+                "-n", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        time.sleep(0.5)
+        subprocess.run(["tmux", "send-keys", "-t", server, "run it"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 5
+        output = ""
+        while time.monotonic() < deadline:
+            output = subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True, capture_output=True, text=True, timeout=5,
+            ).stdout
+            if "[AI requests command]" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("[AI requests command]: echo ", output, f"command line missing:\n{output}")
+        # capture-pane -e keeps the SGR escapes, so the bold-cyan pair is
+        # visible on both the marker row and its wrapped continuation.
+        raw = subprocess.run(
+            ["tmux", "capture-pane", "-p", "-e", "-t", server],
+            check=True, capture_output=True, text=True, timeout=5,
+        ).stdout
+        rows = raw.split("\n")
+        marker = next((row for row in rows if "[AI requests command]" in row), None)
+        self.assertIsNotNone(marker, f"command row missing from escape capture:\n{raw}")
+        index = rows.index(marker)
+        self.assertIn("\x1b[36m", marker, f"marker row lost its color:\n{marker}")
+        continuation = rows[index + 1]
+        self.assertTrue(continuation.strip("a "), "expected the wrapped command tail")
+        self.assertIn("\x1b[36m", continuation, f"wrapped continuation lost its color:\n{continuation}")
+
     def test_tui_task_state_updates_replace_previous_block(self):
         if shutil.which("tmux") is None:
             self.skipTest("tmux is required for TUI task-state rendering")

@@ -887,7 +887,7 @@ discard_partial_line (void)
 }
 
 static void
-append_pane_line (PaneId pane_id, const char *text, size_t length)
+append_pane_line (PaneId pane_id, const char *text, size_t length, chtype style)
 {
   Pane *pane = &panes[pane_id];
   int row;
@@ -917,13 +917,9 @@ append_pane_line (PaneId pane_id, const char *text, size_t length)
         }
     }
   row = pane->line_count;
-  {
-    chtype style = line_style (text);
-
-    wattr_on (pane->pad, style, NULL);
-    mvwaddnstr (pane->pad, row, 0, text, (int)length);
-    wattr_off (pane->pad, style, NULL);
-  }
+  wattr_on (pane->pad, style, NULL);
+  mvwaddnstr (pane->pad, row, 0, text, (int)length);
+  wattr_off (pane->pad, style, NULL);
   pane->line_count++;
 }
 
@@ -934,6 +930,11 @@ write_wrapped_line (PaneId pane_id, const char *text)
   size_t start = 0;
   size_t used_width = 0;
   size_t rune_start = 0;
+  /* The style belongs to the logical line, not the wrapped row: a
+     continuation row starts mid-text, so per-row prefix matching would
+     drop the color after the wrap while the raw tty stream keeps its SGR
+     escape across the terminal's own wrap. */
+  chtype style = line_style (text);
 
   while (text[start] != 0)
     {
@@ -945,7 +946,7 @@ write_wrapped_line (PaneId pane_id, const char *text)
         rune_width = 1;
       if (used_width + (size_t)rune_width > width && start != rune_start)
         {
-          append_pane_line (pane_id, text + rune_start, start - rune_start);
+          append_pane_line (pane_id, text + rune_start, start - rune_start, style);
           rune_start = start;
           used_width = 0;
         }
@@ -954,7 +955,7 @@ write_wrapped_line (PaneId pane_id, const char *text)
       if (rune_length <= 0)
         break;
     }
-  append_pane_line (pane_id, text + rune_start, strlen (text + rune_start));
+  append_pane_line (pane_id, text + rune_start, strlen (text + rune_start), style);
 }
 
 static void
@@ -967,7 +968,7 @@ write_multiline (PaneId pane_id, const char *text)
     {
       if (text[index] == '\n' || text[index] == 0)
         {
-          append_pane_line (pane_id, text + start, index - start);
+          append_pane_line (pane_id, text + start, index - start, line_style (text + start));
           if (text[index] == 0)
             break;
           start = index + 1;
@@ -980,7 +981,7 @@ static void
 write_line (PaneId pane_id, const char *text)
 {
   if (text[0] == 0)
-    append_pane_line (pane_id, "", 0);
+    append_pane_line (pane_id, "", 0, 0);
   else
     write_wrapped_line (pane_id, text);
   panes[pane_id].view_offset = 0;
