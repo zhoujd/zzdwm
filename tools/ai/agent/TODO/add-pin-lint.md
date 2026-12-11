@@ -1,6 +1,9 @@
 # Add a pin linter wired into make test
 
-Status: Draft — design only, no code
+Status: done (2026-12-11) — with one maintainer close-out touch: the
+marker list gained "[patch" at landing, covering the worklog's 16
+message pins per the brief's own growth rule (the list grows when the
+C adds a label family; run 3 landed one the day before).
 
 Goal:
 

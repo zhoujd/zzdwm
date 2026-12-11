@@ -159,11 +159,15 @@ the summarizer, sessions log `_patch` lines that replay on resume,
 five tests in test_agent.py; implemented by a supervised one-shot
 session).
 
-Proposed (2026-12-10) from the lisp-tools close-out and the
-supervised-run monitoring: add-pin-lint.md (`test/lint_pins.py` in `make test`:
-TODO `file.c:123` anchors must resolve in-range and message pins
-carrying an agent-output marker must still match the C string
-constants, seconds instead of a suite).
+Shipped (2026-12-11) from the lisp-tools close-out and the
+supervised-run monitoring: add-pin-lint.md (`test/lint_pins.py`, the
+first prerequisite of `make test` ahead of any compile: TODO
+`file.c:123` anchors must resolve in-range and message pins carrying
+an agent-output marker must still match the C string constants,
+seconds instead of a suite: 94 anchors, 102 message pins, two
+allowlisted syntax examples — the marker list grew to cover the
+worklog's `[patch` family the day it landed, per the brief's own
+growth rule; implemented by a supervised one-shot session).
 
 Proposed (2026-12-11) from the json-bridge treadmill diagnosis: add-
 task-notes.md (each task in the task_state list gains a bounded

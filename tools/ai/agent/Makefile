@@ -159,7 +159,15 @@ clean:
 	rm -f *.o $(TARGET) test-execpath $(VERSION_HEADER) \
 	      $(BUILD_FLAGS_FILE) $(BUILD_FLAGS_FILE).tmp
 
-test: $(TARGET) test-execpath
+# Pin lint: TODO `file.c:123` anchors must resolve in-range, and marked
+# test message pins must still match the C string constants. It reads
+# sources only, so it needs neither $(TARGET) nor a build -- a
+# docs-only tree still lints -- and it sits first in "test" so a stale
+# pin stops the build and the suites within seconds.
+test-lint:
+	python3 test/lint_pins.py
+
+test: test-lint $(TARGET) test-execpath
 	python3 test/test_agent.py
 	python3 test/test_lisp.py
 
@@ -179,4 +187,4 @@ test-ai: $(TARGET)
 
 FORCE:
 
-.PHONY: all clean release test test-execpath test-ai install FORCE
+.PHONY: all clean release test test-lint test-execpath test-ai install FORCE
