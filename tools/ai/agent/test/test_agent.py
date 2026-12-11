@@ -3879,6 +3879,30 @@ class AgentTests(unittest.TestCase):
         self.assertIsNotNone(ledger)
         self.assertIn("notes.txt (cmd: grep -n intro notes.txt)", ledger["content"])
 
+    def test_command_reads_join_from_rg_and_awk(self):
+        # rg leads exploration now and an awk program reads the files it
+        # names just the same, so both pin those paths while the pattern
+        # and program words fall to the stat() check.
+        workspace = self.make_workspace({"notes.txt": "alpha\nbeta\n", "marks.txt": "gamma\n"})
+        result, endpoint = self.run_agent(
+            [
+                tool_response("rg -n alpha notes.txt"),
+                tool_response("awk '{print $1}' marks.txt"),
+                text_response("done"),
+            ],
+            full_access=True,
+            exec_prompt="diagnose",
+            workspace=workspace,
+        )
+        self.assertIn("alpha", result.stdout)
+        ledger = self.pinned_ledger(endpoint.requests[1])
+        self.assertIsNotNone(ledger)
+        self.assertIn("notes.txt (cmd: rg -n alpha notes.txt)", ledger["content"])
+        ledger = self.pinned_ledger(endpoint.requests[2])
+        self.assertIsNotNone(ledger)
+        self.assertIn("marks.txt (cmd: awk '{print $1}' marks.txt)", ledger["content"])
+        self.assertIn("notes.txt (cmd: rg -n alpha notes.txt)", ledger["content"])
+
     def test_command_reads_skip_non_reading_commands(self):
         # Only a reader-led segment notes files: flags, arguments, and
         # writer-shaped commands never touch the ledger, and a reader

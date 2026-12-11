@@ -1235,16 +1235,16 @@ handle_task (ToolCall *call, const char *scope_root, char *steer)
 }
 
 /* Read-shaped terminal commands join the ledger through the side door
-   the model actually uses: exploration runs through sed/grep/cat at
+   the model actually uses: exploration runs through rg/grep/sed/cat at
    least as readily as through read_file, and a compaction used to cost
    those reads just the same. Each &&/;/|-chained segment whose first
-   word is a reader notes the workspace files it names - flags and
-   patterns fall to the stat() check - recording the path and the
+   word is a reader notes the workspace files it names - flags, patterns,
+   and programs fall to the stat() check - recording the path and the
    segment, never the output. */
 static void
 note_command_reads (const char *command, const char *scope_root)
 {
-  static const char *const readers[] = { "sed", "grep", "cat", "head", "tail", NULL };
+  static const char *const readers[] = { "sed", "grep", "cat", "head", "tail", "awk", "rg", NULL };
   /* Command text can reach MAX_COMMAND; the scanner only needs enough
      to find the reader word and its paths, and the ledger truncates the
      segment anyway, so a bounded copy keeps the frame small. */
