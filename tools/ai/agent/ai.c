@@ -157,7 +157,7 @@ add_skills_message (void)
         return -1;
     }
   if (buffer_append_string (&buffer, "When a task matches a skill, read its SKILL.md "
-                                     "with a read-only command and follow its "
+                                     "with read_file and follow its "
                                      "instructions before acting.")
       < 0)
     return -1;
@@ -534,8 +534,11 @@ build_request (char *request, size_t capacity, size_t *length)
       && buffer_append_string (&buffer, ",{\"type\":\"function\",\"function\":{"
                                         "\"name\":\"run_terminal_command\",\"description\":"
                                         "\"Execute one shell command on the user's host and return bounded live "
-                                        "output. File reads done with sed, grep, cat, head, or tail join the "
-                                        "[read this session] ledger.\","
+                                        "output. Do not use cat, head, tail, sed, awk, or echo to read or write "
+                                        "files in the workspace - use read_file (its offset and limit cover line "
+                                        "ranges) and apply_patch instead; head or tail in a pipe to bound "
+                                        "command output, and reading paths outside the workspace such as job "
+                                        "logs, stay here. Prefer rg and fd over grep and find.\","
                                         "\"parameters\":{\"type\":\"object\",\"properties\":{"
                                         "\"command\":{\"type\":\"string\",\"description\":"
                                         "\"The complete shell command to execute.\"}},"
