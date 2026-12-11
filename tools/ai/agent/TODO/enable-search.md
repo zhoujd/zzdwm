@@ -1,6 +1,6 @@
 # Proposal: Native Web Search (`ai search` & Agent `web_search` Tool)
 
-Status: Deferred as NO good search candidates
+Status: Done by alternate means — shipped as the Lisp plugin `examples/search.l` (`web_search` tool + `/search` command, curl-backed, `AI_SEARCH_URL`/`AI_SEARCH_API_KEY` overrides; `examples/searchmock.py` mocks the reply shape offline). The native-C provider stack in this proposal was never built and its empty checkboxes are intentionally unchecked.
 
 ## Goal
 Add web search to `ai` as both a standalone subcommand (`ai search`) and a built-in
