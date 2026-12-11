@@ -14,7 +14,7 @@ Goal:
   has landed; nothing pins what is still pending.
 - The task list is already the compaction-proof store the model
   reaches for: pinned whole into every request as the last system
-  message (msg.c:960-975, tasks_render), logged to the transcript as
+  message (msg.c:970-985, tasks_render), logged to the transcript as
   `_tasks` (session.c:540) and restored on `--continue`/`--resume`,
   cleared by `/new`. In the compaction-worklog run the model used
   task_state sixteen times and never wrote the scratch plan file the
