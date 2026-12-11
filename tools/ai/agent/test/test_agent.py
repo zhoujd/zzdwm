@@ -3165,6 +3165,369 @@ class AgentTests(unittest.TestCase):
             ". Do not read these again; earlier reads are folded into the summary.",
         )
 
+    def pinned_patches(self, request):
+        for message in request["messages"]:
+            if (
+                message.get("role") == "system"
+                and (message.get("content") or "").startswith(
+                    "[patches applied this session]"
+                )
+            ):
+                return message
+        return None
+
+    def test_patch_worklog_pins_applied_patches_into_later_requests(self):
+        # One applied patch: the block rides the request after the tool
+        # result, naming the file, the hunk count, and the first line it
+        # wrote so a later round need not re-read its own edit.
+        workspace = self.make_workspace({"app.txt": "alpha\nbeta\n"})
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "alpha\n"
+            "=======\n"
+            "ALPHA\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("apply_patch", {"patch": patch}),
+                text_response("done"),
+            ],
+            "diagnose\n\n/exit\n\n",
+            full_access=True,
+            workspace=workspace,
+        )
+        self.assertIn("[patch applied: 1 hunk, +1 -1 lines] to app.txt", result.stdout)
+        self.assertIsNone(self.pinned_patches(endpoint.requests[0]))
+        block = self.pinned_patches(endpoint.requests[1])
+        self.assertIsNotNone(block)
+        self.assertIn("[patches applied this session] ", block["content"])
+        self.assertIn("app.txt (1 hunk, first: ALPHA)", block["content"])
+
+    def test_patch_worklog_truncates_a_wide_path_list_instead_of_dropping_it(self):
+        # One apply_patch call touching many files joins a path list wider
+        # than a ledger entry. The entry truncates with an ellipsis the way
+        # `first` does instead of the patch vanishing from the worklog, and
+        # the transcript line stores the same truncated string, so a resume
+        # replays it as one entry rather than none.
+        names = [f"wide-{index:02d}-abcdefghijklmnopqrstuvwxyz.txt" for index in range(12)]
+        joined = ", ".join(names)
+        self.assertGreater(len(joined), 384)
+        truncated = f"{joined[:380]}..."
+        self.assertLess(len(truncated), 384)
+        workspace = self.make_workspace({name: "original\n" for name in names})
+        patch = "".join(
+            f"{name}\n"
+            "<<<<<<< SEARCH\n"
+            "original\n"
+            "=======\n"
+            f"changed {index:02d}\n"
+            ">>>>>>> REPLACE\n"
+            for index, name in enumerate(names)
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("apply_patch", {"patch": patch}),
+                text_response("done"),
+            ],
+            "diagnose\n\n/exit\n\n",
+            full_access=True,
+            cwd=workspace,
+            flags=("-S", "session"),
+            timeout=30,
+        )
+        # The patch itself applied in full, to every file it named.
+        self.assertIn("[patch applied: 12 hunks, +12 -12 lines] to wide-00", result.stdout)
+        with open(os.path.join(workspace, names[0])) as handle:
+            self.assertEqual(handle.read(), "changed 00\n")
+        with open(os.path.join(workspace, names[-1])) as handle:
+            self.assertEqual(handle.read(), "changed 11\n")
+        self.assertIsNone(self.pinned_patches(endpoint.requests[0]))
+        block = self.pinned_patches(endpoint.requests[1])
+        self.assertIsNotNone(block)
+        self.assertIn("[patches applied this session] ", block["content"])
+        self.assertIn(f"{truncated} (12 hunks, first: changed 00)", block["content"])
+        self.assertNotIn(joined, block["content"])
+        # The transcript record stores the same truncated string, so what a
+        # resume replays is the restored ledger's own entry.
+        lines = self.read_session(workspace)
+        patches = [line for line in lines if line.get("role") == "_patch"]
+        self.assertEqual(len(patches), 1)
+        record = patches[0]["content"]
+        if isinstance(record, str):
+            record = json.loads(record)
+        self.assertEqual(record["path"], truncated)
+        self.assertEqual(record["hunks"], 12)
+        self.assertEqual(record["first"], "changed 00")
+        result, endpoint = self.run_agent(
+            [text_response("fresh reply")],
+            "turn-02\n\n/exit\n\n",
+            cwd=workspace,
+            flags=("--continue",),
+        )
+        self.assertIn("[session] restored the patch worklog: 1 entry", result.stdout)
+        block = self.pinned_patches(endpoint.requests[0])
+        self.assertIsNotNone(block)
+        self.assertIn(f"{truncated} (12 hunks, first: changed 00)", block["content"])
+
+    def test_patch_worklog_dedups_a_reapplied_wide_path_list(self):
+        # The stored entry for a wide patch is the truncated path list, so
+        # a second apply touching the same files must match that stored
+        # form and dedup instead of recording the patch twice. The repeat
+        # rewrites each file with the line it now holds, so it applies
+        # cleanly and would record an identical entry.
+        names = [f"wide-{index:02d}-abcdefghijklmnopqrstuvwxyz.txt" for index in range(12)]
+        workspace = self.make_workspace({name: "original\n" for name in names})
+        change = "".join(
+            f"{name}\n"
+            "<<<<<<< SEARCH\n"
+            "original\n"
+            "=======\n"
+            f"changed {index:02d}\n"
+            ">>>>>>> REPLACE\n"
+            for index, name in enumerate(names)
+        )
+        confirm = "".join(
+            f"{name}\n"
+            "<<<<<<< SEARCH\n"
+            f"changed {index:02d}\n"
+            "=======\n"
+            f"changed {index:02d}\n"
+            ">>>>>>> REPLACE\n"
+            for index, name in enumerate(names)
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("apply_patch", {"patch": change}),
+                named_tool_response("apply_patch", {"patch": confirm}),
+                text_response("done"),
+            ],
+            "diagnose\n\n/exit\n\n",
+            full_access=True,
+            cwd=workspace,
+            flags=("-S", "session"),
+            timeout=30,
+        )
+        # Both applies succeeded; the files hold the changed content.
+        self.assertEqual(result.stdout.count("[patch applied: 12 hunks"), 2)
+        with open(os.path.join(workspace, names[0])) as handle:
+            self.assertEqual(handle.read(), "changed 00\n")
+        # Only one entry made it into the worklog and the transcript.
+        lines = self.read_session(workspace)
+        patches = [line for line in lines if line.get("role") == "_patch"]
+        self.assertEqual(len(patches), 1)
+        record = patches[0]["content"]
+        if isinstance(record, str):
+            record = json.loads(record)
+        self.assertTrue(record["path"].endswith("..."))
+        self.assertGreater(len(record["path"]), 380)
+        block = self.pinned_patches(endpoint.requests[-1])
+        self.assertIsNotNone(block)
+        self.assertEqual(block["content"].count("(12 hunks, first: changed 00)"), 1)
+
+    def test_patch_worklog_rides_the_compaction_fold_request(self):
+        # /compact folds the turns away, but the model's own edits ride
+        # both the fold request and the pinned block after it.
+        workspace = self.make_workspace({"app.txt": "alpha\nbeta\n"})
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "alpha\n"
+            "=======\n"
+            "ALPHA\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("apply_patch", {"patch": patch}),
+                text_response("answer-01"),
+                text_response("answer-02"),
+                text_response("folded patch state"),
+                text_response("done"),
+            ],
+            "diagnose\n\nturn-02\n\n/compact\n\nturn-03\n\n/exit\n\n",
+            full_access=True,
+            workspace=workspace,
+            timeout=30,
+        )
+        self.assertIn("[context] Compacted", result.stdout)
+        summarize = self.summarize_request(endpoint)
+        self.assertIsNotNone(summarize)
+        # The worklog rides the fold request beside the folded fragments,
+        # not in the standalone fold instruction.
+        fold_text = "\n".join(
+            message.get("content") or "" for message in summarize["messages"]
+        )
+        self.assertIn(
+            "Patches already applied this session (your own edits):",
+            fold_text,
+        )
+        self.assertIn("app.txt (1 hunk, first: ALPHA)", fold_text)
+        block = None
+        for request in endpoint.requests:
+            candidate = self.pinned_patches(request)
+            if candidate is not None:
+                block = candidate
+        self.assertIsNotNone(block)
+        self.assertIn("app.txt (1 hunk, first: ALPHA)", block["content"])
+
+    def test_patch_worklog_omits_first_line_for_pure_deletions(self):
+        # A hunk whose replacement is empty has no first line to name, so
+        # the entry records the path and hunk count alone.
+        workspace = self.make_workspace({"gone.txt": "keep\ndrop me\nkeep\n"})
+        patch = (
+            "gone.txt\n"
+            "<<<<<<< SEARCH\n"
+            "drop me\n"
+            "=======\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("apply_patch", {"patch": patch}),
+                text_response("done"),
+            ],
+            "diagnose\n\n/exit\n\n",
+            full_access=True,
+            workspace=workspace,
+        )
+        self.assertIn("[patch applied: 1 hunk, +0 -1 lines] to gone.txt", result.stdout)
+        block = self.pinned_patches(endpoint.requests[1])
+        self.assertIsNotNone(block)
+        self.assertIn("gone.txt (1 hunk)", block["content"])
+        self.assertNotIn(", first:", block["content"])
+        with open(os.path.join(workspace, "gone.txt")) as handle:
+            self.assertEqual(handle.read(), "keep\nkeep\n")
+
+    def test_patch_worklog_caps_entries_at_the_ledger_limit(self):
+        # Fifty applied patches in batches of eight: the block keeps the
+        # newest forty-eight and evicts the two oldest, the same caps the
+        # read ledger uses.
+        files = {f"file-{index:02d}.txt": "original\n" for index in range(50)}
+        workspace = self.make_workspace(files)
+        responses = []
+        for start in range(0, 50, 8):
+            calls = []
+            for index in range(start, min(start + 8, 50)):
+                patch = (
+                    f"file-{index:02d}.txt\n"
+                    "<<<<<<< SEARCH\n"
+                    "original\n"
+                    "=======\n"
+                    f"change {index:02d}\n"
+                    ">>>>>>> REPLACE\n"
+                )
+                calls.append(
+                    {
+                        "type": "function",
+                        "id": f"call-{index}",
+                        "function": {
+                            "name": "apply_patch",
+                            "arguments": json.dumps({"patch": patch}),
+                        },
+                    }
+                )
+            responses.append(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": calls,
+                            }
+                        }
+                    ]
+                }
+            )
+        responses.append(text_response("done"))
+        result, endpoint = self.run_agent(
+            responses,
+            "diagnose\n\n/exit\n\n",
+            full_access=True,
+            workspace=workspace,
+            timeout=60,
+            # Auto-compaction folds mid-run; routing the fold to a fixed
+            # response keeps it from consuming a scripted patch batch.
+            summarize_response=text_response("folded the patch worklog"),
+        )
+        self.assertEqual(
+            result.stdout.count("[patch applied: 1 hunk, +1 -1 lines] to file-"), 50
+        )
+        block = None
+        for request in endpoint.requests:
+            candidate = self.pinned_patches(request)
+            if candidate is not None:
+                block = candidate
+        self.assertIsNotNone(block)
+        content = block["content"]
+        self.assertEqual(content.count("(1 hunk, first: change "), 48)
+        self.assertIn("file-02.txt (1 hunk, first: change 02)", content)
+        self.assertIn("file-49.txt (1 hunk, first: change 49)", content)
+        self.assertNotIn("file-00.txt", content)
+        self.assertNotIn("file-01.txt", content)
+
+    def test_session_replays_the_patch_worklog_on_continue(self):
+        # Applied patches ride the transcript as _patch lines, so
+        # --continue restores the worklog beside the read ledger.
+        workspace = self.make_workspace(
+            {"app.txt": "alpha\nbeta\n", "gone.txt": "keep\ndrop me\nkeep\n"}
+        )
+        keep_patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "alpha\n"
+            "=======\n"
+            "ALPHA\n"
+            ">>>>>>> REPLACE\n"
+        )
+        drop_patch = (
+            "gone.txt\n"
+            "<<<<<<< SEARCH\n"
+            "drop me\n"
+            "=======\n"
+            ">>>>>>> REPLACE\n"
+        )
+        self.run_agent(
+            [
+                named_tool_response("apply_patch", {"patch": keep_patch}),
+                named_tool_response("apply_patch", {"patch": drop_patch}),
+                text_response("answer-01"),
+            ],
+            "diagnose\n\n/exit\n\n",
+            full_access=True,
+            cwd=workspace,
+            flags=("-S", "session"),
+            timeout=30,
+        )
+        lines = self.read_session(workspace)
+        patches = [line for line in lines if line.get("role") == "_patch"]
+        self.assertEqual(len(patches), 2)
+        records = []
+        for line in patches:
+            record = line["content"]
+            if isinstance(record, str):
+                record = json.loads(record)
+            records.append(record)
+        self.assertEqual(records[0]["path"], "app.txt")
+        self.assertEqual(records[0]["hunks"], 1)
+        self.assertEqual(records[0]["first"], "ALPHA")
+        self.assertEqual(records[1]["path"], "gone.txt")
+        self.assertEqual(records[1]["hunks"], 1)
+        self.assertNotIn("first", records[1])
+        result, endpoint = self.run_agent(
+            [text_response("fresh reply")],
+            "turn-02\n\n/exit\n\n",
+            cwd=workspace,
+            flags=("--continue",),
+        )
+        self.assertIn("[session] restored the patch worklog: 2 entries", result.stdout)
+        block = self.pinned_patches(endpoint.requests[0])
+        self.assertIsNotNone(block)
+        self.assertIn("app.txt (1 hunk, first: ALPHA)", block["content"])
+        self.assertIn("gone.txt (1 hunk)", block["content"])
+
     def test_read_ledger_survives_context_compaction(self):
         # /compact folds the turns away; the ledger block and a one-line
         # directive pointing the model at it ride the next request.

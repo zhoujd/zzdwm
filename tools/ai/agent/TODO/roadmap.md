@@ -147,16 +147,40 @@ ai-json + assoc with a guarded nth loop and an equal-based
 empty-query rejection; 36 lisp tests including the matrix pins,
 e2e 4/4; implemented by a supervised one-shot session, with a
 --continue steering round completing the equal/nth half the first
-round dropped and re-running the never-observed gate).
+round dropped and re-running the never-observed gate);
+add-compaction-worklog.md (a second ledger beside the read ledger:
+tool_apply_patch records one entry per successfully applied patch —
+the path, the hunk count, the first hunk's first replacement line —
+capped at MAX_LEDGER 48 / MAX_LEDGER_BYTES 4096 with oldest-first
+eviction, and every request carries the synthesized "[patches
+applied this session]" block so a compacted model stops re-reading
+files it just patched; the fold request carries the same text for
+the summarizer, sessions log `_patch` lines that replay on resume,
+five tests in test_agent.py; implemented by a supervised one-shot
+session).
 
 Proposed (2026-12-10) from the lisp-tools close-out and the
-supervised-run monitoring: add-compaction-worklog.md (an
-applied-patches ledger synthesized beside the read ledger, so a
-compacted model stops spending rounds re-reading files it just
-patched); and add-pin-lint.md (`test/lint_pins.py` in `make test`:
+supervised-run monitoring: add-pin-lint.md (`test/lint_pins.py` in `make test`:
 TODO `file.c:123` anchors must resolve in-range and message pins
 carrying an agent-output marker must still match the C string
 constants, seconds instead of a suite).
+
+Proposed (2026-12-11) from the json-bridge treadmill diagnosis: add-
+task-notes.md (each task in the task_state list gains a bounded
+optional notes string — the working detail behind a pending patch:
+insertion points, hunk sketches, the test matrix — riding the
+per-request pin, `_tasks` transcript record, and resume the task list
+already has; the worklog pinned what landed, notes pin what is still
+pending, and the model already reaches for task_state as its
+compaction-proof store, sixteen uses to zero scratch files in the
+worklog run); and add-tool-args-recovery.md (an apply_patch call whose
+streamed arguments exceed MAX_STREAM_ARGUMENTS kills the whole run
+today — state->failed, five retries regenerating the same
+deterministic oversize call, exit 1 — where a malformed call one
+layer up already becomes a bounded per-call tool result the model
+answers; overflow marks the one call instead of the stream, and the
+MAX_PATCH 64 KiB promise is aligned with what delivery can actually
+carry, one direction or the other).
 
 ## Tier 2 — bigger bets
 

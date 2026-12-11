@@ -53,10 +53,6 @@ static const char summarize_prompt[] =
    is synthesized per request and never stored in messages[]. */
 #define MAX_LEDGER 48
 #define MAX_LEDGER_BYTES 4096
-/* A command entry keeps a truncated copy of the command segment that
-   named the path, rendered as "(cmd: ...)"; ledger-truncated before it
-   is stored or logged so live and restored entries match. */
-#define MAX_LEDGER_CMD 64
 
 typedef struct
 {
@@ -67,6 +63,17 @@ typedef struct
   char command[MAX_LEDGER_CMD];
 } ReadEntry;
 
+/* One entry of the patch worklog: the path an apply_patch touched, how
+   many hunks landed, and the first hunk's opening change line, so a
+   post-fold round knows its own edits without the diff compaction just
+   folded away. */
+typedef struct
+{
+  char path[MAX_PATH];
+  size_t hunks;
+  char first[MAX_LEDGER_CMD];
+} PatchEntry;
+
 static ReadEntry read_ledger[MAX_LEDGER];
 static size_t ledger_count;
 /* Running size of the rendered entries plus their separators, so the
@@ -74,6 +81,15 @@ static size_t ledger_count;
 static size_t ledger_bytes;
 static const char ledger_header[] = "[read this session] ";
 static const char ledger_tail[] = ". Do not read these again; earlier reads are folded into the summary.";
+static PatchEntry patch_ledger[MAX_LEDGER];
+static size_t patch_count;
+/* Rendered size of the worklog entries plus separators, holding the
+   pinned block to the same byte cap as the read ledger. */
+static size_t patch_bytes;
+static const char patch_header[] = "[patches applied this session] ";
+static const char patch_tail[] =
+    ". Do not re-read these files to learn your own changes; the last state you saw in them "
+    "is already your own.";
 /* The one-line directive that rides the window right after a fold points
    the model at the ledger instead of the files it just lost. */
 static const char compaction_directive[] =
@@ -216,6 +232,9 @@ session_rewrite_compacted (void)
     session_log_read (read_ledger[index].path, read_ledger[index].offset, read_ledger[index].limit,
                       read_ledger[index].is_dir,
                       read_ledger[index].command[0] != 0 ? read_ledger[index].command : NULL);
+  for (index = 0; index < patch_count; index++)
+    session_log_patch (patch_ledger[index].path, patch_ledger[index].hunks,
+                       patch_ledger[index].first[0] != 0 ? patch_ledger[index].first : NULL);
   for (index = 0; index < message_count; index++)
     if (messages[index].role != ROLE_SYSTEM)
       session_write_line (messages[index].json, messages[index].length);
@@ -289,6 +308,95 @@ format_ledger_entry (const ReadEntry *entry, char *buffer, size_t capacity)
     return (size_t) snprintf (buffer, capacity, "%s (from line %ld)", entry->path, entry->offset);
   return (size_t) snprintf (buffer, capacity, "%s (offset %ld, limit %ld)", entry->path, entry->offset,
                             entry->limit);
+}
+
+/* One worklog entry rendered for the pinned block and the fold request:
+   the path, the hunk count, and the first hunk's opening change line. */
+static size_t
+format_patch_entry (const PatchEntry *entry, char *buffer, size_t capacity)
+{
+  if (entry->first[0] != 0)
+    return (size_t) snprintf (buffer, capacity, "%s (%zu hunk%s, first: %s)", entry->path,
+                              entry->hunks, entry->hunks == 1 ? "" : "s", entry->first);
+  return (size_t) snprintf (buffer, capacity, "%s (%zu hunk%s)", entry->path, entry->hunks,
+                            entry->hunks == 1 ? "" : "s");
+}
+
+/* Append one applied-patch entry under the same caps as the read ledger,
+   evicting the oldest when either fills, so a long editing session cannot
+   grow the pinned block without bound. `first` is truncated before the
+   dedup check so a re-applied patch matches its stored form, and a
+   joined path list too long for the entry's path field truncates the
+   same way instead of dropping the patch - the stored, logged, and
+   replayed forms stay one string;
+   `log` writes the transcript record for live patches, while replayed
+   entries restore without logging. */
+static void
+patch_append (const char *path, size_t hunks, const char *first, int log)
+{
+  char text[MAX_PATH + MAX_LEDGER_CMD + 96];
+  char stored[MAX_LEDGER_CMD];
+  char path_text[MAX_PATH];
+
+  if (path[0] == 0)
+    return;
+  /* A multi-file patch joins every path it touched into one list; a list
+     too long for the path field keeps a truncated form with an ellipsis
+     rather than vanishing, so the widest patch lands exactly when a fold
+     makes the pin matter. */
+  if (strlen (path) < sizeof (path_text))
+    snprintf (path_text, sizeof (path_text), "%s", path);
+  else
+    snprintf (path_text, sizeof (path_text), "%.380s...", path);
+  if (first != NULL && first[0] != 0)
+    {
+      if (strlen (first) < sizeof (stored))
+        snprintf (stored, sizeof (stored), "%s", first);
+      else
+        snprintf (stored, sizeof (stored), "%.60s...", first);
+    }
+  else
+    stored[0] = 0;
+  /* A repeat of the immediately previous entry is a re-applied patch, not
+     new history, so it is skipped. */
+  if (patch_count != 0)
+    {
+      const PatchEntry *last = &patch_ledger[patch_count - 1];
+
+      if (last->hunks == hunks && strcmp (last->path, path_text) == 0
+          && strcmp (last->first, stored) == 0)
+        return;
+    }
+  /* Make room before the write, the same order ledger_append keeps: a
+     full ledger storing its next entry writes one entry past the array. */
+  if (patch_count == MAX_LEDGER)
+    {
+      patch_bytes -= format_patch_entry (&patch_ledger[0], text, sizeof (text)) + 2;
+      memmove (patch_ledger, patch_ledger + 1, (MAX_LEDGER - 1) * sizeof (patch_ledger[0]));
+      patch_count--;
+    }
+  strcpy (patch_ledger[patch_count].path, path_text);
+  patch_ledger[patch_count].hunks = hunks;
+  strcpy (patch_ledger[patch_count].first, stored);
+  patch_count++;
+  patch_bytes += format_patch_entry (&patch_ledger[patch_count - 1], text, sizeof (text)) + 2;
+  while (patch_count > MAX_LEDGER || patch_bytes > MAX_LEDGER_BYTES)
+    {
+      patch_bytes -= format_patch_entry (&patch_ledger[0], text, sizeof (text)) + 2;
+      memmove (patch_ledger, patch_ledger + 1, (patch_count - 1) * sizeof (patch_ledger[0]));
+      patch_count--;
+    }
+  if (log)
+    session_log_patch (path_text, hunks, stored);
+}
+
+/* Record one successfully applied patch: the dispatcher's entry point, so
+   the worklog stays a ledger outside messages[] - machinery, not summary
+   discipline, carries the edit history across a fold. */
+void
+msg_note_patch (const char *path, size_t hunks, const char *first)
+{
+  patch_append (path, hunks, first, 1);
 }
 
 /* Append one entry, evicting the oldest until both caps hold: the newest
@@ -398,6 +506,39 @@ ledger_restore (const char *record)
   return ok ? 0 : -1;
 }
 
+/* Replay one session-recorded patch entry: the record is a pointer
+   (path, hunk count, first changed line), never the diff, so the
+   restored worklog matches what the live patch logged; a record
+   without "first" restores an entry without it. */
+static int
+patch_restore (const char *record)
+{
+  cJSON *entry = cJSON_Parse (record);
+  const cJSON *path;
+  const cJSON *hunks;
+  const cJSON *first;
+  char path_text[MAX_PATH];
+  char first_text[MAX_LEDGER_CMD];
+  int ok;
+
+  if (entry == NULL)
+    return -1;
+  path = cJSON_GetObjectItemCaseSensitive (entry, "path");
+  hunks = cJSON_GetObjectItemCaseSensitive (entry, "hunks");
+  first = cJSON_GetObjectItemCaseSensitive (entry, "first");
+  ok = copy_json_string (path, path_text, sizeof (path_text)) == 0 && cJSON_IsNumber (hunks);
+  if (ok)
+    {
+      first_text[0] = 0;
+      if (first != NULL && copy_json_string (first, first_text, sizeof (first_text)) != 0)
+        ok = 0;
+    }
+  if (ok)
+    patch_append (path_text, (size_t)hunks->valuedouble, first_text[0] != 0 ? first_text : NULL, 0);
+  cJSON_Delete (entry);
+  return ok ? 0 : -1;
+}
+
 void
 msg_note_read (const char *path, long offset, long limit, int is_dir)
 {
@@ -470,6 +611,16 @@ msg_resume (const char *path)
               || ledger_restore (record) < 0)
             skipped++;
         }
+      else if (strcmp (role, "_patch") == 0)
+        {
+          char record[2 * MAX_PATH + 2 * MAX_LEDGER_CMD + 128];
+
+          if (copy_json_string (cJSON_GetObjectItemCaseSensitive (item, "content"), record,
+                                sizeof (record))
+              < 0
+              || patch_restore (record) < 0)
+            skipped++;
+        }
       else
         {
           size_t quoted_length;
@@ -506,6 +657,9 @@ msg_resume (const char *path)
   if (ledger_count != 0)
     print_formatted ("[session] restored the read ledger: %zu entr%s\n", ledger_count,
                      ledger_count == 1 ? "y" : "ies");
+  if (patch_count != 0)
+    print_formatted ("[session] restored the patch worklog: %zu entr%s\n", patch_count,
+                     patch_count == 1 ? "y" : "ies");
   return 0;
 }
 
@@ -598,6 +752,26 @@ msg_compact (size_t start, size_t end)
     }
   else if (append_json_string_body (&buffer, "(none)", strlen ("(none)")) < 0)
     return -1;
+  /* The worklog rides into the fold request too, so the summary the model
+     keeps names the edits it already made instead of trusting summary
+     discipline to remember them. */
+  if (patch_count != 0)
+    {
+      static const char worklog_prefix[] =
+          "\n\nPatches already applied this session (your own edits):\n";
+      char text[MAX_PATH + MAX_LEDGER_CMD + 96];
+      size_t patch_index;
+
+      if (append_json_string_body (&buffer, worklog_prefix, sizeof (worklog_prefix) - 1) < 0)
+        return -1;
+      for (patch_index = 0; patch_index < patch_count; patch_index++)
+        {
+          format_patch_entry (&patch_ledger[patch_index], text, sizeof (text));
+          if (append_json_string_body (&buffer, text, strlen (text)) < 0
+              || append_json_string_body (&buffer, "\n", 1) < 0)
+            return -1;
+        }
+    }
   if (append_json_string_body (&buffer, fragment_prefix, sizeof (fragment_prefix) - 1) < 0)
     return -1;
   for (index = start; index < end; index++)
@@ -687,6 +861,8 @@ msg_clear (void)
   context_summary[0] = 0;
   ledger_count = 0;
   ledger_bytes = 0;
+  patch_count = 0;
+  patch_bytes = 0;
 }
 
 int
@@ -744,6 +920,37 @@ msg_append_context (Buffer *buffer)
       if (appended && buffer_append_string (buffer, ",") < 0)
         return -1;
       if (buffer_append (buffer, ledger_json, ledger_buffer.length) < 0)
+        return -1;
+      appended = 1;
+    }
+  /* The patch worklog rides right behind the read ledger: the model's own
+     edits, pinned outside messages[] so a fold cannot lose them. A
+     post-fold round then knows what it changed without re-reading the
+     files it itself just wrote. */
+  if (patch_count != 0)
+    {
+      char patch_json[2 * MAX_LEDGER_BYTES + 512];
+      Buffer patch_buffer = { patch_json, sizeof (patch_json), 0 };
+      char text[MAX_PATH + MAX_LEDGER_CMD + 96];
+      size_t patch_index;
+
+      if (buffer_append_string (&patch_buffer, "{\"role\":\"system\",\"content\":\"") < 0
+          || append_json_string_body (&patch_buffer, patch_header, sizeof (patch_header) - 1) < 0)
+        return -1;
+      for (patch_index = 0; patch_index < patch_count; patch_index++)
+        {
+          if (patch_index != 0 && append_json_string_body (&patch_buffer, ", ", 2) < 0)
+            return -1;
+          format_patch_entry (&patch_ledger[patch_index], text, sizeof (text));
+          if (append_json_string_body (&patch_buffer, text, strlen (text)) < 0)
+            return -1;
+        }
+      if (append_json_string_body (&patch_buffer, patch_tail, sizeof (patch_tail) - 1) < 0
+          || buffer_append_string (&patch_buffer, "\"}") < 0)
+        return -1;
+      if (appended && buffer_append_string (buffer, ",") < 0)
+        return -1;
+      if (buffer_append (buffer, patch_json, patch_buffer.length) < 0)
         return -1;
       appended = 1;
     }

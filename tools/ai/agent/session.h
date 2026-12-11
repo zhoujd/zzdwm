@@ -114,6 +114,12 @@ void session_log_tasks (const char *state_json);
    as it did live. Skipped while replaying or after a save failure. */
 void session_log_read (const char *path, long offset, long limit, int is_dir, const char *command);
 
+/* Append one APPLIED PATCH worklog record: {"path":...,"hunks":N,
+   "first":...} as a JSON object text, replayed in order to rebuild the
+   patch ledger on --continue exactly as it was live. Skipped while
+   replaying or after a save failure. */
+void session_log_patch (const char *path, size_t hunks, const char *first);
+
 /* Append the CONVERSATION SUMMARY record the compacted transcript
    restarts with: {"role":"_summary","content":...}. Returns 0, or -1
    when the record cannot be represented in the bounded line; the caller

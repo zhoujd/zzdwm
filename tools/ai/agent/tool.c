@@ -18,6 +18,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include "msg.h"
 #include "tool.h"
 
 /* Lines longer than this are split and numbered as two lines; files with
@@ -663,6 +664,7 @@ tool_apply_patch (const char *root, const char *patch, ToolResult *result)
   char display_path[PATH_MAX];
   char touched[4 * PATH_MAX];
   char persisted[4 * PATH_MAX];
+  char first_change[MAX_LEDGER_CMD];
   const char *line = patch;
   size_t touched_length = 0;
   size_t touched_last = 0;
@@ -684,6 +686,7 @@ tool_apply_patch (const char *root, const char *patch, ToolResult *result)
   display_path[0] = 0;
   touched[0] = 0;
   persisted[0] = 0;
+  first_change[0] = 0;
   while (*line != 0)
     {
       const char *end = strchr (line, '\n');
@@ -728,6 +731,21 @@ tool_apply_patch (const char *root, const char *patch, ToolResult *result)
           replace_length = (size_t)(closing - replace_begin);
           if (replace_length > 0)
             replace_length--;
+          if (first_change[0] == 0 && replace_length > 0)
+            {
+              /* The worklog's recognition line: the first line the
+                 patch wrote, bounded here and truncated again when
+                 stored. */
+              size_t change_length = replace_length;
+              const char *newline = memchr (replace, '\n', replace_length);
+
+              if (newline != NULL)
+                change_length = (size_t)(newline - replace);
+              if (change_length >= sizeof (first_change))
+                change_length = sizeof (first_change) - 1;
+              memcpy (first_change, replace, change_length);
+              first_change[change_length] = 0;
+            }
           line = closing + sizeof (replace_marker) - 1;
           if (*line == '\r')
             line++;
@@ -934,6 +952,10 @@ tool_apply_patch (const char *root, const char *patch, ToolResult *result)
       result->failed = 1;
       return 0;
     }
+  /* The worklog entry: one per successfully applied patch call, so a
+     compacted model still knows which files it already edited without
+     re-reading each one after compaction. */
+  msg_note_patch (touched, hunks, first_change);
   {
     char summary[4 * PATH_MAX + 192];
 

@@ -42,6 +42,10 @@ typedef unsigned long ulong;
 #define MAX_COMMAND 8192
 #define MAX_NAME 128
 #define MAX_PATH 384
+/* One ledger entry's stored line — a read command, or the first hunk's
+   summary line of an applied patch — shared by the msg.c ledgers and
+   the session.c records that persist them. */
+#define MAX_LEDGER_CMD 64
 #define MAX_PLAN 4096
 #define MAX_TASKS 64
 #define MAX_TASK_TITLE 128

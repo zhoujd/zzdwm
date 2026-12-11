@@ -581,6 +581,33 @@ session_log_read (const char *path, long offset, long limit, int is_dir, const c
   session_write_line (line, buffer.length);
 }
 
+void
+session_log_patch (const char *path, size_t hunks, const char *first)
+{
+  /* Same worst case as the read record: the path and the first line
+     escape once for the record, and the record escapes again for the
+     line. */
+  static char line[4 * MAX_PATH + 2 * MAX_LEDGER_CMD + 320];
+  char record[2 * MAX_PATH + MAX_LEDGER_CMD + 192];
+  Buffer inner = { record, sizeof (record), 0 };
+  Buffer buffer = { line, sizeof (line), 0 };
+
+  if (replaying || session_save_failed)
+    return;
+  if (buffer_append_formatted (&inner, "{\"path\":") < 0 || append_json_text (&inner, path) < 0
+      || buffer_append_formatted (&inner, ",\"hunks\":%zu", hunks) < 0)
+    return;
+  if (first != NULL && first[0] != 0
+      && (buffer_append_string (&inner, ",\"first\":") < 0 || append_json_text (&inner, first) < 0))
+    return;
+  if (buffer_append_string (&inner, "}") < 0)
+    return;
+  if (buffer_append_formatted (&buffer, "{\"role\":\"_patch\",\"content\":") < 0
+      || append_json_text (&buffer, record) < 0 || buffer_append_string (&buffer, "}") < 0)
+    return;
+  session_write_line (line, buffer.length);
+}
+
 int
 session_log_summary (const char *text)
 {

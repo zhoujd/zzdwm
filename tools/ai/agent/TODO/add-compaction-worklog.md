@@ -1,6 +1,15 @@
 # Add an applied-patches worklog to compaction
 
-Status: Draft — design only, no code
+Status: done (2026-12-11) — implemented as proposed, with the fold
+request itself carrying the worklog text (the sketch's second option)
+and one test beyond the sketch: session resume replays the `_patch`
+transcript lines into the restored ledger, mirroring `_read`.
+Follow-up: a multi-file patch whose joined path list reached the entry
+width used to be dropped by the ledger's append guard — precisely the
+widest patches, where the pin matters most. It now truncates the joined
+list with a trailing "..." there instead, so the stored entry, the
+`_patch` transcript line, and the resumed ledger hold one identical
+string, and re-apply dedup matches the truncated form.
 
 Goal:
 
