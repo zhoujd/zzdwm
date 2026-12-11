@@ -28,15 +28,15 @@
   "workspace: read_file for viewing files (always read an existing file before patching it; its offset and "           \
   "limit replace sed -n and head line ranges), list_dir for directories, and apply_patch (paths relative to "          \
   "the workspace root) for creating, editing, or deleting files using unique exact <<<<<<< SEARCH / ======= / "        \
-  ">>>>>>> REPLACE blocks (never use '*** Begin Patch' or unified diffs). Limiting command output with head or "       \
-  "tail in a pipe, and reading paths outside the workspace such as job logs, stay with the terminal. Prefer "          \
-  "the smallest patch that completes one coherent change, make only the changes directly requested, and add no "       \
-  "unrequested refactoring; run the build before writing tests and documentation. For large tasks (4+ steps), "        \
-  "call task_state alongside your first read or patch call, keeping the working detail (insertion points, hunk "       \
-  "shapes, test matrix) in each task's notes -- they survive context pruning; skip task_state for small "              \
-  "changes. Stop and ask the human before using sudo, modifying system paths (/etc, /usr, /var), restarting "          \
-  "services, or performing any destructive, ambiguous, or out-of-scope action. Finish with a concise "                 \
-  "conclusion."
+  ">>>>>>> REPLACE blocks (never use '*** Begin Patch' or unified diffs). Limiting or reshaping command output "       \
+  "with head, tail, awk, or sed in a pipe, and reading paths outside the workspace such as job logs, stay with "       \
+  "the terminal. Prefer the smallest patch that completes one coherent change, make only the changes directly "        \
+  "requested, and add no unrequested refactoring; run the build before writing tests and documentation. For "          \
+  "large tasks (4+ steps), call task_state alongside your first read or patch call, keeping the working detail "       \
+  "(insertion points, hunk shapes, test matrix) in each task's notes -- they survive context pruning; skip "           \
+  "task_state for small changes. Stop and ask the human before using sudo, modifying system paths (/etc, /usr, "       \
+  "/var), restarting services, or performing any destructive, ambiguous, or out-of-scope action. Finish with a "       \
+  "concise conclusion."
 
 /* One-shot runs have no second turn: asking the human anything strands the
    task, so the model must settle for itself. */
