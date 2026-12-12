@@ -6502,11 +6502,11 @@ class AgentTests(unittest.TestCase):
         self.assertNotIn("\n7\n8\n9\n", output, "command output reached the TUI screen")
         self.assertNotIn("199\n200", output, "the fold peeked at the output tail")
 
-    def test_tui_wrapped_command_keeps_marker_color(self):
-        # A long command wraps onto a second pane row; the continuation
-        # must keep the [AI requests command] styling instead of dropping
-        # to plain text after the wrap, matching the raw tty stream where
-        # the SGR escape persists across the terminal's own wrap.
+    def test_tui_wrapped_command_colors_marker_only(self):
+        # A long command wraps onto a second pane row; the [AI requests
+        # command] label keeps its color while the payload after it — and
+        # the row it wraps onto — stay plain, so command text reads as
+        # data rather than extending the marker highlight across the wrap.
         if shutil.which("tmux") is None:
             self.skipTest("tmux is required for TUI command rendering")
         endpoint = Endpoint([tool_response("echo " + "a" * 90), text_response("done")])
@@ -6550,8 +6550,9 @@ class AgentTests(unittest.TestCase):
                 break
             time.sleep(0.2)
         self.assertIn("[AI requests command]: echo ", output, f"command line missing:\n{output}")
-        # capture-pane -e keeps the SGR escapes, so the bold-cyan pair is
-        # visible on both the marker row and its wrapped continuation.
+        # capture-pane -e keeps the SGR escapes: the marker label carries
+        # the bold-cyan pair and resets before the payload, and the
+        # wrapped continuation row carries no marker color.
         raw = subprocess.run(
             ["tmux", "capture-pane", "-p", "-e", "-t", server],
             check=True, capture_output=True, text=True, timeout=5,
@@ -6560,10 +6561,145 @@ class AgentTests(unittest.TestCase):
         marker = next((row for row in rows if "[AI requests command]" in row), None)
         self.assertIsNotNone(marker, f"command row missing from escape capture:\n{raw}")
         index = rows.index(marker)
-        self.assertIn("\x1b[36m", marker, f"marker row lost its color:\n{marker}")
+        self.assertIn("\x1b[36m", marker, f"marker label lost its color:\n{marker}")
+        self.assertIn("\x1b[0m", marker, f"payload after the label never resets to plain:\n{marker}")
         continuation = rows[index + 1]
         self.assertTrue(continuation.strip("a "), "expected the wrapped command tail")
-        self.assertIn("\x1b[36m", continuation, f"wrapped continuation lost its color:\n{continuation}")
+        self.assertNotIn("\x1b[36m", continuation, f"wrapped continuation should stay plain:\n{continuation}")
+
+    def test_tui_capped_pane_keeps_wrapped_rows_and_prompt_clean(self):
+        # While the commands pane holds MAX_PANE_LINES lines, two failure
+        # modes surface together. A wrapped command whose first segment fills
+        # a pad row exactly would wrap the cursor past the pad's bottom-right
+        # corner and implicitly scroll the pad, leaving a blank row between
+        # the wrapped segments. And a read boundary that lands inside the
+        # decision prompt paints its fragment into the commands pane, where
+        # the cap bookkeeping made the erase a no-op and "[a]llow, [e]dit,"
+        # stayed as the last pane row. Round 1 (seq 1 2600) pushes the pane
+        # past its cap; round 2 streams 2734 bytes of text plus the wrapped
+        # command. Both replies are held 2.5 seconds before they are sent, so
+        # the pipe is empty when each lands and the 1024-byte read boundaries
+        # that follow stay pinned to the reply's first byte. With 2734 text
+        # bytes the third boundary lands 36 bytes into the approval prompt:
+        # the pre-fix TUI painted that fragment into the commands pane, whose
+        # output mode the completed command line had just claimed. The prompt
+        # stays unanswered: that live state is where both defects were
+        # visible.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI pane cap rendering")
+        command = (
+            'cd tools/ai/agent && rg -n "run_task|AI_SUBAGENT|session_subagent'
+            '|session_target|parse_resume_flag|session_name|session_path|session_store" '
+            "run.c session.c session.h tasks.c tasks.h cli.c main.c tool.c | head -120"
+        )
+        endpoint = Endpoint(
+            [
+                tool_response("seq 1 2600"),
+                sse_response(
+                    deltas=["x" * 2734],
+                    tool_call_deltas=[
+                        {
+                            "index": 0,
+                            "id": "call-2",
+                            "type": "function",
+                            "function": {
+                                "name": "run_terminal_command",
+                                "arguments": json.dumps({"command": command}),
+                            },
+                        }
+                    ],
+                ),
+            ],
+            delay=2.5,
+        )
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-cap-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "10",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        # 130 columns: the pane holds 128, so the wrapped command's first
+        # segment fills its pad row exactly. The session runs from a
+        # fixed-length scratch directory so the banner stays byte-stable run
+        # to run.
+        workspace = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "130", "-y", "40",
+                "-s", server, "-c", workspace, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        time.sleep(0.5)
+        subprocess.run(["tmux", "send-keys", "-t", server, "go"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            output = subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True, capture_output=True, text=True, timeout=5,
+            ).stdout
+            if "seq 1 2600" in output:
+                break
+            time.sleep(0.2)
+        subprocess.run(["tmux", "send-keys", "-t", server, "a"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        # Poll for round 2 specifically: "head -120" only appears in the
+        # round-2 command, so round 1's completion must not end the wait.
+        # The seq output drains at the TUI read cadence during the second
+        # hold, so the burst lands on an empty pipe.
+        deadline = time.monotonic() + 20
+        output = ""
+        while time.monotonic() < deadline:
+            output = subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True, capture_output=True, text=True, timeout=5,
+            ).stdout
+            if "head -120" in output:
+                break
+            time.sleep(0.3)
+        time.sleep(0.5)
+        output = subprocess.run(
+            ["tmux", "capture-pane", "-p", "-t", server],
+            check=True, capture_output=True, text=True, timeout=5,
+        ).stdout
+        self.assertIn("head -120", output, f"round-2 command line missing:\n{output}")
+        rows = output.split("\n")
+        index = max(
+            (i for i, row in enumerate(rows) if "[AI requests command]" in row),
+            default=-1,
+        )
+        self.assertGreaterEqual(index, 0, f"command row missing:\n{output}")
+        continuation = rows[index + 1] if index + 1 < len(rows) else ""
+        self.assertTrue(
+            continuation.strip().strip("│").strip(),
+            f"blank row between wrapped command segments:\n{output}",
+        )
+        command_pane = next(
+            (i for i, row in enumerate(rows) if "AI Command Status" in row), -1
+        )
+        decision_pane = next(
+            (i for i, row in enumerate(rows) if "Decision (" in row), len(rows)
+        )
+        self.assertGreaterEqual(command_pane, 0, f"commands pane missing:\n{output}")
+        pane_rows = "\n".join(rows[command_pane + 1 : decision_pane])
+        self.assertNotIn(
+            "[a]llow",
+            pane_rows,
+            f"raw decision prompt leaked into the commands pane:\n{output}",
+        )
 
     def test_tui_task_state_updates_replace_previous_block(self):
         if shutil.which("tmux") is None:

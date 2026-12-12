@@ -45,7 +45,9 @@ fold command output from the start
 (`/quiet` toggles it at runtime; `F2` still hides the whole command pane).
 Streamed response text paints into the thoughts pane as
 the deltas arrive — including the still-incomplete last line — instead of
-waiting for each line to finish. Two `F1` or `Ctrl+C` presses within two
+waiting for each line to finish; decision prompts are the exception, their
+fragments held back so a prompt split across a read boundary never paints
+raw `[a]llow, [e]dit,` text into a content pane. Two `F1` or `Ctrl+C` presses within two
 seconds quit (`C-Q` always does, in one press); the prompt box title names
 the gesture and swaps to `F1/C-C again within 2s quits` while a pair is
 pending, and any other key starts the pair over — so a mis-hit `F1` beside

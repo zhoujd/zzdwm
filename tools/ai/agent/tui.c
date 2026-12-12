@@ -187,6 +187,25 @@ line_style (const char *line)
   return 0;
 }
 
+/* Byte length of the leading label that carries the line's style. A
+   bracketed marker colors just its label — "[AI requests command]:" —
+   so the payload after it and the rows it wraps onto stay plain; a line
+   without a bracketed marker (an error line) styles its whole text. */
+static size_t
+line_style_span (const char *text)
+{
+  const char *close;
+
+  if (text[0] != '[')
+    return strlen (text);
+  close = strchr (text, ']');
+  if (close == NULL)
+    return strlen (text);
+  if (close[1] == ':')
+    return (size_t)(close - text) + 2;
+  return (size_t)(close - text) + 1;
+}
+
 static void
 content_pane_geometry (PaneId pane_id, int *start_y, int *height)
 {
@@ -888,7 +907,7 @@ discard_partial_line (void)
 }
 
 static void
-append_pane_line (PaneId pane_id, const char *text, size_t length, chtype style)
+append_pane_line (PaneId pane_id, const char *text, size_t length, chtype style, size_t style_span)
 {
   Pane *pane = &panes[pane_id];
   int row;
@@ -906,21 +925,46 @@ append_pane_line (PaneId pane_id, const char *text, size_t length, chtype style)
           else
             state_rows--;
         }
-      /* ...and the live paint covering the same text. */
-      if (partial_rows > 0 && partial_pane == (int)pane_id)
+      /* ...and the live paint covering the same text. A paint that has
+         not placed a row yet still holds partial_row one past the last
+         line, so the scroll making room for this append is the one that
+         places the paint's first row: clamp instead of decrementing,
+         or the paint computes zero rows and never erases. */
+      if (partial_pane == (int)pane_id)
         {
-          if (partial_row > 0)
+          if (partial_row > pane->line_count)
+            partial_row = pane->line_count;
+          else if (partial_row > 0)
             partial_row--;
-          else
-            partial_rows--;
-          if (partial_rows == 0)
-            discard_partial_line ();
+          else if (partial_rows > 0)
+            {
+              partial_rows--;
+              if (partial_rows == 0)
+                discard_partial_line ();
+            }
         }
     }
   row = pane->line_count;
-  wattr_on (pane->pad, style, NULL);
-  mvwaddnstr (pane->pad, row, 0, text, (int)length);
-  wattr_off (pane->pad, style, NULL);
+  /* A write that fills the pad's last row to its full width moves the
+     cursor past the bottom-right corner; with scrollok set that wrap
+     scrolls the pad implicitly — one scroll the line bookkeeping never
+     sees, so the pane loses its top row and gains a blank above the
+     newest line. Writes never scroll: leave scrollok off for them and
+     on for the cap path's explicit wscrl above. */
+  scrollok (pane->pad, FALSE);
+  if (style != 0 && style_span > 0)
+    {
+      size_t styled = style_span < length ? style_span : length;
+
+      wattr_on (pane->pad, style, NULL);
+      mvwaddnstr (pane->pad, row, 0, text, (int)styled);
+      wattr_off (pane->pad, style, NULL);
+      if (styled < length)
+        mvwaddnstr (pane->pad, row, (int)styled, text + styled, (int)(length - styled));
+    }
+  else
+    mvwaddnstr (pane->pad, row, 0, text, (int)length);
+  scrollok (pane->pad, TRUE);
   pane->line_count++;
 }
 
@@ -931,11 +975,12 @@ write_wrapped_line (PaneId pane_id, const char *text)
   size_t start = 0;
   size_t used_width = 0;
   size_t rune_start = 0;
-  /* The style belongs to the logical line, not the wrapped row: a
-     continuation row starts mid-text, so per-row prefix matching would
-     drop the color after the wrap while the raw tty stream keeps its SGR
-     escape across the terminal's own wrap. */
+  /* The style covers the leading marker label only: the payload after
+     it — the command text, the response body — reads as data, so it and
+     its wrapped continuation rows stay plain instead of carrying the
+     marker color across the wrap. */
   chtype style = line_style (text);
+  size_t span = style == 0 ? 0 : line_style_span (text);
 
   while (text[start] != 0)
     {
@@ -947,7 +992,8 @@ write_wrapped_line (PaneId pane_id, const char *text)
         rune_width = 1;
       if (used_width + (size_t)rune_width > width && start != rune_start)
         {
-          append_pane_line (pane_id, text + rune_start, start - rune_start, style);
+          append_pane_line (pane_id, text + rune_start, start - rune_start, style,
+                            span > rune_start ? span - rune_start : 0);
           rune_start = start;
           used_width = 0;
         }
@@ -956,7 +1002,8 @@ write_wrapped_line (PaneId pane_id, const char *text)
       if (rune_length <= 0)
         break;
     }
-  append_pane_line (pane_id, text + rune_start, strlen (text + rune_start), style);
+  append_pane_line (pane_id, text + rune_start, strlen (text + rune_start), style,
+                    span > rune_start ? span - rune_start : 0);
 }
 
 static void
@@ -969,7 +1016,10 @@ write_multiline (PaneId pane_id, const char *text)
     {
       if (text[index] == '\n' || text[index] == 0)
         {
-          append_pane_line (pane_id, text + start, index - start, line_style (text + start));
+          chtype style = line_style (text + start);
+
+          append_pane_line (pane_id, text + start, index - start, style,
+                            style == 0 ? 0 : line_style_span (text + start));
           if (text[index] == 0)
             break;
           start = index + 1;
@@ -982,7 +1032,7 @@ static void
 write_line (PaneId pane_id, const char *text)
 {
   if (text[0] == 0)
-    append_pane_line (pane_id, "", 0, 0);
+    append_pane_line (pane_id, "", 0, 0, 0);
   else
     write_wrapped_line (pane_id, text);
   panes[pane_id].view_offset = 0;
@@ -1005,6 +1055,33 @@ erase_partial_line (void)
   if (partial_in_state)
     state_rows -= partial_rows;
   discard_partial_line ();
+}
+
+/* Decision prompts ask a human, so their lines complete within a read
+   or two and the finished line becomes a hint in the thoughts pane.
+   A live fragment of one would flash raw prompt text into the content
+   pane the marker before it selected; hold these partials back. */
+static int
+partial_is_prompt (const char *text)
+{
+  static const char *const prompts[] = {
+    "[You]: ",
+    "[...]: ",
+    "[steer]: ",
+    "[.....]: ",
+    "[a]llow, [e]dit, [s]teer without running, [n]o, [t]rust, [f]orce, [q]uit: ",
+    "[a]llow, [s]teer without applying, [n]o, [f]orce, [q]uit: ",
+    "[a]llow, [s]teer without stopping, [n]o, [f]orce, [q]uit: ",
+    "[edited command]: ",
+    "[s]teer before next AI request, Enter to continue, q quit: ",
+  };
+  size_t length = strlen (text);
+  size_t index;
+
+  for (index = 0; index < sizeof (prompts) / sizeof (prompts[0]); index++)
+    if (strlen (prompts[index]) >= length && strncmp (text, prompts[index], length) == 0)
+      return 1;
+  return 0;
 }
 
 /* Paint the still-incomplete line into the pane streamed text belongs to.
@@ -1032,6 +1109,7 @@ is_agent_prompt (const char *line)
          || strcmp (line, "[.....]: ") == 0
          || strcmp (line, "[a]llow, [e]dit, [s]teer without running, [n]o, [t]rust, [f]orce, [q]uit: ") == 0
          || strcmp (line, "[a]llow, [s]teer without applying, [n]o, [f]orce, [q]uit: ") == 0
+         || strcmp (line, "[a]llow, [s]teer without stopping, [n]o, [f]orce, [q]uit: ") == 0
          || strcmp (line, "[edited command]: ") == 0
          || strcmp (line, "[s]teer before next AI request, Enter to continue, q quit: ") == 0;
 }
@@ -1043,6 +1121,8 @@ agent_prompt_hint (const char *line)
     return "Command decision: a allow, e edit, s steer, n no, t trust, f force all, q quit";
   if (strcmp (line, "[a]llow, [s]teer without applying, [n]o, [f]orce, [q]uit: ") == 0)
     return "Patch decision: a allow, s steer, n no, f force all, q quit";
+  if (strcmp (line, "[a]llow, [s]teer without stopping, [n]o, [f]orce, [q]uit: ") == 0)
+    return "Jobs decision: a allow, s steer, n no, f force all, q quit";
   if (strcmp (line, "[edited command]: ") == 0)
     return "Edited command: enter the replacement command";
   if (strcmp (line, "[s]teer before next AI request, Enter to continue, q quit: ") == 0)
@@ -1494,7 +1574,7 @@ handle_agent_prompt (const char *line)
 /* Drain one chunk of agent output. Complete lines go through
    display_agent_line; the trailing partial line is painted into its pane as
    it grows, so streamed response text appears mid-line instead of waiting
-   for the newline. */
+   for the newline — except decision prompts, whose fragments never paint. */
 static void
 read_agent_output (int agent_stdout, int *agent_exited)
 {
@@ -1541,7 +1621,8 @@ read_agent_output (int agent_stdout, int *agent_exited)
   if (pending_length > 0)
     {
       pending[pending_length] = 0;
-      paint_partial_line (pending);
+      if (!partial_is_prompt (pending))
+        paint_partial_line (pending);
     }
   refresh_content_panes ();
 }
