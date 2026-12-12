@@ -1379,6 +1379,10 @@ typedef struct
   int result;
   const char *response_body;
   char *response_storage;
+  /* A raw body posts verbatim — the context-compaction fold — instead of
+     building the live conversation through the registered builder. */
+  const char *raw_body;
+  size_t raw_length;
 } EndpointRequest;
 
 typedef struct
@@ -1399,7 +1403,20 @@ run_endpoint_request (void *argument)
      for the wait loop's drain, before any of them can race the terminal
      choreography the loop is driving. */
   output_defer_thread (pthread_self ());
-  wait->request.result = call_endpoint (&wait->request.response_body, wait->request.response_storage);
+  if (wait->request.raw_body != NULL)
+    {
+      int transient = 0;
+      int retry_after = 0;
+
+      /* Single attempt, as the fold's synchronous post before it: the
+         fold is internal bookkeeping whose failure falls back to plain
+         pruning, so no retry notice defers its reason line. */
+      wait->request.result = transport_post_endpoint_once (wait->request.raw_body, wait->request.raw_length,
+                                                           &wait->request.response_body,
+                                                           wait->request.response_storage, &transient, &retry_after, 1);
+    }
+  else
+    wait->request.result = call_endpoint (&wait->request.response_body, wait->request.response_storage);
   pthread_mutex_lock (&wait->mutex);
   wait->done = 1;
   pthread_cond_broadcast (&wait->completed_cond);
@@ -1407,8 +1424,14 @@ run_endpoint_request (void *argument)
   return NULL;
 }
 
-int
-transport_call_endpoint_threaded (const char **response_body, char *response_storage)
+/* Run one endpoint request on the worker thread while the main thread
+   drives the terminal: the live steering poll, the waiting heartbeat,
+   the ESC/Ctrl+C unwinding, and the closing request markers all apply,
+   whether the body comes from the registered builder or posts verbatim.
+   Returns 0 with *response_body pointing into response_storage, or the
+   worker's negative error. */
+static int
+run_endpoint_wait (const char *raw_body, size_t raw_length, const char **response_body, char *response_storage)
 {
   EndpointWait wait;
   int create_error;
@@ -1416,6 +1439,8 @@ transport_call_endpoint_threaded (const char **response_body, char *response_sto
 
   memset (&wait, 0, sizeof (wait));
   wait.request.response_storage = response_storage;
+  wait.request.raw_body = raw_body;
+  wait.request.raw_length = raw_length;
   pthread_mutex_init (&wait.mutex, NULL);
   pthread_cond_init (&wait.completed_cond, NULL);
   /* Arm before the thread starts so its first retry decision cannot read
@@ -1429,6 +1454,14 @@ transport_call_endpoint_threaded (const char **response_body, char *response_sto
       print_formatted ("error: create AI request thread: %s\n", strerror (errno));
       pthread_cond_destroy (&wait.completed_cond);
       pthread_mutex_destroy (&wait.mutex);
+      if (raw_body != NULL)
+        {
+          int transient = 0;
+          int retry_after = 0;
+
+          return transport_post_endpoint_once (raw_body, raw_length, response_body, response_storage, &transient,
+                                               &retry_after, 1);
+        }
       return call_endpoint (response_body, response_storage);
     }
   live_input_begin ();
@@ -1549,6 +1582,36 @@ transport_call_endpoint_threaded (const char **response_body, char *response_sto
   pthread_cond_destroy (&wait.completed_cond);
   pthread_mutex_destroy (&wait.mutex);
   return create_error;
+}
+
+int
+transport_call_endpoint_threaded (const char **response_body, char *response_storage)
+{
+  return run_endpoint_wait (NULL, 0, response_body, response_storage);
+}
+
+/* The context-compaction fold posts its prebuilt body through the same
+   wait loop as a model round, so the fold's summarize round trip gets the
+   heartbeat, the live steering poll, and the ESC/Ctrl+C unwinding instead
+   of a silent block the TUI reads as a stuck idle prompt. Returns 0 with
+   *response_body pointing into response_storage, or a negative error the
+   caller treats as fold failure. */
+int
+transport_post_endpoint_threaded (const char *request, size_t request_length, const char **response_body,
+                                  char *response_storage)
+{
+  int printed_before = stream_printed_content;
+  int active_before = stream_active;
+  int result = run_endpoint_wait (request, request_length, response_body, response_storage);
+
+  /* transport_post_endpoint_once clears both stream flags at entry for
+     the request it is about to run, but the fold rides between one
+     response's end and the caller's transport_stream_printed_content
+     check: without the restore, the response that triggered the fold
+     prints a second time under [AI Response]. */
+  stream_printed_content = printed_before;
+  stream_active = active_before;
+  return result;
 }
 
 void

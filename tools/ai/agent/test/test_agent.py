@@ -135,12 +135,15 @@ def quiet_tmux_kill_server():
 
 
 class Endpoint:
-    def __init__(self, responses, delay=0, summarize_response=None):
+    def __init__(self, responses, delay=0, summarize_response=None, summarize_delay=0):
         self.responses = list(responses)
         self.delay = delay
         # A canned reply for the internal compaction request, so a window
         # that fills mid-script folds without eating a scripted response.
         self.summarize_response = summarize_response
+        # A separate hold for that reply: the fold hangs long enough for
+        # the interrupt gesture to land while chat replies stay fast.
+        self.summarize_delay = summarize_delay
         self.requests = []
         self.raw_requests = []
         self.lock = threading.Lock()
@@ -190,18 +193,19 @@ class Endpoint:
                     self.raw_requests.append(body)
                     request = json.loads(self.raw_requests[-1])
                     self.requests.append(request)
-                    if (
+                    is_summarize = (
                         self.summarize_response is not None
                         and request.get("messages")
                         and request["messages"][0]["role"] == "system"
                         and "running summary" in request["messages"][0]["content"]
-                    ):
+                    )
+                    if is_summarize:
                         response = self.summarize_response
                     else:
                         response = self.responses.pop(0)
             except (ValueError, IndexError):
                 return
-            time.sleep(self.delay)
+            time.sleep(self.summarize_delay if is_summarize else self.delay)
             try:
                 if isinstance(response, bytes):
                     client.sendall(response)
@@ -5364,6 +5368,91 @@ class AgentTests(unittest.TestCase):
         self.assertNotIn("turn-01", contents)
         self.assertNotIn("turn-02", contents)
         self.assertIn("turn-03", contents)
+
+    def test_auto_compaction_fold_is_announced_and_marked(self):
+        # The fold's summarize round trip used to block silently between
+        # requests: no working indicator, no interrupt, just a stuck
+        # prompt until the reply landed. The fold now says so before its
+        # request runs, and the request markers that bracket a model round
+        # bracket it too — what the TUI turns into its working border and
+        # what keeps the ESC gesture live.
+        responses = [text_response(f"answer-{index:02d}") for index in range(1, 12)]
+        responses.append(text_response("folded everything so far"))
+        responses.extend(text_response(f"answer-{index:02d}") for index in range(12, 14))
+        stdin = "".join(f"turn-{index:02d}\n\n" for index in range(1, 14)) + "/exit\n\n"
+        result, endpoint = self.run_agent(responses, stdin, timeout=30)
+        folding = result.stdout.index("[context] Folding")
+        compacted = result.stdout.index("[context] Compacted")
+        self.assertLess(folding, compacted)
+        window = result.stdout[folding:compacted]
+        self.assertIn("[AI request active]", window)
+        self.assertIn("[AI request inactive]", window)
+        # The fold lands between one response's stream and the reprint
+        # check, so the response that triggered it must still print
+        # exactly once.
+        for index in range(1, 14):
+            self.assertLessEqual(result.stdout.count(f"answer-{index:02d}"), 1)
+
+    def test_esc_during_compaction_fold_keeps_the_session(self):
+        # ESC is the interrupt gesture while the agent is busy, and a
+        # running fold now counts as busy. ESC unwinds it, the window is
+        # left un-folded (an explicit /compact that fails never prunes on
+        # its own), and the spent interrupt must not leak to the idle
+        # prompt, where it would read as Ctrl+C and end the run instead
+        # of keeping the session alive.
+        endpoint = Endpoint(
+            [
+                text_response("turn-one-done"),
+                text_response("turn-two-done"),
+                text_response("turn-three-done"),
+            ],
+            summarize_response=text_response("folded-state"),
+            summarize_delay=8,
+        )
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "30",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "NO_COLOR": "1",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        os.close(slave)
+
+        register_pty_cleanup(self, process, master)
+
+        output = b""
+        output += read_until(master, b"[You]: ", 10)
+        os.write(master, b"alpha\r")
+        output += read_until(master, b"turn-one-done", 10)
+        output += read_until(master, b"[You]: ", 5)
+        os.write(master, b"beta\r")
+        output += read_until(master, b"turn-two-done", 10)
+        output += read_until(master, b"[You]: ", 5)
+        os.write(master, b"/compact\r")
+        output += read_until(master, b"[context] Folding 2 message(s)", 10)
+        # The fold hangs on its delayed summarize reply: ESC unwinds it.
+        os.write(master, b"\x1b")
+        output += read_until(master, b"[request interrupted]", 10)
+        # The next prompt is still served and answered: the session
+        # survived the interrupt the fold consumed.
+        output += read_until(master, b"[You]: ", 5)
+        os.write(master, b"gamma\r")
+        output += read_until(master, b"turn-three-done", 10)
+        os.write(master, b"/exit\r")
+        output += read_until(master, b"[bye]", 5)
+        self.assertIn(b"[context] Folding 2 message(s)", output)
+        self.assertIn(b"[request interrupted]", output)
+        self.assertNotIn(b"[context] Compacted", output)
+        self.assertIn(b"turn-three-done", output)
 
     def test_compaction_failure_falls_back_to_plain_drop(self):
         responses = [text_response(f"answer-{index:02d}") for index in range(1, 12)]

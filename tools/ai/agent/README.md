@@ -363,11 +363,18 @@ and the latest request's context size, so prompt growth and the
 Before pruning would delete the oldest message, the agent tries to fold it
 into a running summary instead: one buffered, non-streamed summarize request
 to the same endpoint, whose reply is pinned as a system message ahead of the
-task state so the task thread survives the window. Tool-call pairs still fold and
+task state so the task thread survives the window. That request rides the
+same wait loop as a model round — it announces itself with a `[context]
+Folding N message(s)...` line, prints the request markers around itself
+(what the TUI turns into its working border), keeps the heartbeat and the
+live steering poll alive, and unwinds on ESC or Ctrl+C like any request.
+Tool-call pairs still fold and
 drop whole. The attempt is rate-limited to roughly once per few rounds, its
 tokens join the usage totals, the exit line notes `compacted ×N`, and any
 failure falls back to the plain drop-with-a-note — compaction never costs
-the session. `/compact` folds the older half of the conversation on demand,
+the session; an ESC spent interrupting a fold never costs it either, since
+the fold consumes the gesture instead of leaking it to the idle prompt.
+`/compact` folds the older half of the conversation on demand,
 and the summary itself is recorded in the session transcript (role
 `_summary`) so `--continue` resumes the compacted conversation instead of
 the bloat.

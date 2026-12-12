@@ -13,6 +13,7 @@
 #include "def.h"
 #include "msg.h"
 #include "session.h"
+#include "state.h"
 #include "tasks.h"
 #include "util.h"
 #include "json.h"
@@ -734,8 +735,6 @@ msg_compact (size_t start, size_t end)
   Buffer buffer = { body, sizeof (body), 0 };
   size_t index;
   size_t summary_length;
-  int transient = 0;
-  int retry_after = 0;
 
   if (end <= start || end > message_count)
     return -1;
@@ -782,11 +781,33 @@ msg_compact (size_t start, size_t end)
     }
   if (buffer_append_string (&buffer, "\"}]}") < 0)
     return -1;
-  /* Buffered, single-shot, nothing streamed: this is internal bookkeeping,
-     and a failure simply falls back to plain pruning. Single attempt, so
-     its reason line is a final one. */
-  if (transport_post_endpoint_once (body, buffer.length, &response, reply, &transient, &retry_after, 1) < 0)
-    return -1;
+  /* The fold's summarize round trip can sit silent for a whole API
+     timeout, and the [context] lines below only print once it returns:
+     without this line the pause reads as a stuck idle prompt. */
+  print_line_break ();
+  print_formatted ("[context] Folding %zu message(s) into the running summary...\n", end - start);
+  /* The request itself rides the threaded wait loop, so the wait is
+     visible (heartbeat, request markers the TUI turns into its working
+     border) and ESC or Ctrl+C can unwind it. Buffered, single-shot,
+     nothing streamed: this is internal bookkeeping, and a failure simply
+     falls back to plain pruning. Single attempt, so its reason line is a
+     final one. */
+  {
+    int fold_result = transport_post_endpoint_threaded (body, buffer.length, &response, reply);
+
+    /* An ESC read inside the fold's live-input window is spent there: the
+       gesture keeps the session alive, so the flags clear here rather
+       than leaking to the idle prompt, whose interrupted check would
+       read them as a fresh Ctrl+C and end the run. A SIGINT keeps its
+       flags — the run should still end. */
+    if (esc_interrupted)
+      {
+        esc_interrupted = 0;
+        interrupted = 0;
+      }
+    if (fold_result < 0)
+      return -1;
+  }
   parsed = cJSON_Parse (response);
   if (parsed == NULL)
     return -1;

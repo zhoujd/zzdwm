@@ -16,8 +16,9 @@
    While a request runs, the main thread drives the terminal instead:
    ai.c registers its live-input hooks (begin / steering prompt / poll /
    end), which let the user type steering lines while the response streams.
-   ai.c also calls the one-shot entry directly with its own body when the
-   compaction summarizer needs a side request outside the normal loop. */
+   The compaction summarizer's side request posts its own prebuilt body
+   through the threaded entry too, so its wait gets the same terminal
+   treatment as a model round. */
 
 /* Endpoint and key configuration, called from configure_environment once at
    startup. Each returns 0, or -1 after printing its own error line. */
@@ -62,6 +63,15 @@ int transport_post_endpoint_once (const char *request, size_t request_length, co
    response_storage (MAX_RESPONSE bytes), or a negative error; -EXIT_* means
    the run should exit with that status. */
 int transport_call_endpoint_threaded (const char **response_body, char *response_storage);
+
+/* Post one caller-built body (the compaction summarizer's fold request)
+   through the same wait loop: the heartbeat, the live steering poll, and
+   the ESC/Ctrl+C unwinding all stay live while it runs, and the request
+   markers the TUI turns into its working border print around it. Single
+   attempt — a failure simply fails the fold. Returns 0 with
+   *response_body pointing into response_storage, or a negative error. */
+int transport_post_endpoint_threaded (const char *request, size_t request_length, const char **response_body,
+                                      char *response_storage);
 
 /* Live-input hooks for the request window: called by the transport's main
    thread while the request thread works. `steering_prompt` is only invoked
