@@ -9896,7 +9896,22 @@ class BinaryTests(unittest.TestCase):
         version = subprocess.run(
             [EXECUTABLE, "--version"], text=True, capture_output=True, check=True
         ).stdout
-        self.assertRegex(version, r"^ai 1\.0 \d{4}-\d{2}-\d{2} git-\S+\n$")
+        # The first line carries the build provenance; the lines after it
+        # are the GNU-recommended license banner, pinned so the license
+        # statement cannot drift from the GPL-3.0-or-later file tags.
+        self.assertRegex(
+            version,
+            r"^ai 1\.0 \d{4}-\d{2}-\d{2} git-\S+\n"
+            r"Copyright \(C\) \d{4} .+\n"
+            r"License GPLv3\+: GNU GPL version 3 or later "
+            r"<https://gnu\.org/licenses/gpl\.html>\n"
+            r"This is free software: you are free to change and redistribute it\.\n"
+            r"There is NO WARRANTY, to the extent permitted by law\.\n$",
+        )
+        tui_version = subprocess.run(
+            [TUI_EXECUTABLE, "tui", "--version"], text=True, capture_output=True, check=True
+        ).stdout
+        self.assertRegex(tui_version, r"^ai tui 1\.0 \d{4}-\d{2}-\d{2} git-\S+\nCopyright")
 
     def test_static_nx_and_relro(self):
         executable = subprocess.run(

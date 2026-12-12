@@ -549,7 +549,12 @@ parse_arguments (int argc, char **argv)
         }
       else if (strcmp (argv[index], "--version") == 0)
         {
-          printf ("ai tui %s %s %s\n", VERSION, BUILD_DATE, BUILD_REVISION);
+          printf ("ai tui %s %s %s\n"
+                  "Copyright (C) 2026 Zachary Zhou\n"
+                  "License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>\n"
+                  "This is free software: you are free to change and redistribute it.\n"
+                  "There is NO WARRANTY, to the extent permitted by law.\n",
+                  VERSION, BUILD_DATE, BUILD_REVISION);
           exit (0);
         }
       else if (strcmp (argv[index], "--init-config") == 0)

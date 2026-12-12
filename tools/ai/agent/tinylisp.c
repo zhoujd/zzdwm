@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * Filename tinylisp.c
+ * Derived from https://github.com/matp/tiny-lisp (Unlicense/public domain)
  */
 
 #include <ctype.h>
