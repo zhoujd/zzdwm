@@ -42,11 +42,24 @@ int run_shell_direct (void);
 int run_command (const char *command, char *output, size_t capacity, size_t *output_length, size_t *dropped_length,
                  int *exit_status, int *timed_out);
 
-/* Re-exec this binary as a one-shot subagent for `prompt` and capture its
-   output the same way; the child inherits the AI_* environment plus
-   AI_SUBAGENT=1. A timeout never sets the parent's exit status. */
-int run_task (const char *prompt, char *output, size_t capacity, size_t *output_length, size_t *dropped_length,
-              int *exit_status, int *timed_out);
+/* Fan-out subagent delegation: the task calls of one response re-exec
+   this binary as one-shot subagents, several at once (the table size
+   caps the concurrency). Each child inherits the AI_* environment plus
+   AI_SUBAGENT=1; a timeout never sets the parent's exit status.
+   run_task_spawn starts one (0) or reports it could not start (-1);
+   run_task_wait hands one finished result back at a time, in call
+   order (1) or reports that none remain (0), appending nothing itself.
+   Callers drain before the next AI request and whenever the table is
+   full, so a delegation is never refused for lack of a slot. */
+int run_task_spawn (ToolCall *call, const char *prompt);
+int run_task_wait (ToolCall **call, char *output, size_t capacity, size_t *output_length,
+                   size_t *dropped_length, int *exit_status, int *timed_out);
+int run_task_slots_free (void);
+int run_task_pending (void);
+
+/* The round failed or the human quit: stop and reap every live
+   subagent so none outlives it. */
+void run_task_cancel (void);
 
 /* Return 0 when `command` stays inside the workspace scope (or no scope
    is set), or -1 after printing the block reason. */

@@ -1170,15 +1170,47 @@ handle_stop_job (ToolCall *call, const char *scope_root, char *steer)
   return 0;
 }
 
+/* Collect the fanned-out subagents: every settled slot hands its result
+   to the call that spawned it, in spawn order, so the conversation reads
+   the results in the order the model asked for them. One drain offers
+   the human the post-execution steering a sequential delegation offered
+   after each run. */
+static int
+drain_task_slots (char *steer)
+{
+  int drained = 0;
+
+  while (run_task_pending () > 0)
+    {
+      ToolCall *call = NULL;
+      size_t output_length = 0;
+      size_t dropped_length = 0;
+      int status = 0;
+      int timed_out = 0;
+      char result[MAX_LINE];
+
+      if (run_task_wait (&call, output, CAPTURE_SIZE, &output_length, &dropped_length, &status,
+                         &timed_out)
+          != 1)
+        break;
+      if (timed_out)
+        snprintf (result, sizeof (result), "Subagent timed out after %d seconds. Output tail:",
+                  command_timeout);
+      else
+        snprintf (result, sizeof (result), "Subagent finished, exit status %d. Output tail:", status);
+      if (append_bounded_output (call, result, output, output_length, dropped_length) < 0)
+        return -1;
+      drained++;
+    }
+  if (drained > 0 && run_post_execution_steer (steer, MAX_COMMAND) < 0)
+    return -1;
+  return 0;
+}
+
 static int
 handle_task (ToolCall *call, const char *scope_root, char *steer)
 {
   int execute = 0;
-  int status;
-  int timed_out = 0;
-  size_t output_length = 0;
-  size_t dropped_length = 0;
-  char result[MAX_LINE];
   (void) scope_root;
 
   print_formatted ("\n[AI delegates task]:\n");
@@ -1201,11 +1233,19 @@ handle_task (ToolCall *call, const char *scope_root, char *steer)
     execute = 1;
   else if (run_command_decision (call, &execute, steer, MAX_COMMAND) < 0)
     return -1;
+  if (execute && run_task_slots_free () == 0)
+    {
+      /* The table is bounded but a delegation is never refused: a full
+         table drains here and this call takes the freed slot, so a big
+         fan-out runs in batches instead of failing. */
+      if (drain_task_slots (steer) < 0)
+        return -1;
+      if (steer[0] != 0)
+        execute = 0;
+    }
   if (execute)
     {
-      if (run_task (call->command, output, CAPTURE_SIZE, &output_length, &dropped_length, &status,
-                    &timed_out)
-          < 0)
+      if (run_task_spawn (call, call->command) < 0)
         {
           if (toolcall_append_result (call,
                                   "Error: cannot start the subagent; fork or /proc/self/exe failed.")
@@ -1213,18 +1253,13 @@ handle_task (ToolCall *call, const char *scope_root, char *steer)
             return -1;
           return 0;
         }
-      if (timed_out)
-        snprintf (result, sizeof (result), "Subagent timed out after %d seconds. Output tail:",
-                  command_timeout);
-      else
-        snprintf (result, sizeof (result), "Subagent finished, exit status %d. Output tail:", status);
-      if (append_bounded_output (call, result, output, output_length, dropped_length) < 0)
-        return -1;
-      if (run_post_execution_steer (steer, MAX_COMMAND) < 0)
-        return -1;
+      /* The result joins the conversation when the table drains at the
+         end of this tool round. */
     }
   else
     {
+      char result[MAX_LINE];
+
       snprintf (result, sizeof (result), "%s",
                 steer[0] != 0 ? "Task skipped because the human supplied a new direction."
                               : "Task refused by the human.");
@@ -1456,7 +1491,12 @@ process_tool_calls (ToolCall *calls, size_t call_count)
       if (handler != NULL)
         {
           if (handler (call, scope_root, steer) < 0)
-            return -1;
+            {
+              /* Quit or fatal error: no spawned subagent may outlive
+                 the round that died here. */
+              run_task_cancel ();
+              return -1;
+            }
           continue;
         }
       if (call->overflow)
@@ -1492,6 +1532,11 @@ process_tool_calls (ToolCall *calls, size_t call_count)
             return -1;
         }
     }
+  /* Fan-out settles before the next AI request: every spawned subagent
+     hands its result to the call that made it, so no child outlives the
+     round. */
+  if (run_task_pending () > 0 && drain_task_slots (steer) < 0)
+    return -1;
   if (steering_append (steer, sizeof (steer)) < 0)
     return -1;
   if (steer[0] != 0)

@@ -58,6 +58,10 @@ typedef unsigned long ulong;
 #define MAX_SUMMARY (8 * 1024)
 #define MAX_ID 256
 #define MAX_TOOL_CALLS 8
+/* Fan-out delegation: the task calls of one response run concurrently
+   up to this many subagents; further calls drain the table first, so a
+   delegation is never refused for lack of a slot. */
+#define MAX_PARALLEL_TASKS 4
 #define MAX_RESPONSE (256 * 1024)
 #define MAX_TIMEOUT 1800
 #define CAPTURE_SIZE 65536

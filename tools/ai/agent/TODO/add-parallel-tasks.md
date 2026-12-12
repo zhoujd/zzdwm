@@ -1,6 +1,13 @@
 # Add Parallel Task Fan-Out
 
-Status: proposed (2026-12-04)
+Status: done (2026-12-12) — implemented as proposed. The task calls of
+  one response run concurrently in up to `MAX_PARALLEL_TASKS` = 4
+  slots; a full table is drained before the next spawn, so further
+  calls queue rather than fail. Results hand off in spawn order and
+  attach to their own calls, each slot keeps its own deadline, and the
+  system prompt now suggests several independent task calls per
+  response. Verified by the full suite plus three new fake-endpoint
+  tests: overlap, more calls than slots, per-slot deadline.
 
 Goal:
 

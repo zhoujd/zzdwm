@@ -274,6 +274,31 @@ def named_tool_response(name, arguments, call_id="call-tool"):
     }
 
 
+def multi_task_response(pairs):
+    """One assistant response issuing several task tool calls at once."""
+    return {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "type": "function",
+                            "id": call_id,
+                            "function": {
+                                "name": "task",
+                                "arguments": json.dumps({"prompt": prompt}),
+                            },
+                        }
+                        for call_id, prompt in pairs
+                    ],
+                }
+            }
+        ]
+    }
+
+
 def reads_response(indices):
     # One assistant message carrying several read_file calls: the agent
     # bounds a response at MAX_TOOL_CALLS calls, so a long run of scripted
@@ -5515,6 +5540,83 @@ class AgentTests(unittest.TestCase):
         self.assertIn("bytes dropped]", tool_reply["content"])
         self.assertIn("TAILMARK", tool_reply["content"])
         self.assertNotIn("HEADMARK", tool_reply["content"])
+
+    def test_parallel_task_calls_run_concurrently(self):
+        result, endpoint = self.run_agent(
+            [
+                multi_task_response(
+                    [("call-a", "mark fanout-a"), ("call-b", "mark fanout-b")]
+                ),
+                tool_response(
+                    "touch fanout-a; for i in $(seq 40); do "
+                    "[ -f fanout-b ] && break; sleep 0.05; done; [ -f fanout-b ]"
+                ),
+                tool_response(
+                    "touch fanout-b; for i in $(seq 40); do "
+                    "[ -f fanout-a ] && break; sleep 0.05; done; [ -f fanout-a ]"
+                ),
+                text_response("marker set"),
+                text_response("marker set"),
+                text_response("both markers set"),
+            ],
+            full_access=True,
+            exec_prompt="mark both",
+            command_timeout="4",
+            timeout=60,
+        )
+        self.assertEqual(len(endpoint.requests), 6)
+        replies = self.tool_replies(endpoint, len(endpoint.requests) - 1)
+        self.assertEqual({reply["tool_call_id"] for reply in replies}, {"call-a", "call-b"})
+        for reply in replies:
+            self.assertIn("exit status 0", reply["content"])
+            self.assertNotIn("timed out", reply["content"])
+        self.assertIn("both markers set", result.stdout)
+
+    def test_more_task_calls_than_slots_all_complete(self):
+        pairs = [("call-%d" % index, "subtask %d" % index) for index in range(1, 7)]
+        result, endpoint = self.run_agent(
+            [multi_task_response(pairs)]
+            + [text_response("ok") for _ in pairs]
+            + [text_response("all six done")],
+            full_access=True,
+            exec_prompt="fan out",
+            timeout=60,
+        )
+        self.assertEqual(len(endpoint.requests), 8)
+        replies = self.tool_replies(endpoint, len(endpoint.requests) - 1)
+        self.assertEqual(
+            {reply["tool_call_id"] for reply in replies},
+            {call_id for call_id, _ in pairs},
+        )
+        for reply in replies:
+            self.assertIn("ok", reply["content"])
+        self.assertIn("all six done", result.stdout)
+
+    def test_parallel_task_deadline_marks_each_slot(self):
+        result, endpoint = self.run_agent(
+            [
+                multi_task_response(
+                    [("call-a", "sleep a while"), ("call-b", "sleep a while too")]
+                ),
+                tool_response("sleep 5"),
+                tool_response("sleep 5"),
+                text_response("slept"),
+                text_response("slept"),
+                text_response("both timed out"),
+            ],
+            full_access=True,
+            exec_prompt="sleep in parallel",
+            command_timeout="1",
+            timeout=60,
+        )
+        replies = self.tool_replies(endpoint, len(endpoint.requests) - 1)
+        self.assertEqual({reply["tool_call_id"] for reply in replies}, {"call-a", "call-b"})
+        for reply in replies:
+            self.assertIn("timed out after 1 seconds", reply["content"])
+        # The first slot of a batch keeps the untagged header; later slots
+        # are numbered, so both console timeout lines must appear.
+        self.assertIn("[task timed out after 1 seconds]", result.stdout)
+        self.assertIn("[task 2 timed out after 1 seconds]", result.stdout)
 
     def test_subagent_leaves_no_transcript(self):
         with tempfile.TemporaryDirectory() as workspace:

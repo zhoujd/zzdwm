@@ -1118,7 +1118,7 @@ display_agent_line (const char *line)
     }
   else if (strncmp (line, "[AI requests command]", 21) == 0 || strncmp (line, "[command]", 9) == 0
            || strncmp (line, "[command output]", 16) == 0 || strncmp (line, "Command output:", 15) == 0
-           || strncmp (line, "[command output folded]", 23) == 0 || strncmp (line, "[task output folded]", 20) == 0
+           || strncmp (line, "[command output folded]", 23) == 0 || strncmp (line, "[task", 5) == 0
            || strncmp (line, "[output folded", 14) == 0
            || strncmp (line, "[shell", 6) == 0
            || strncmp (line, "[AI starts job]", 15) == 0 || strncmp (line, "[AI stops job]", 14) == 0

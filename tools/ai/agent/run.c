@@ -363,23 +363,83 @@ spawn_task_child (int pipe_fds[2], const char *self, const char *prompt)
    approval routing exists, so the child is dropped to --no-shell unless
    full access was granted. Unlike run_command, a timeout never sets the
    parent's exit status: a slow subtask is the model's problem, not a
-   session failure. */
+   session failure.
+   The task calls of one response fan out: each spawns into a table slot
+   and runs concurrently up to MAX_PARALLEL_TASKS at a time, and the
+   caller collects the results by draining the table. The first task of
+   a batch keeps the untagged [task output] header so a single delegation
+   reads exactly as before; the rest are numbered so interleaved streams
+   stay tellable apart. A full table is drained before the next task
+   spawns, so a delegation is never refused for lack of a slot. */
+typedef struct
+{
+  ToolCall *call;           /* the delegating call; NULL marks a free slot */
+  pid_t child;
+  int fd;                   /* capture pipe read end, -1 after EOF */
+  int sequence;             /* spawn order; 0 heads a batch, results hand off in it */
+  int status;
+  int have_status;          /* child reaped, result still pending handoff */
+  int timed_out;
+  time_t deadline;
+  size_t captured;
+  size_t dropped;
+  char output[CAPTURE_SIZE + 1];
+} TaskSlot;
+
+static TaskSlot task_slots[MAX_PARALLEL_TASKS];
+static int task_sequence;
+
+static int
+task_exit_status (const TaskSlot *slot)
+{
+  if (WIFEXITED (slot->status))
+    return WEXITSTATUS (slot->status);
+  if (WIFSIGNALED (slot->status))
+    return 128 + WTERMSIG (slot->status);
+  return 1;
+}
+
+/* A settled slot ends its live stream here: a timeout says so with the
+   same line the sequential run printed, and quiet mode folds the tail. */
+static void
+finish_task_slot (TaskSlot *slot)
+{
+  char state[48];
+
+  print_line_break ();
+  if (slot->timed_out)
+    {
+      if (slot->sequence == 0)
+        print_formatted ("[task timed out after %d seconds]\n", command_timeout);
+      else
+        print_formatted ("[task %d timed out after %d seconds]\n", slot->sequence + 1, command_timeout);
+      print_line_break ();
+    }
+  if (print_quiet ())
+    {
+      snprintf (state, sizeof (state), "exit status %d", task_exit_status (slot));
+      print_folded_output (slot->dropped + slot->captured, state);
+    }
+}
+
 int
-run_task (const char *prompt, char *output, size_t capacity, size_t *output_length, size_t *dropped_length,
-          int *exit_status, int *timed_out)
+run_task_spawn (ToolCall *call, const char *prompt)
 {
   const char *self = self_executable ();
+  TaskSlot *slot = NULL;
   int pipe_fds[2];
+  int occupied = 0;
+  int index;
   pid_t child;
-  time_t deadline = command_timeout > 0 ? time (NULL) + command_timeout : 0;
-  size_t captured = 0;
-  size_t dropped = 0;
-  int status = 0;
-  int have_status = 0;
-  struct pollfd descriptor;
 
-  *timed_out = 0;
   if (self == NULL)
+    return -1;
+  for (index = 0; index < MAX_PARALLEL_TASKS; index++)
+    if (task_slots[index].call != NULL)
+      occupied++;
+    else if (slot == NULL)
+      slot = &task_slots[index];
+  if (slot == NULL)
     return -1;
   if (pipe2 (pipe_fds, O_CLOEXEC) < 0)
     return -1;
@@ -389,7 +449,6 @@ run_task (const char *prompt, char *output, size_t capacity, size_t *output_leng
       close (pipe_fds[1]);
       return -1;
     }
-  interrupted = 0;
   child = fork ();
   if (child < 0)
     {
@@ -401,91 +460,237 @@ run_task (const char *prompt, char *output, size_t capacity, size_t *output_leng
     spawn_task_child (pipe_fds, self, prompt);
   setpgid (child, child);
   close (pipe_fds[1]);
-  descriptor.fd = pipe_fds[0];
-  descriptor.events = POLLIN;
-  print_formatted (print_quiet () ? "[task output folded]\n" : "[task output]\n");
+  if (occupied == 0)
+    {
+      /* A fresh batch must not inherit an interrupt aimed at the previous
+         command's child, and the stream tags start over. */
+      interrupted = 0;
+      task_sequence = 0;
+    }
+  slot->call = call;
+  slot->child = child;
+  slot->fd = pipe_fds[0];
+  slot->sequence = task_sequence++;
+  slot->status = 0;
+  slot->have_status = 0;
+  slot->timed_out = 0;
+  slot->captured = 0;
+  slot->dropped = 0;
+  slot->deadline = command_timeout > 0 ? time (NULL) + command_timeout : 0;
+  if (slot->sequence == 0)
+    print_formatted (print_quiet () ? "[task output folded]\n" : "[task output]\n");
+  else if (print_quiet ())
+    print_formatted ("[task %d output folded]\n", slot->sequence + 1);
+  else
+    print_formatted ("[task %d output]\n", slot->sequence + 1);
+  return 0;
+}
+
+int
+run_task_wait (ToolCall **call, char *output, size_t capacity, size_t *output_length, size_t *dropped_length,
+               int *exit_status, int *timed_out)
+{
+  int index;
+
+  *call = NULL;
+  *output_length = 0;
+  *dropped_length = 0;
+  *exit_status = 0;
+  *timed_out = 0;
   for (;;)
     {
-      char chunk[2048];
-      ssize_t received;
+      struct pollfd descriptors[MAX_PARALLEL_TASKS];
+      TaskSlot *watch[MAX_PARALLEL_TASKS];
+      TaskSlot *chosen = NULL;
+      int count = 0;
+      int running = 0;
       int poll_result;
 
-      if (interrupted)
-        kill (-child, SIGINT);
-      poll_result = poll (&descriptor, 1, 100);
-      if (poll_result < 0)
+      /* Settled slots hand off in spawn order, so the results reach the
+         conversation in the order the model asked for them. */
+      for (index = 0; index < MAX_PARALLEL_TASKS; index++)
         {
-          if (errno == EINTR)
+          TaskSlot *slot = &task_slots[index];
+
+          if (slot->call == NULL)
             continue;
-          break;
-        }
-      if (poll_result > 0 && (descriptor.revents & (POLLIN | POLLHUP)))
-        {
-          received = read (pipe_fds[0], chunk, sizeof (chunk));
-          if (received > 0)
+          if (slot->have_status)
             {
-              if (capture_chunk (chunk, received, output, capacity, &captured, &dropped) < 0)
-                break;
+              if (chosen == NULL || slot->sequence < chosen->sequence)
+                chosen = slot;
             }
-          else if (received == 0)
-            break;
-          else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
-            break;
+          else
+            {
+              running++;
+              if (slot->fd >= 0)
+                {
+                  descriptors[count].fd = slot->fd;
+                  descriptors[count].events = POLLIN;
+                  descriptors[count].revents = 0;
+                  watch[count] = slot;
+                  count++;
+                }
+            }
         }
+      if (chosen != NULL)
+        {
+          size_t room = capacity > 0 ? capacity - 1 : 0;
+          size_t start = chosen->captured > room ? chosen->captured - room : 0;
+          size_t length = chosen->captured - start;
+
+          if (length > 0)
+            memcpy (output, chosen->output + start, length);
+          output[length] = 0;
+          *call = chosen->call;
+          *output_length = length;
+          *dropped_length = chosen->dropped + start;
+          *exit_status = task_exit_status (chosen);
+          *timed_out = chosen->timed_out;
+          chosen->call = NULL;
+          chosen->child = 0;
+          return 1;
+        }
+      if (running == 0)
+        return 0;
+      /* Forward an interrupt to every live subagent group, like the
+         single-task loop did for its one child. */
+      if (interrupted)
+        for (index = 0; index < MAX_PARALLEL_TASKS; index++)
+          if (task_slots[index].call != NULL && !task_slots[index].have_status)
+            kill (-task_slots[index].child, SIGINT);
+      poll_result = poll (count > 0 ? descriptors : NULL, count, 100);
+      if (poll_result < 0 && errno == EINTR)
+        continue;
+      if (poll_result > 0)
+        for (index = 0; index < count; index++)
+          {
+            TaskSlot *slot = watch[index];
+            char chunk[2048];
+            ssize_t received;
+
+            if (!(descriptors[index].revents & (POLLIN | POLLHUP)))
+              continue;
+            received = read (slot->fd, chunk, sizeof (chunk));
+            if (received > 0)
+              {
+                if (capture_chunk (chunk, received, slot->output, CAPTURE_SIZE, &slot->captured,
+                                   &slot->dropped) < 0)
+                  received = 0;
+              }
+            if (received == 0)
+              {
+                close (slot->fd);
+                slot->fd = -1;
+              }
+            else if (received < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+              {
+                close (slot->fd);
+                slot->fd = -1;
+              }
+          }
       /* WUNTRACED and WCONTINUED make job-control stops and resumes
          visible too; a stop or resume is not an exit, so those keep
-         waiting exactly like a live child. */
-      if (waitpid (child, &status, WNOHANG | WUNTRACED | WCONTINUED) == child
-          && !WIFSTOPPED (status) && !WIFCONTINUED (status))
+         waiting exactly like a live child. Each slot answers for its own
+         deadline, so one slow subagent cannot time out another. */
+      for (index = 0; index < MAX_PARALLEL_TASKS; index++)
         {
-          /* Drain buffered last writes, like run_command's reaped pipe. */
-          int rounds = 256;
+          TaskSlot *slot = &task_slots[index];
+          int status;
 
-          while (rounds-- > 0)
+          if (slot->call == NULL || slot->have_status)
+            continue;
+          if (waitpid (slot->child, &status, WNOHANG | WUNTRACED | WCONTINUED) == slot->child
+              && !WIFSTOPPED (status) && !WIFCONTINUED (status))
             {
-              received = read (pipe_fds[0], chunk, sizeof (chunk));
-              if (received < 0 && errno == EINTR)
-                continue;
-              if (received <= 0)
-                break;
-              if (capture_chunk (chunk, received, output, capacity, &captured, &dropped) < 0)
-                break;
-            }
-          have_status = 1;
-          break;
-        }
-      if (command_timeout > 0 && time (NULL) >= deadline)
-        {
-          terminate_timed_out_child (child);
-          waitpid (child, &status, 0);
-          have_status = 1;
-          *timed_out = 1;
-          print_line_break ();
-          print_formatted ("[task timed out after %d seconds]\n", command_timeout);
-          break;
-        }
-    }
-  while (!have_status && waitpid (child, &status, 0) < 0 && errno == EINTR)
-    ;
-  print_line_break ();
-  close (pipe_fds[0]);
-  if (WIFEXITED (status))
-    *exit_status = WEXITSTATUS (status);
-  else if (WIFSIGNALED (status))
-    *exit_status = 128 + WTERMSIG (status);
-  else
-    *exit_status = 1;
-  *output_length = captured;
-  *dropped_length = dropped;
-  output[captured] = 0;
-  if (print_quiet ())
-    {
-      char state[48];
+              /* Drain buffered last writes, like run_command's reaped pipe. */
+              int rounds = 256;
 
-      snprintf (state, sizeof (state), "exit status %d", *exit_status);
-      print_folded_output (dropped + captured, state);
+              slot->status = status;
+              slot->have_status = 1;
+              while (rounds-- > 0 && slot->fd >= 0)
+                {
+                  ssize_t received;
+                  char chunk[2048];
+
+                  received = read (slot->fd, chunk, sizeof (chunk));
+                  if (received < 0 && errno == EINTR)
+                    continue;
+                  if (received <= 0)
+                    break;
+                  if (capture_chunk (chunk, received, slot->output, CAPTURE_SIZE, &slot->captured,
+                                     &slot->dropped) < 0)
+                    break;
+                }
+              if (slot->fd >= 0)
+                {
+                  close (slot->fd);
+                  slot->fd = -1;
+                }
+              finish_task_slot (slot);
+            }
+          else if (command_timeout > 0 && time (NULL) >= slot->deadline)
+            {
+              terminate_timed_out_child (slot->child);
+              waitpid (slot->child, &slot->status, 0);
+              slot->have_status = 1;
+              slot->timed_out = 1;
+              if (slot->fd >= 0)
+                {
+                  close (slot->fd);
+                  slot->fd = -1;
+                }
+              finish_task_slot (slot);
+            }
+        }
     }
-  return 0;
+}
+
+int
+run_task_slots_free (void)
+{
+  int free_slots = 0;
+  int index;
+
+  for (index = 0; index < MAX_PARALLEL_TASKS; index++)
+    if (task_slots[index].call == NULL)
+      free_slots++;
+  return free_slots;
+}
+
+int
+run_task_pending (void)
+{
+  return MAX_PARALLEL_TASKS - run_task_slots_free ();
+}
+
+/* The round failed or the human quit: the live subagents get the same
+   hard stop a timed-out one gets, and their results die with the round
+   rather than outliving it. */
+void
+run_task_cancel (void)
+{
+  int index;
+
+  for (index = 0; index < MAX_PARALLEL_TASKS; index++)
+    {
+      TaskSlot *slot = &task_slots[index];
+
+      if (slot->call == NULL)
+        continue;
+      if (!slot->have_status)
+        {
+          terminate_timed_out_child (slot->child);
+          waitpid (slot->child, &slot->status, 0);
+        }
+      if (slot->fd >= 0)
+        {
+          close (slot->fd);
+          slot->fd = -1;
+        }
+      print_line_break ();
+      slot->call = NULL;
+      slot->child = 0;
+    }
 }
 
 /* Assemble the conversation record of a shell-mode command: what the human

@@ -23,7 +23,8 @@
   "command per call; disable pagers via --no-pager or PAGER=cat and limit large output; never assume cwd or "          \
   "env persists). Never launch interactive TUIs or editors. Never conceal or misrepresent command output. Use "        \
   "start_job, job_status, and stop_job for long-running builds, tests, or daemons. Use task to delegate "              \
-  "isolated sub-investigations or parallel workstreams. Use plugin-registered lisp tools where available for "         \
+  "isolated sub-investigations or parallel workstreams; several independent task calls in one "                        \
+  "response run concurrently. Use plugin-registered lisp tools where available for "                                   \
   "fast in-process evaluation. Never use cat, head, tail, sed, awk, or echo to read or edit files in the "             \
   "workspace: read_file for viewing files (always read an existing file before patching it; its offset and "           \
   "limit replace sed -n and head line ranges), list_dir for directories, and apply_patch (paths relative to "          \
