@@ -807,7 +807,7 @@ editor_main (int argc, char **argv)
   if (editor_read ("\n[Edit]: ", "[....]: ", buffer, sizeof (buffer)) < 0
       || editor_interrupted)
     {
-      fprintf (stderr, "\nbye\n");
+      fprintf (stderr, "\n[bye]\n");
       return 130;
     }
   write_all (STDOUT_FILENO, buffer, strlen (buffer));
