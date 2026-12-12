@@ -227,7 +227,9 @@ pointer line, and `--continue` never picks a child file; without a
 session nothing changes and no store directory is created.
 
 Considered and set aside: workspace checkpoints with `/undo` (git
-already covers every repo this agent works in), an internal fetch tool
+already covers every repo this agent works in — the checkpoint form
+stays set aside; a patch-exact /undo brief exists, parked low
+priority: TODO/add-undo-command.md), an internal fetch tool
 (web access is not a design goal of a lab-endpoint agent), and
 salvaging timed-out stream fragments into the conversation (a stall
 mid-reply is rare enough to just re-ask; revisit if the endpoint makes
