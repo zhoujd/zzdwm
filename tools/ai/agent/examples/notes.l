@@ -1,3 +1,4 @@
+;; SPDX-License-Identifier: GPL-3.0-or-later
 ;; Example Lisp plugin for the ai agent.
 ;;
 ;; Copy this file into a project as .agents/lisp/notes.l (or into

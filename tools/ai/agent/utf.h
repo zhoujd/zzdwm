@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #ifndef _UTF_H_
 #define _UTF_H_ 1
 #if defined(__cplusplus)

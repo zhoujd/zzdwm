@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ~/.ai/config: user-level settings, KEY=VALUE lines whose keys are
    exactly the environment names, so the file adds no new settings
    surface. An unknown key is a hard error because a silently ignored

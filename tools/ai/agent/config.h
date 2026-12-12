@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #ifndef AI_CONFIG_H
 #define AI_CONFIG_H
 

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* The conversation store: the bounded message window (MAX_MESSAGES) plus
    the summary, the read ledger, the legacy plan, and the structured task
    state pinned into every request, the context-compaction machinery, and

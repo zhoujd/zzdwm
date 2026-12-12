@@ -49,7 +49,7 @@ Task from the maintainer, verbatim:
 Backend (`./ai`):
 
 - cli.c: usage text (~38-66), a parse_*_flag helper modeled on
-  parse_cwd_flag (cli.c:196) or parse_timeout_flag (173), the flag
+  parse_cwd_flag (cli.c:197) or parse_timeout_flag (173), the flag
   dispatch chain (~282-362), and a getter like cli_timeout_override()
   (~388).
 - ai.c: static `thinking_effort[8]` (~54-57) — its comment says
@@ -60,12 +60,12 @@ Backend (`./ai`):
 
 TUI (`./ai tui`):
 
-- main.c strips the "tui" token (main.c:37-39) so remaining flags
+- main.c strips the "tui" token (main.c:38-40) so remaining flags
   reach tui_main. tui.c has its OWN usage (~222) and
   parse_arguments (~276): add the flag there too, stored like
   `model_override` (static const char *, ~113).
 - The TUI forks the backend and forwards overrides in the execv
-  argument array (tui.c:1208-1266; -m at 1254, -t at 1259). Forward
+  argument array (tui.c:1209-1267; -m at 1254, -t at 1259). Forward
   `--think <level>` the same way, verbatim and unvalidated — the
   backend is the single validation site, same policy as the other
   forwarded flags.

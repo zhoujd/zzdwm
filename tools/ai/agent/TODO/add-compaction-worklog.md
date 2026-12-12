@@ -24,19 +24,19 @@ Goal:
   ledger is "recorded by the dispatcher, so a compacted model re-reads
   its plan, not its inputs. Compaction cannot touch it by construction:
   the block is synthesized per request and never stored in messages[]"
-  (msg.c:49-60). Nothing pins self-authored changes — the summarize
-  prompt asks the model to keep "files touched" (msg.c:41-44), but
+  (msg.c:50-61). Nothing pins self-authored changes — the summarize
+  prompt asks the model to keep "files touched" (msg.c:42-45), but
   that rides summary discipline, not machinery.
 
 Proposal:
 
 - A second ledger beside the read ledger, same shape: tool_apply_patch
-  (tool.c:652) records one entry per successfully applied patch —
+  (tool.c:653) records one entry per successfully applied patch —
   the file path, the hunk count, and a one-line summary of the first
   hunk's change (the first line pair of its SEARCH block, truncated
   the way ledger command entries truncate, MAX_LEDGER_CMD-style).
 - The block synthesizes per request beside the read ledger's, capped
-  the same way (MAX_LEDGER 48 / MAX_LEDGER_BYTES 4096, msg.c:54-55),
+  the same way (MAX_LEDGER 48 / MAX_LEDGER_BYTES 4096, msg.c:55-56),
   oldest entries dropping. Pinned text in the house voice:
 
   "Patches you applied this session: lisp.c (4 hunks, first: host_run
@@ -51,9 +51,9 @@ Proposal:
 Implementation sketch:
 
 - PatchEntry array and bookkeeping in msg.c beside read_ledger
-  (msg.c:70); the record call at the apply success path (tool.c:652);
+  (msg.c:71); the record call at the apply success path (tool.c:653);
   the block emission wherever the read ledger's block is emitted.
-- msg_note_compaction (msg.c:793) — or the fold request itself — gains
+- msg_note_compaction (msg.c:794) — or the fold request itself — gains
   the worklog text so the summarizer's context agrees with the pin.
 - Tests in test_agent.py: a scripted session with two apply_patch
   rounds and a compaction; the follow-up request carries the worklog

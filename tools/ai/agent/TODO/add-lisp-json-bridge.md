@@ -20,11 +20,11 @@ TYPE_NUMBER, string → lisp string. Four additions carry it:
 
 • `read` — a tinylisp primitive (pure language, shared with MicroEMACS):
   parse ONE form from a string using the reader eval_source already
-  drives (the stream over a buffer, tinylisp.c:2591-2605). read is to
+  drives (the stream over a buffer, tinylisp.c:2592-2606). read is to
   strings what the loader is to files; it returns the object, and
   trailing text after the form is an exception, matching the loader's
   "unexpected data after expression" rule.
-• `ai-json "text"` — an AI-only host (hosts[] table, lisp.c:731): parse
+• `ai-json "text"` — an AI-only host (hosts[] table, lisp.c:732): parse
   the text with the vendored cJSON and print it as s-expression source
   text. The host ABI carries strings, so the round trip is
   read-of-print — two steps, but each is trivial and the grammar lives
@@ -33,11 +33,11 @@ TYPE_NUMBER, string → lisp string. Four additions carry it:
   that cares about false-vs-absent can check assoc's pair tail.
 • `equal` — a structural comparison primitive: strings by content,
   numbers by value, conses recursively, t/nil by identity. The
-  relational `=` (tinylisp.c:1301) is numbers-only and `eq` is atom
+  relational `=` (tinylisp.c:1302) is numbers-only and `eq` is atom
   identity; nothing compares strings today, which the /ask-style
   fallbacks keep working around.
 • `assoc` and `nth` — extraction helpers; neither exists
-  (the primitives table, tinylisp.c:1269-1307). `(assoc "key" alist)`
+  (the primitives table, tinylisp.c:1270-1308). `(assoc "key" alist)`
   returns the pair or nil; `(nth n list)` returns the n-th element.
   Without them the bridge's value drops sharply.
 
@@ -62,9 +62,9 @@ plugin splits and drops the header, one split call.
   (front-cut, where the first results live) and the tool result is the
   eval output. Payloads must stay small or be limited server-side
   (`count=5` style). Raising or accumulating the AI-side
-  TINY_LISP_HOST_RESULT_SIZE (tinylisp.h:23) is its own future brief —
+  TINY_LISP_HOST_RESULT_SIZE (tinylisp.h:24) is its own future brief —
   buffer sizing interacts with static memory (MAX_EVAL_CONTEXTS 32
-  contexts each carrying output, tinylisp.c:84), and the bridge is
+  contexts each carrying output, tinylisp.c:85), and the bridge is
   useful without waiting for it.
 • read-of-print is two steps because the host ABI is strings-only;
   a structured host return would change the shared ABI for one caller.

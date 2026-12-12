@@ -22,10 +22,10 @@ Goal:
   errors. Silent partial parses are how injection-adjacent bugs are
   born; the rejection rides the normal eval exception path like every
   other primitive type error.
-- Printing matches writeObject's number case ("%g", tinylisp.c:801), so
+- Printing matches writeObject's number case ("%g", tinylisp.c:802), so
   a number that round-trips through number-to-string prints identically
   to itself: 42 stays "42", not "42.000000".
-- Shared embedder: both land in the primitives table (tinylisp.c:1235)
+- Shared embedder: both land in the primitives table (tinylisp.c:1236)
   as 1-1-arity entries; MicroEMACS gets them too, harmlessly —
   string→number is the input-side primitive its own command handlers
   have always lacked.
@@ -33,7 +33,7 @@ Goal:
 Implementation sketch:
 
 - primitiveStringToNumber / primitiveNumberToString in tinylisp.c beside
-  primitiveStringLength (tinylisp.c:985): strtod with the end-pointer
+  primitiveStringLength (tinylisp.c:986): strtod with the end-pointer
   check, snprintf "%g".
 - Tests in test/test_lisp.py: the round trip, integer and fraction
   forms, the "42x" and "" rejections, and the motivating case — a tool

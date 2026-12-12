@@ -25,7 +25,7 @@ Evidence (trusted-commands run, 2026-12-05):
 
 - Round 43 and round 45 sent the same patch starting
   `*** Update File: tools/ai/agent/state.h`. The preflight
-  confinement check (`tool_patch_confined`, ai.c:793) printed
+  confinement check (`tool_patch_confined`, ai.c:794) printed
   `Patch blocked: *** Update File: tools/ai/agent/state.h resolves
   outside the workspace scope` — which names a path that *looks*
   workspace-relative to the model, while the actual defect is the
@@ -58,7 +58,7 @@ Evidence (trusted-commands run, 2026-12-05):
    The grammar reference for the Codex side is
    `libexec/python/apply_patch` (kept as a reference only — see
    Non-goals).
-2. Offender in the preflight result (ai.c:793): when
+2. Offender in the preflight result (ai.c:794): when
    `tool_patch_confined` blocks, the tool result should carry the
    offending line, not only `references a path outside the
    workspace scope` — the screen already prints it; the model needs

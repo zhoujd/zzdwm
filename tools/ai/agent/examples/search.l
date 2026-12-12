@@ -1,3 +1,4 @@
+;; SPDX-License-Identifier: GPL-3.0-or-later
 ;; Web search as a Lisp plugin — TODO/add-lisp-tools.md §5, the
 ;; curl-delegate route: curl does TLS and URL-encoding in a child the
 ;; approval prompt gates, and the agent itself ships no search

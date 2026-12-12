@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Integration tests for the Tiny Lisp plugin and command embedding.
 
 Driven through the real binary like AgentTests: each test plants plugin

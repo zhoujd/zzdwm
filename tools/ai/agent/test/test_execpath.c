@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #define _XOPEN_SOURCE 600
 
 /* C harness for the TUI's backend resolver, agent_executable_path.

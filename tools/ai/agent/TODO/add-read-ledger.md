@@ -32,7 +32,7 @@ Evidence (session-listing run, 2026-12-05):
   (`sed -n` slices, `grep -rn find_newest_session`) — the spec was
   still there after every compaction, so exploration never restarted.
 - The agent already has three compaction-proof channels —
-  `msg_append_context` (msg.c:484) pins the folded summary, the plan,
+  `msg_append_context` (msg.c:485) pins the folded summary, the plan,
   and the task state ahead of the window's messages — but all three
   are opt-in for the model. Nothing mechanical records what the model
   has already seen. (`-f` attachments are launcher-side and capped at

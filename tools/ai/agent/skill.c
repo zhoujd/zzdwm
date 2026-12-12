@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* The skills catalog: SKILL.md frontmatter loaded from the project's
    .agents/skills and the user's ~/.ai/skills, project entries winning
    on a duplicate name, sorted by name. The system prompt advertises

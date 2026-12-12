@@ -15,7 +15,7 @@ tool kit then exists without recompiling the binary.
 
 Lisp code gains a third evaluation context. Today: load-time (auto-discovered
 plugin code, safe hosts only) and human-invoked (a typed `/command` handler or
-a `--load` file, everything unlocked — lisp.c:44-56). The new one is
+a `--load` file, everything unlocked — lisp.c:45-57). The new one is
 model-invoked: the agent's tool loop evaluates a plugin handler because the
 model called its tool.
 
@@ -30,9 +30,9 @@ model called its tool.
   a model-invoked path would let a tool handler forge that provenance.
 • ai-complete stays human-only: model-triggering-model with no bound.
 • The handler's **return value becomes the tool result body** — the channel
-  slash commands ignore (lisp.c:489) is the whole point here, and it is a
+  slash commands ignore (lisp.c:490) is the whole point here, and it is a
   bounded data path, not conversation injection. Bound: the `tiny_lisp_eval`
-  output buffer, `TINY_LISP_HOST_RESULT_SIZE` (4 KiB, tinylisp.h:23).
+  output buffer, `TINY_LISP_HOST_RESULT_SIZE` (4 KiB, tinylisp.h:24).
 • Registration (`ai-define-tool`) is itself effectful: allow it at load time
   and in human contexts, **refuse inside model-invoked handlers** (mirror the
   host_send gate), so the model cannot grow its own toolset mid-session.
@@ -41,7 +41,7 @@ model called its tool.
   descriptions (256 bytes, like command descriptions) and label provenance in
   the emitted schema ("defined by a workspace Lisp plugin").
 • Reject registration of a built-in tool name (mirror `is_builtin_command`,
-  lisp.c:68) — the schema would otherwise carry duplicates.
+  lisp.c:69) — the schema would otherwise carry duplicates.
 
 ## 1. Registration surface
 
@@ -66,45 +66,45 @@ model called its tool.
 • Required sibling host: `(ai-shell-quote "text")` — single-quote escaping for
   interpolation into an ai-run command line. Without it, model-controlled
   argument text (a search query) becomes shell injection, and a trusted
-  `curl` prefix (run.c:575) would auto-run the injected line without prompting.
+  `curl` prefix (run.c:576) would auto-run the injected line without prompting.
   The host is ~30 lines of C and reusable by every plugin.
 
 ## 2. Dispatch and argument flow
 
-• `tool.h`: add `TOOL_LISP` to the `ToolKind` enum (tool.h:23).
-• `toolcall.c`: the name→kind chain (toolcall.c:122) gains a fallback — no
+• `tool.h`: add `TOOL_LISP` to the `ToolKind` enum (tool.h:24).
+• `toolcall.c`: the name→kind chain (toolcall.c:123) gains a fallback — no
   built-in match, name found in the Lisp registry → `TOOL_LISP`. The raw
   arguments JSON must be captured verbatim into the call (bounded,
-  `MAX_TOOL_ARGS` 16 KiB, def.h:51): built-in calls re-encode from typed
-  C fields (toolcall.c:59-113), which Lisp tools do not have. A call the
+  `MAX_TOOL_ARGS` 16 KiB, def.h:52): built-in calls re-encode from typed
+  C fields (toolcall.c:60-114), which Lisp tools do not have. A call the
   `--no-lisp-tools` flag refuses keeps `TOOL_LISP` through the parse and
   flips to `TOOL_UNKNOWN` after it, so the model is told "unsupported
   tool" rather than "malformed arguments" — the arguments were fine, the
   flag is the refusal.
-• `ai.c`: `tool_handlers[]` (ai.c:1340) gains `{TOOL_LISP, handle_lisp_tool}`.
+• `ai.c`: `tool_handlers[]` (ai.c:1341) gains `{TOOL_LISP, handle_lisp_tool}`.
   The handler parses the captured arguments with cJSON once, parks the values
   for `(ai-tool-arg)`, evaluates `(handler)`, and returns the eval output as
   the tool result through `toolcall_append_result`. A failing tool must not
-  kill the round: mirror the malformed-arguments error path (ai.c:1381) —
+  kill the round: mirror the malformed-arguments error path (ai.c:1382) —
   `Error: tool <name>: <lisp error text>`.
-• The ESC step hook is already wired (ai.c:2078 passes
+• The ESC step hook is already wired (ai.c:2079 passes
   `interrupt_is_pending`), so a runaway handler stops like any other tool.
 
 ## 3. Schema emission
 
-The request builder's `tools` array (ai.c:447-...) appends registry entries
+The request builder's `tools` array (ai.c:448-...) appends registry entries
 after the built-ins; C generates each entry's JSON from name, description,
 and the parameter list.
 
 ## 4. One-shot loading — the real behavioral change
 
-Plugins auto-load only when `!one_shot` (ai.c:2080): one-shot runs "have no
+Plugins auto-load only when `!one_shot` (ai.c:2081): one-shot runs "have no
 prompt to type a command at." Tools invert the rationale — `-e` runs are
 exactly where the model does tool work — so the auto-load must extend to
 one-shot (and ui) sessions. The load-time tier stays safe-hosts-only, so this
 widens **which files evaluate**, not what they can do at load; still, cloned
 repositories' `.agents/lisp` code would start evaluating in every mode.
-`-l/--load` files are unchanged (already loaded in every mode, ai.c:2084).
+`-l/--load` files are unchanged (already loaded in every mode, ai.c:2085).
 
 ## 5. What it buys — the search case composes
 
@@ -129,14 +129,14 @@ this is the curl-delegate route, executable as pure plugin):
 ```
 
 • curl does TLS and URL-encoding in the child (Landlock grants `/etc` for the
-  CA bundle, landlock.c:101; network is unrestricted); `--data-urlencode`
+  CA bundle, landlock.c:102; network is unrestricted); `--data-urlencode`
   encodes, so no Lisp-side encoder is needed.
 • jq compacts to fit the two nested 4 KiB bounds: ai-run returns a tail
-  (lisp.c:342) and the handler result is the eval output (4 KiB). About five
+  (lisp.c:343) and the handler result is the eval output (4 KiB). About five
   title+URL lines fit; snippets shrink the count.
-• First call prompts, `t` trusts `curl` for the session (run.c:612).
+• First call prompts, `t` trusts `curl` for the session (run.c:613).
 • Costs carried: curl and jq are runtime dependencies (absent in scratch
-  containers); the tool dies under `--no-shell` (lisp.c:303) — unlike a C
+  containers); the tool dies under `--no-shell` (lisp.c:304) — unlike a C
   `web_search`, which enable-search.md keeps alive there. That trade is the
   price of "no C changes at all."
 • The runnable copy is `examples/search.l`: it reads `AI_SEARCH_URL` for
@@ -202,7 +202,7 @@ egress IP).
 • [x] Schema append from the registry in the request builder.
 
 ### Phase 3: Loading and flags
-• [x] Extend `lisp_load_plugins` to one-shot and ui sessions (ai.c:2080).
+• [x] Extend `lisp_load_plugins` to one-shot and ui sessions (ai.c:2081).
 • [x] `--no-lisp-tools` to strip registry tools from the schema (mirrors
       `--no-shell`), for runs that want the built-in set only.
 • [x] `/plugins` lists tools beside commands; usage text.
@@ -223,13 +223,13 @@ Deviations from the draft, all deliberate:
 • **Signature** (§1 above): function symbol third, parameter names as the
   trailing variadic plain-word list, not a single comma-separated string.
 • **Registry bounds**: description 256 bytes as drafted; at most 8
-  parameters, each a plain word (lisp.h:26).
+  parameters, each a plain word (lisp.h:27).
 • **Schema provenance not labeled**: §0 floated tagging each entry's
   description with "defined by a workspace Lisp plugin"; the emitted schema
   carries the plugin's own description only. `/plugins` names the defining
   file, which was judged enough.
 • **All declared parameters are required** in the schema (see §1).
-• **`--no-lisp-tools` propagates to subagents** (run.c:330): a parent run
+• **`--no-lisp-tools` propagates to subagents** (run.c:331): a parent run
   that stripped plugin tools does not let a `task` child re-grow them.
 • **Plugins load in every mode now** — interactive, ui, and one-shot (§4);
   the previous `!one_shot` skip became a load warning instead.

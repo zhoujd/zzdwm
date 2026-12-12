@@ -18,14 +18,14 @@ Goal:
   has landed; nothing pins what is still pending.
 - The task list is already the compaction-proof store the model
   reaches for: pinned whole into every request as the last system
-  message (msg.c:970-985, tasks_render), logged to the transcript as
-  `_tasks` (session.c:540) and restored on `--continue`/`--resume`,
+  message (msg.c:971-986, tasks_render), logged to the transcript as
+  `_tasks` (session.c:541) and restored on `--continue`/`--resume`,
   cleared by `/new`. In the compaction-worklog run the model used
   task_state sixteen times and never wrote the scratch plan file the
   maintainer's prompt suggested — the tool is the natural home for
   this; a parallel mechanism would fight it.
 - What the list carries today is the skeleton — id, title, status,
-  depends (tasks.c:33). One bounded string per task closes the gap.
+  depends (tasks.c:34). One bounded string per task closes the gap.
 
 Proposal:
 
@@ -35,12 +35,12 @@ Proposal:
   rejects oversize with the MAX_TASK_TITLE-style error naming the task
   and the bound, `tasks_state_json` carries it so transcript restore
   and `--continue` recover it, and `/new` clears it with the rest.
-- The tool description (ai.c:490) gains one clause: notes holds the
+- The tool description (ai.c:491) gains one clause: notes holds the
   working detail a later round needs after pruning — insertion points,
   hunk sketches, the test matrix. The system prompt's task_state
   sentence is untouched; the tool's own description is where the model
   learns the affordance.
-- The pinned render is bounded (msg.c:963 sizes the request block from
+- The pinned render is bounded (msg.c:964 sizes the request block from
   MAX_TASK_RENDER): either the per-task render truncates notes or the
   bounds are re-sized. A genuine decision for the run — pick one and
   pin it with a test either way.
@@ -59,12 +59,12 @@ Residuals, deliberately left:
 
 Implementation sketch:
 
-- `char notes[MAX_TASK_NOTES]` in TaskEntry (tasks.c:33) with the
+- `char notes[MAX_TASK_NOTES]` in TaskEntry (tasks.c:34) with the
   bound picked beside MAX_TASK_TITLE; parse and validate in the
-  replace/updates paths (the house error style, tasks.c:105); render
+  replace/updates paths (the house error style, tasks.c:106); render
   under the task line in tasks_render/tasks_render_body; carry in
   tasks_state_json; accept in tasks_restore.
-- The schema and description clause at ai.c:490-505.
+- The schema and description clause at ai.c:491-506.
 - Tests in test_agent.py: notes round trip through replace and
   updates; an update carrying only notes leaves title and status
   alone; oversize rejected with the bound named; the request pin

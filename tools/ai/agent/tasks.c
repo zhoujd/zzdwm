@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* The structured task state behind the task_state tool: a bounded,
    in-process list of tasks with statuses and dependency edges, the
    validation that keeps the list a DAG, the computed rendering pinned

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* The Tiny Lisp embedding: plugins and slash commands.
 
    The interpreter core is shared with MicroEMACS (tinylisp.c, compiled

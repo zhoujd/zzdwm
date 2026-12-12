@@ -35,7 +35,7 @@ Implementation sketch:
   happen before any fork.
 - The depth guard is untouched: `AI_SUBAGENT=1` still removes the
   `task` tool from the child. Where startup turns that env var into
-  the blanket no-write guard (`session_subagent` in session.c:99), an
+  the blanket no-write guard (`session_subagent` in session.c:100), an
   explicitly requested `--resume` target wins — the guard exists to
   stop two writers on one file, and an assigned distinct path is
   exactly the opt-out.

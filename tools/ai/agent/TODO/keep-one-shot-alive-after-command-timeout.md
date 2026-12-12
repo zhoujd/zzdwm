@@ -25,8 +25,8 @@ Evidence (trusted-commands run, 2026-12-05):
   Now the genuinely unfinished steps: the full test suite, then
   binary/whitespace verification." The timeout message was appended
   to the transcript, but no model ever read it.
-- Mechanism: `run.c:254` sets `agent_exit_status = EXIT_TIMEOUT` when
-  the command timeout fires; `ai.c:1439` returns immediately in
+- Mechanism: `run.c:255` sets `agent_exit_status = EXIT_TIMEOUT` when
+  the command timeout fires; `ai.c:1440` returns immediately in
   one-shot mode whenever `agent_exit_status != EXIT_SUCCESS`, so the
   recoverable command timeout shares the fatal path reserved for API
   timeouts. `state.h` documents the intent ("EXIT_TIMEOUT after an
@@ -42,9 +42,9 @@ Evidence (trusted-commands run, 2026-12-05):
 ## Proposals
 
 1. Drop `agent_exit_status = EXIT_TIMEOUT` from the command-timeout
-   branch (run.c:254): a command timeout is a normal, recoverable
+   branch (run.c:255): a command timeout is a normal, recoverable
    tool outcome. Keep EXIT_TIMEOUT for the transport path — five
-   failed API attempts really is fatal — so ai.c:1439 keeps its
+   failed API attempts really is fatal — so ai.c:1440 keeps its
    meaning there. The process exit code on a command-timeout run
    becomes whatever the run actually ends with (0 after a clean
    finish, EXIT_CANCELLED after SIGINT).

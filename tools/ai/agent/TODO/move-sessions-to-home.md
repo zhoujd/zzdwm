@@ -12,20 +12,20 @@ Goal:
 
 Evidence (source audit, 2026-12-08):
 
-- session.c:277 builds `.ai/%s.jsonl` relative; it resolves under the
+- session.c:278 builds `.ai/%s.jsonl` relative; it resolves under the
   -C workspace only because both entry points enter it first (ai.c
   1862-1867 realpath + chdir of the -C argument; tui.c 318-323 the
   same for `ai tui`, which the --list/--prune dispatch already relies
-  on). The scan (session.c:85, 101), the append-time mkdir
-  (session.c:354-355), the no-previous-session message (ai.c:2019-2020
-  naming `.ai`), and both help texts (cli.c:49, tui.c:239) assume that
+  on). The scan (session.c:86, 101), the append-time mkdir
+  (session.c:355-356), the no-previous-session message (ai.c:2020-2021
+  naming `.ai`), and both help texts (cli.c:50, tui.c:240) assume that
   location.
-- ai.c:1862 resolves -C through realpath into workspace_root before
+- ai.c:1863 resolves -C through realpath into workspace_root before
   the chdir, so the absolute workspace path is known at session-open
   time but not at cli parse time, where session_set_name records -S —
   flags parse in argv order, so -S can precede -C.
 - Transcripts are the only workspace-resident agent state: job logs
-  (jobs.c:421), config, skills, and lisp all live under ~/.ai already,
+  (jobs.c:422), config, skills, and lisp all live under ~/.ai already,
   and .gitignore:26-27 exists solely to hide the workspace `.ai/`.
 
 ## Proposal
@@ -55,8 +55,8 @@ Evidence (source audit, 2026-12-08):
   through --resume only; --list/--prune/--continue stop seeing them.
   Transcripts are scratch and there are three; a hand move beats
   permanent dual-path code.
-- Help texts (cli.c:49, tui.c:239), the no-previous-session message
-  (ai.c:2020), and the comments naming `.ai/` say the store.
+- Help texts (cli.c:50, tui.c:240), the no-previous-session message
+  (ai.c:2021), and the comments naming `.ai/` say the store.
 - Trade-off accepted: renaming or moving a project orphans its
   sessions under the old slug (Claude Code has the same property);
   --resume still reaches the files.

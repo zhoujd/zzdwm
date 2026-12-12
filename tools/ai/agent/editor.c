@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Multiline editor: a shared buffer model (used by the agent prompt on a
    terminal and by the TUI input window), the raw-mode terminal reader
    that renders it with ANSI cursor moves, and the standalone `editor`

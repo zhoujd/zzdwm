@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Landlock enforcement for the -C workspace scope. The ruleset is built
    with direct syscalls and locally defined UAPI constants so the publish
    container needs no linux-headers package, preserving the zero-dependency

@@ -14,10 +14,10 @@ Goal:
     against the source before assigning; a brief built on stale line
     numbers wastes the run" — is maintainer discipline, not machinery.
   - Message pins lag C edits. add-lisp-tools.md extended the
-    unsupported-tool list (ai.c:1461) and the test pin followed only
+    unsupported-tool list (ai.c:1462) and the test pin followed only
     when the 25-minute suite went red. The C side writes the message as
     adjacent string literals the compiler joins; the pin at
-    test_agent.py:4052 is the same text after the same join — the
+    test_agent.py:4053 is the same text after the same join — the
     equivalence is mechanical, so the check can be too.
 - `test/lint_pins.py`, pure stdlib, fast (no binary, no fixtures), run
   by `make test` ahead of test_agent.py — red in seconds, not after a

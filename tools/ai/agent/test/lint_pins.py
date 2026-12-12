@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Pin linter: keeps TODO anchors and test message pins fresh.
 
 Run by ``make test`` (as the ``test-lint`` target, first in line) and on

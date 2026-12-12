@@ -645,3 +645,7 @@ GPL-3.0 or later — see `LICENSE`. The license covers everything under
 `tools/ai/agent` and the publish build shipped as `libexec/ai/ai`,
 except `cJSON.c` and `cJSON.h`, which are vendored from MIT-licensed
 cJSON (Dave Gamble and contributors) and keep their own notice.
+
+Every source, test, script, and example file carries an
+`SPDX-License-Identifier: GPL-3.0-or-later` tag; the two vendored
+cJSON files keep their MIT notice in place.

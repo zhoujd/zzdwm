@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Makefile - makefile input file for the ai agent.
 
 PROGRAM = ai

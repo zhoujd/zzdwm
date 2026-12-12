@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #ifndef AI_EXECPATH_H
 #define AI_EXECPATH_H
 
