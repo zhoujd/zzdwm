@@ -638,3 +638,10 @@ evaluation is interruptible the same way a model request is.
 parsing to context injection.
 
 `ai --version` reports the program version, build date, and short Git commit ID.
+
+## License
+
+GPL-3.0 or later — see `LICENSE`. The license covers everything under
+`tools/ai/agent` and the publish build shipped as `libexec/ai/ai`,
+except `cJSON.c` and `cJSON.h`, which are vendored from MIT-licensed
+cJSON (Dave Gamble and contributors) and keep their own notice.
