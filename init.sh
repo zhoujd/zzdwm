@@ -251,6 +251,9 @@ tool         Install internal tools
 dm           Install XSession desktop assets
 misc         Install miscellaneous configs
 install | -i Install all components
+
+General:
+help | -h    Show this help message
 EOF
 }
 
@@ -284,7 +287,17 @@ case $CMD in
     all|-a )
         all
         ;;
-    * )
+    help|-h|--help)
         usage
+        exit 0
+        ;;
+    "")
+        usage >&2
+        exit 1
+        ;;
+    *)
+        printf '%s: unknown option: %s\n\n' "$(basename "$0")" "$1" >&2
+        usage >&2
+        exit 1
         ;;
 esac
