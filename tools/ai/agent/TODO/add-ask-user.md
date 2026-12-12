@@ -1,0 +1,178 @@
+# Add an ask_user tool
+
+Status: open — design settled 2026-12-12. One `question` string in, one
+line of human answer back as the tool result, riding the same reader
+every approval prompt uses (steering.c:553-605), so all three channels —
+interactive stdin, one-shot /dev/tty, the TUI's piped stash — come free.
+Headless runs get a graceful tool error instead of the abort approvals
+take, subagents are refused, and `--full-access` does not suppress it:
+the supervised `--full-access -e` run is the point.
+
+## Goal
+
+- The system prompt already orders the model to "Stop and ask the human
+  before using sudo, modifying system paths (/etc, /usr, /var),
+  restarting services, or performing any destructive, ambiguous, or
+  out-of-scope action" (prompt.c:39-40) — but no mechanism exists to
+  ask mid-run. The only channel is ending the turn with a question in
+  prose, answered at the next [You] prompt a round later; interactive
+  mode buries it under streamed tool output, and one-shot mode forbids
+  it outright (prompt.c:43-49): "no follow-up answer will arrive. Do
+  not end with questions". So exactly the runs where a wrong guess
+  costs most — a supervised `--full-access -e` run about to delete or
+  rewrite — are the runs told to guess.
+- The machinery for a mid-run human question already exists and is
+  battle-tested: every approval prompt flows through
+  steering_read_interactive_line (steering.c:553-605), which picks its
+  channel per mode — stdin when interactive, /dev/tty when one-shot
+  stdin is piped (steering.c:560-569), the piped-line stash the TUI
+  writes when the backend is piped (steering.c:601-604). ask_user is
+  one more consumer of that reader, not a new channel.
+- The one-shot notice and this tool reconcile cleanly: ending the final
+  response with a question stays forbidden — a one-shot run still
+  carries to completion — but a genuine mid-run blocker gains a
+  sanctioned asking path that fails safe when no human is reachable.
+
+## Proposal
+
+- Tool `ask_user`: one required `question` string, one line of answer
+  returned as the tool result. Its description carries the discipline
+  verbatim, supplied by the maintainer with this brief: "Only call
+  ask_user when a request has genuine architectural ambiguity or
+  destructive trade-offs. For clear tasks, act immediately. Before
+  editing 3+ files, populate task_state with dependency-ordered steps
+  and put target files/functions in notes." — plus the failure
+  contract: when the tool reports no human is reachable, choose the
+  safest reasonable course and state the assumption. No call-count cap:
+  the round budget (AI_TOOL_ROUNDS), the human's own answers, and the
+  description are the brakes, in the house pattern where the tool's own
+  description is where the model learns the affordance.
+- Wire form and bounds: `question` bounded MAX_ASK_QUESTION 2048 in
+  def.h beside MAX_COMMAND (def.h:43); the answer bounded MAX_LINE
+  (util.h:17). An oversize question fails with the MAX_TASK_TITLE-style
+  error naming the bound, never truncation.
+- Mode matrix, every row through steering_read_interactive_line:
+
+```
+ stdin a tty (interactive, or one-shot typed at a terminal)
+   question + "[answer]: " print and read on that terminal
+ one-shot, stdin piped, /dev/tty present
+   prompts to stdout, answer from /dev/tty (the approval routing)
+   — the supervised `--full-access -e` shape
+ one-shot, no /dev/tty
+   tool-result error: no human reachable, round continues, run
+   survives — deliberately NOT the -1 abort the approval loop takes
+ TUI backend (stdin and stdout both piped)
+   "\n[AI asks]: <question>" then the fixed prompt "[answer]: ",
+   exact-matched by the TUI, single-line input, answer on the stash
+ subagent (AI_SUBAGENT=1)
+   not registered; a call that slips through gets a refusal result
+```
+
+- Full access never suppresses ask_user. `f` and `--full-access`
+  answer "the machine may act", not "the human's judgment is
+  redundant"; every other human gate bows to force mode, so this must
+  be pinned by a test or the primary use case dies with the first `f`.
+- Subagents are refused: the tool is not registered when
+  subagent_depth (the task-tool precedent, ai.c:580-581), and a call
+  that resolves anyway gets the ai.c:1229-1232-style refusal result.
+  The asymmetry with terminal-mode subagent approvals — which do route
+  through /dev/tty — is deliberate: an approval guards one specific
+  exec the human must see, while a subagent question means the
+  delegation prompt was under-specified, and parallel task children
+  blocking on the same tty would interleave
+  (TODO/add-subagents.md:25-31 is the routing analysis this mirrors).
+- No timeout, no echo: the human thinks as long as they think and
+  approval prompts block the same way; `-t` is a command timeout and
+  does not apply. The question prints even in quiet mode — it is
+  addressed to the human, like approval prompts, and print_quiet's
+  folding is for tool output. The question is model text bound for the
+  terminal, so it rides print_labeled_data (util.c:433) and its
+  control-byte sanitization; the answer is human text bound for the
+  model, a bounded copy into the tool result.
+- A bare Enter or EOF is an answer, not an abort: the result says the
+  human declined to answer and the model should pick the safest
+  reasonable course and say so. Ctrl-C stays the abort.
+- A pending steer does not suppress the question: the steer buffer and
+  the answer are separate turns of the same human, and the shared
+  reader keeps their order the way it already orders approval answers
+  against live steering.
+- prompt.c: the "Stop and ask the human" sentence (prompt.c:39-40)
+  gains its mechanism — ask through ask_user — and ONE_SHOT_PROMPT
+  (prompt.c:43-49) gains the carve-out: ask_user is the one sanctioned
+  mid-run question channel, failing safe when no human is reachable;
+  "Do not end with questions" stands for the final response.
+
+## Residuals, deliberately left
+
+- No options array: the question lists choices in prose and the answer
+  is free text. One string in, one line out keeps the TUI contract at
+  one new fixed prompt string and the parser at one field. Revisit
+  only if supervised runs show models formatting choices badly.
+- Single-line answers: a detailed answer is the [steer] reader's
+  multiline shape, deliberately not duplicated here; a question that
+  needs a long answer is usually a task-notes conversation.
+- The answer rides messages[] like any tool result, so compaction can
+  fold it; the summarize request sees it, and if supervised runs ever
+  show a folded answer getting lost the remedy is task notes, not a
+  new ledger.
+- The near-duplicate task_state discipline — the description's "3+
+  files" against prompt.c:37-39's "4+ steps" — is accepted: two tools
+  teaching adjacent disciplines, the ask_user one framing task_state
+  as the alternative to asking.
+
+## Implementation sketch
+
+- tool.h: TOOL_ASK_USER in the ToolKind chain (tool.h:36-49) and
+  `char question[MAX_ASK_QUESTION]` in ToolCall (tool.h:51-69); the
+  bound in def.h.
+- toolcall.c: the name→kind entry (toolcall.c:122-150) and a
+  parse_ask_arguments shaped like parse_task_arguments
+  (toolcall.c:253-266) — one required string, valid when non-empty and
+  within the bound.
+- ai.c: the schema entry inside the always-present block (ai.c:448-529
+  — available under --no-shell, it is in-parent like task_state; not
+  registered when subagent_depth); handle_ask_user in the handlers
+  table (ai.c:1462-1478); the unsupported-tool listing gains ask_user
+  (ai.c:1538-1541).
+- The handler: print "\n[AI asks]: " + question through
+  print_labeled_data; answer via steering_read_interactive_line with
+  the fixed prompt "[answer]: "; probe headlessness first — one_shot
+  with piped stdin and no /dev/tty returns the no-human error result
+  and the round continues, deliberately not copying the approval
+  loop's -1-abort semantics (run.c:868-944); EOF or an empty line
+  returns the declined sentinel.
+- tui.c: "[answer]: " joins is_agent_prompt (tui.c:1110-1120),
+  partial_is_prompt (tui.c:1070-1090), agent_prompt_hint
+  (tui.c:1122-1142), and handle_agent_prompt as single-line input
+  (tui.c:1561-1577); a "[AI asks]" prefix routes to the thoughts pane
+  in display_agent_line (tui.c:1221-1229). One new fixed string keeps
+  the exact-match contract whole.
+- README: the tool list, the mode matrix rows, and the one-shot
+  paragraph (README.md:134-154) — piped stdin asks through /dev/tty,
+  and without a terminal the question fails safe to the model.
+
+## Tests
+
+- pty harness (test_agent.py:5-81, the claim_pty_controlling_terminal
+  precedent): a fake-endpoint one-shot run whose scripted response
+  calls ask_user; the answer typed on the pty lands in the next request
+  body as the tool result and the final response uses it. Repeat with
+  --full-access to pin that force mode does not suppress the question.
+- Interactive piped: run_agent with the answer on stdin (the
+  test_agent.py:636 prompt-feeding pattern) — the prompt line prints
+  whole and the piped answer rides the stash.
+- Headless: one-shot with no controlling terminal — the tool result is
+  the no-human error, the run continues to completion and exits 0.
+- A bare Enter returns the declined sentinel; an oversize question
+  names the bound; a task child scripted to call ask_user gets the
+  refusal result and still completes.
+- TUI: a tmux capture run asserting "[AI asks]" lands in the thoughts
+  pane and "[answer]: " engages the input line, strip the pane border
+  characters before matching — the existing tmux cleanup pattern is
+  test_agent.py:120-131.
+
+Refer to: TODO/add-subagents.md for the approval-routing analysis this
+mirrors, TODO/add-task-notes.md for the
+description-teaches-the-affordance pattern, and steering.c:553-605 for
+the reader being reused.
