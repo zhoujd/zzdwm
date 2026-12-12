@@ -6,7 +6,9 @@ every approval prompt uses (steering.c:553-605), so all three channels —
 interactive stdin, one-shot /dev/tty, the TUI's piped stash — come free.
 Headless runs get a graceful tool error instead of the abort approvals
 take, subagents are refused, and `--full-access` does not suppress it:
-the supervised `--full-access -e` run is the point.
+the supervised `--full-access -e` run is the point. On by default,
+with `--no-ask` at startup and the `/ask` toggle at runtime for the
+runs where a question would only hang.
 
 ## Goal
 
@@ -73,6 +75,28 @@ the supervised `--full-access -e` run is the point.
   answer "the machine may act", not "the human's judgment is
   redundant"; every other human gate bows to force mode, so this must
   be pinned by a test or the primary use case dies with the first `f`.
+- On by default, off by `--no-ask`: the `--no-shell`/`--no-lisp-tools`
+  shape (cli.c:417-420, accessors at cli.c:565-573) — a static the
+  request builder consults when the schema is assembled, so the model
+  never sees a tool it cannot productively call. The rationale is the
+  answer read's deliberate lack of a timeout: a tty-attached but
+  unattended run — a detached terminal, a supervised run left alone —
+  hangs on a question where a headless run fails safe; `--no-ask` is
+  the escape hatch. Interactive sessions toggle at the [You] prompt
+  with `/ask`, the `/force` and `/quiet` shape (ai.c:2296-2313): on
+  and off both ways, since re-enabling when the human returns is the
+  useful half, echoing "[ask mode is now ON; the model may ask
+  questions]" / "[ask mode is now OFF]" routed by the "[quiet mode"
+  prefix precedent (tui.c:1221-1229). `/ask` is the precise remedy
+  when a model over-asks — distinct from `f`, which by the rule above
+  never touches this gate, so the toggle is the only off switch.
+  Subagent propagation is moot: children never carry the tool.
+- One constraint the opt-out adds: no prompt sentence may name a tool
+  the run does not carry. The ONE_SHOT_PROMPT carve-out and the
+  "Stop and ask" mechanism pointer ride the tool-presence condition —
+  a second static variant or an appended sentence — and with the tool
+  absent, "Stop and ask" stays mechanism-neutral: interactive mode can
+  still end a turn with a question the next [You] prompt answers.
 - Subagents are refused: the tool is not registered when
   subagent_depth (the task-tool precedent, ai.c:580-581), and a call
   that resolves anyway gets the ai.c:1229-1232-style refusal result.
@@ -148,9 +172,16 @@ the supervised `--full-access -e` run is the point.
   (tui.c:1561-1577); a "[AI asks]" prefix routes to the thoughts pane
   in display_agent_line (tui.c:1221-1229). One new fixed string keeps
   the exact-match contract whole.
-- README: the tool list, the mode matrix rows, and the one-shot
-  paragraph (README.md:134-154) — piped stdin asks through /dev/tty,
-  and without a terminal the question fails safe to the model.
+- cli.c: `--no-ask` beside `--no-shell` — the static (cli.c:22-23),
+  parsing (cli.c:417-420), accessor (cli.c:565-573), and usage line
+  (cli.c:49-50); `ai tui` forwards the flag to the backend argv where
+  the other flags ride (tui.c:1540-1551). The `/ask` toggle sits in
+  the !one_shot command block in the /force and /quiet shape
+  (ai.c:2296-2313).
+- README: the tool list, the mode matrix rows, `--no-ask` and `/ask`,
+  and the one-shot paragraph (README.md:134-154) — piped stdin asks
+  through /dev/tty, and without a terminal the question fails safe to
+  the model.
 
 ## Tests
 
@@ -167,6 +198,11 @@ the supervised `--full-access -e` run is the point.
 - A bare Enter returns the declined sentinel; an oversize question
   names the bound; a task child scripted to call ask_user gets the
   refusal result and still completes.
+- `--no-ask` strips the tool from the request body's tools array and
+  the one-shot notice carries no ask_user mention; `/ask` toggles it —
+  three scripted rounds with the tool present, absent, present again,
+  the /force toggle tests as the pattern — and `ai tui --no-ask`
+  forwards to the backend argv.
 - TUI: a tmux capture run asserting "[AI asks]" lands in the thoughts
   pane and "[answer]: " engages the input line, strip the pane border
   characters before matching — the existing tmux cleanup pattern is
