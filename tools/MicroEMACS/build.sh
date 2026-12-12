@@ -11,6 +11,7 @@ usage() {
     app=$(basename $0)
     cat <<EOF
 Usage: $app {option}
+
 Option:
 build|-b        build {test|-t|all|-a}
 ai|-a           build me with AI support (default)
@@ -24,6 +25,9 @@ publish|-p      publish Linux static me
 package|-s      package MicroEMACS source code
 install|-i      install
 uninstall|-u    uninstall
+
+General:
+help | -h       Show this help message
 EOF
 }
 
@@ -293,7 +297,17 @@ case $1 in
     uninstall|-u )
         uninstall
         ;;
-    * )
+    help|-h|--help )
         usage
+        exit 0
+        ;;
+    "" )
+        usage >&2
+        exit 1
+        ;;
+    * )
+        printf '%s: unknown option: %s\n\n' "$(basename "$0")" "$1" >&2
+        usage >&2
+        exit 1
         ;;
 esac

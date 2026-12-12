@@ -16,6 +16,21 @@ clean() {
   echo "Clean done"
 }
 
+usage() {
+  app=$(basename $0)
+  cat <<EOF
+Usage: $app {option}
+
+Option:
+dep             install dependencies
+build|-b        build
+clean|-c        clean
+
+General:
+help | -h       Show this help message
+EOF
+}
+
 case $1 in
   dep )
     depend
@@ -26,7 +41,17 @@ case $1 in
   clean|-c )
     clean
     ;;
+  help|-h|--help )
+    usage
+    exit 0
+    ;;
+  "" )
+    usage >&2
+    exit 1
+    ;;
   * )
-    echo "$(basename $0) {dep|build|-b|clean|-c}"
+    printf '%s: unknown option: %s\n\n' "$(basename "$0")" "$1" >&2
+    usage >&2
+    exit 1
     ;;
 esac

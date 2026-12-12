@@ -10,6 +10,7 @@ usage() {
     app=$(basename $0)
     cat <<EOF
 Usage: $app {option}
+
 Option:
 build|-b        build
 clean|-c        clean
@@ -18,6 +19,9 @@ release|-r      release
 publish|-p      publish
 install|-i      install
 uninstall|-u    uninstall
+
+General:
+help | -h       Show this help message
 EOF
 }
 
@@ -115,8 +119,17 @@ case $1 in
     uninstall|-u )
         uninstall
         ;;
-    * )
+    help|-h|--help )
         usage
         exit 0
+        ;;
+    "" )
+        usage >&2
+        exit 1
+        ;;
+    * )
+        printf '%s: unknown option: %s\n\n' "$(basename "$0")" "$1" >&2
+        usage >&2
+        exit 1
         ;;
 esac

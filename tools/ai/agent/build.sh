@@ -11,6 +11,7 @@ usage() {
     app=$(basename $0)
     cat <<EOF
 Usage: $app {option}
+
 Options:
 build|-b        build ai tools (debug)
 release|-r      release with local toolchains
@@ -18,6 +19,9 @@ publish|-p      publish Linux static ai tools
 install|-i      install ai tools (default: /usr/local/bin)
 test|-t         run the ai regression tests (needs cc)
 clean|-c        clean build products
+
+General:
+help | -h       Show this help message
 EOF
 }
 
@@ -90,7 +94,17 @@ case ${1:-""} in
     clean|-c )
         clean
         ;;
-    * )
+    help|-h|--help )
         usage
+        exit 0
+        ;;
+    "" )
+        usage >&2
+        exit 1
+        ;;
+    * )
+        printf '%s: unknown option: %s\n\n' "$(basename "$0")" "$1" >&2
+        usage >&2
+        exit 1
         ;;
 esac
