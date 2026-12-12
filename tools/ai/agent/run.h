@@ -49,12 +49,14 @@ int run_command (const char *command, char *output, size_t capacity, size_t *out
    AI_SUBAGENT=1; a timeout never sets the parent's exit status.
    run_task_spawn starts one (0) or reports it could not start (-1);
    run_task_wait hands one finished result back at a time, in call
-   order (1) or reports that none remain (0), appending nothing itself.
+   order (1) or reports that none remain (0), appending nothing itself;
+   *transcript names that child's reserved transcript file, or NULL
+   when the delegation ran without one.
    Callers drain before the next AI request and whenever the table is
    full, so a delegation is never refused for lack of a slot. */
 int run_task_spawn (ToolCall *call, const char *prompt);
 int run_task_wait (ToolCall **call, char *output, size_t capacity, size_t *output_length,
-                   size_t *dropped_length, int *exit_status, int *timed_out);
+                   size_t *dropped_length, int *exit_status, int *timed_out, const char **transcript);
 int run_task_slots_free (void);
 int run_task_pending (void);
 

@@ -1146,7 +1146,10 @@ load_plugins_from (const char *base, int skip_known)
 
       snprintf (key, sizeof (key), "%s", names[index]);
       for (sorted = index; sorted > 0 && strcmp (names[sorted - 1], key) > 0; sorted--)
-        snprintf (names[sorted], sizeof (names[0]), "%s", names[sorted - 1]);
+        /* memmove, not snprintf: gcc 12 flags the row copy as an
+           overlapping restrict violation even though the rows are
+           distinct, and a full-row move keeps each string intact. */
+        memmove (names[sorted], names[sorted - 1], sizeof (names[0]));
       snprintf (names[sorted], sizeof (names[0]), "%s", key);
     }
 

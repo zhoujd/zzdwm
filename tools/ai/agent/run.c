@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -18,6 +19,7 @@
 #include "def.h"
 #include "landlock.h"
 #include "run.h"
+#include "session.h"
 #include <string.h>
 
 #include "state.h"
@@ -308,13 +310,66 @@ self_executable (void)
   return path[0] != 0 ? path : NULL;
 }
 
+/* Reserve the transcript a fresh delegation writes when a session is
+   active: .ai/tasks/<stem>.t<n>.jsonl under the workspace, <stem> from
+   the session file's name and <n> the first index not already taken.
+   The exclusive create is the reservation itself — concurrent children
+   of one fan-out can never claim the same file — and the empty file is
+   what the child resumes, appending one flushed record per line like
+   any session. scan_sessions only ever sees top-level regular files,
+   so these never surface as --continue or --list targets. Without a
+   session, or when the directory or file cannot be made, the
+   delegation runs unlogged exactly as before and .ai is still never
+   created. The path stays relative because the child's -C lands it on
+   the same root the parent reserved the file in. */
+static void
+reserve_task_transcript (char *path, size_t capacity)
+{
+  const char *target = session_target ();
+  const char *slash;
+  const char *base;
+  char stem[97];
+  size_t stem_length;
+  int attempt;
+
+  path[0] = 0;
+  slash = strrchr (target, '/');
+  base = slash != NULL ? slash + 1 : target;
+  stem_length = strlen (base);
+  if (stem_length > 6 && strcmp (base + stem_length - 6, ".jsonl") == 0)
+    stem_length -= 6;
+  if (stem_length == 0 || stem_length > sizeof (stem) - 1)
+    return;
+  memcpy (stem, base, stem_length);
+  stem[stem_length] = 0;
+  if (mkdir (".ai", 0777) < 0 && errno != EEXIST)
+    return;
+  if (mkdir (".ai/tasks", 0777) < 0 && errno != EEXIST)
+    return;
+  for (attempt = 0; attempt < 1024; attempt++)
+    {
+      int fd;
+
+      snprintf (path, capacity, ".ai/tasks/%s.t%d.jsonl", stem, attempt);
+      fd = open (path, O_WRONLY | O_CREAT | O_EXCL, 0666);
+      if (fd >= 0)
+        {
+          close (fd);
+          return;
+        }
+      if (errno != EEXIST)
+        break;
+    }
+  path[0] = 0;
+}
+
 /* The forked subagent child: a fresh argv for this binary with the
    task prompt as a one-shot run, an empty stdin, and the pipe wired
    to stdout and stderr. Never returns. */
 static void
-spawn_task_child (int pipe_fds[2], const char *self, const char *prompt)
+spawn_task_child (int pipe_fds[2], const char *self, const char *prompt, const char *transcript)
 {
-  char *arguments[9];
+  char *arguments[12];
   int count = 0;
   int null_fd;
 
@@ -334,6 +389,15 @@ spawn_task_child (int pipe_fds[2], const char *self, const char *prompt)
      plugin auto-load applies to them too. */
   if (cli_no_lisp_tools ())
     arguments[count++] = (char *) "--no-lisp-tools";
+  /* The reserved transcript, handed to the child as an explicit
+     --resume target: the child appends its own conversation there, one
+     record per line. parse_resume_flag accepts it because the child
+     carries no session name of its own. */
+  if (transcript != NULL)
+    {
+      arguments[count++] = (char *) "--resume";
+      arguments[count++] = (char *) transcript;
+    }
   arguments[count++] = (char *) "-exec";
   arguments[count++] = (char *) prompt;
   arguments[count] = NULL;
@@ -357,7 +421,8 @@ spawn_task_child (int pipe_fds[2], const char *self, const char *prompt)
 
 /* Subagent delegation: fork and re-exec this binary with the task prompt as
    a one-shot run. The child gets an empty context and the inherited AI_*
-   environment plus AI_SUBAGENT=1 (no task tool, no transcript). Its stdout
+   environment plus AI_SUBAGENT=1 (no task tool, and no transcript of its
+   own unless the parent reserved one under .ai/tasks). Its stdout
    is captured tail-bounded like command output and also streamed live, so
    the human watches the run and — in terminal mode — sees the child's own
    approval prompts, which it reads from /dev/tty. Under the TUI no safe
@@ -385,6 +450,7 @@ typedef struct
   size_t captured;
   size_t dropped;
   char output[CAPTURE_SIZE + 1];
+  char transcript[PATH_MAX]; /* reserved child transcript, empty when unlogged */
 } TaskSlot;
 
 static TaskSlot task_slots[MAX_PARALLEL_TASKS];
@@ -450,6 +516,11 @@ run_task_spawn (ToolCall *call, const char *prompt)
       close (pipe_fds[1]);
       return -1;
     }
+  /* Reserve the transcript before the fork: the child needs the path in
+     its argv, and the slot keeps it for the result's pointer line. */
+  slot->transcript[0] = 0;
+  if (session_target ()[0] != 0)
+    reserve_task_transcript (slot->transcript, sizeof (slot->transcript));
   child = fork ();
   if (child < 0)
     {
@@ -458,7 +529,8 @@ run_task_spawn (ToolCall *call, const char *prompt)
       return -1;
     }
   if (child == 0)
-    spawn_task_child (pipe_fds, self, prompt);
+    spawn_task_child (pipe_fds, self, prompt,
+                      slot->transcript[0] != 0 ? slot->transcript : NULL);
   setpgid (child, child);
   close (pipe_fds[1]);
   if (occupied == 0)
@@ -489,7 +561,7 @@ run_task_spawn (ToolCall *call, const char *prompt)
 
 int
 run_task_wait (ToolCall **call, char *output, size_t capacity, size_t *output_length, size_t *dropped_length,
-               int *exit_status, int *timed_out)
+               int *exit_status, int *timed_out, const char **transcript)
 {
   int index;
 
@@ -498,6 +570,7 @@ run_task_wait (ToolCall **call, char *output, size_t capacity, size_t *output_le
   *dropped_length = 0;
   *exit_status = 0;
   *timed_out = 0;
+  *transcript = NULL;
   for (;;)
     {
       struct pollfd descriptors[MAX_PARALLEL_TASKS];
@@ -547,6 +620,7 @@ run_task_wait (ToolCall **call, char *output, size_t capacity, size_t *output_le
           *dropped_length = chosen->dropped + start;
           *exit_status = task_exit_status (chosen);
           *timed_out = chosen->timed_out;
+          *transcript = chosen->transcript[0] != 0 ? chosen->transcript : NULL;
           chosen->call = NULL;
           chosen->child = 0;
           return 1;

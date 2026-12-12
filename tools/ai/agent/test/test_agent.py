@@ -5734,6 +5734,117 @@ class AgentTests(unittest.TestCase):
         ]
         self.assertEqual(child_records, [])
 
+    def test_task_call_writes_child_transcript(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            result, endpoint = self.run_agent(
+                [
+                    named_tool_response("task", {"prompt": "inspect the tree"}),
+                    tool_response("echo child-ran"),
+                    text_response("child summary"),
+                    text_response("parent wrapped up"),
+                ],
+                full_access=True,
+                exec_prompt="delegate the inspection",
+                cwd=workspace,
+                flags=("-S", "work"),
+                timeout=60,
+            )
+            self.assertEqual(len(endpoint.requests), 4)
+            self.assertIn("parent wrapped up", result.stdout)
+            transcript = os.path.join(workspace, ".ai", "tasks", "work.t0.jsonl")
+            self.assertTrue(os.path.isfile(transcript), "child transcript missing")
+            with open(transcript, encoding="utf-8") as handle:
+                child_body = handle.read()
+            self.assertIn("child summary", child_body)
+            # The parent session keeps the tool result, pointing at the file.
+            parent = os.path.join(self.session_store(workspace), "work.jsonl")
+            self.assertTrue(os.path.isfile(parent))
+            with open(parent, encoding="utf-8") as handle:
+                parent_body = handle.read()
+            self.assertIn("exit status 0", parent_body)
+            self.assertIn(".ai/tasks/work.t0.jsonl", parent_body)
+            self.assertIn("parent wrapped up", parent_body)
+
+    def test_second_task_call_writes_next_transcript(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            result, endpoint = self.run_agent(
+                [
+                    named_tool_response("task", {"prompt": "first look"}),
+                    tool_response("echo first-child"),
+                    text_response("first child done"),
+                    named_tool_response("task", {"prompt": "second look"}),
+                    tool_response("echo second-child"),
+                    text_response("second child done"),
+                    text_response("both delegated"),
+                ],
+                full_access=True,
+                exec_prompt="delegate twice",
+                cwd=workspace,
+                flags=("-S", "work"),
+                timeout=60,
+            )
+            self.assertEqual(len(endpoint.requests), 7)
+            self.assertIn("both delegated", result.stdout)
+            tasks_dir = os.path.join(workspace, ".ai", "tasks")
+            entries = sorted(os.listdir(tasks_dir))
+            self.assertEqual(entries, ["work.t0.jsonl", "work.t1.jsonl"])
+            for name, marker in (
+                ("work.t0.jsonl", "first child done"),
+                ("work.t1.jsonl", "second child done"),
+            ):
+                with open(os.path.join(tasks_dir, name), encoding="utf-8") as handle:
+                    self.assertIn(marker, handle.read())
+
+    def test_task_call_without_session_writes_no_transcript(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            result, endpoint = self.run_agent(
+                [
+                    named_tool_response("task", {"prompt": "peek around"}),
+                    tool_response("echo solo-child"),
+                    text_response("solo done"),
+                    text_response("parent done"),
+                ],
+                full_access=True,
+                exec_prompt="delegate without a session",
+                cwd=workspace,
+                timeout=60,
+            )
+            self.assertEqual(len(endpoint.requests), 4)
+            self.assertIn("parent done", result.stdout)
+            self.assertFalse(os.path.exists(os.path.join(workspace, ".ai")))
+
+    def test_continue_after_delegation_resumes_parent_not_child(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            self.run_agent(
+                [
+                    named_tool_response("task", {"prompt": "inspect the tree"}),
+                    tool_response("echo child-ran"),
+                    text_response("child summary"),
+                    text_response("parent wrapped up"),
+                ],
+                full_access=True,
+                exec_prompt="delegate the inspection",
+                cwd=workspace,
+                flags=("-S", "work"),
+                timeout=60,
+            )
+            result, endpoint = self.run_agent(
+                [text_response("resumed answer")],
+                "follow up\n\n/exit\n\n",
+                cwd=workspace,
+                flags=("--continue",),
+                timeout=60,
+            )
+            self.assertIn("[session] resumed", result.stdout)
+            self.assertIn("work.jsonl", result.stdout)
+            self.assertNotIn("work.t0.jsonl", result.stdout)
+            self.assertIn("resumed answer", result.stdout)
+            # The replayed conversation is the parent's: it carries the
+            # delegation tool result, not the child's private turns.
+            self.assertIn(
+                ".ai/tasks/work.t0.jsonl", json.dumps(endpoint.requests[0])
+            )
+
     def test_tui_model_and_attachment_are_forwarded(self):
         if shutil.which("tmux") is None:
             self.skipTest("tmux is required for TUI option forwarding")

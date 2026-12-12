@@ -1184,21 +1184,31 @@ drain_task_slots (char *steer)
   while (run_task_pending () > 0)
     {
       ToolCall *call = NULL;
+      const char *transcript = NULL;
       size_t output_length = 0;
       size_t dropped_length = 0;
       int status = 0;
       int timed_out = 0;
       char result[MAX_LINE];
+      /* Just "\nTranscript: " plus one MAX_PATH path, so the combined
+         result provably fits MAX_LINE. */
+      char transcript_note[MAX_PATH + 16];
 
       if (run_task_wait (&call, output, CAPTURE_SIZE, &output_length, &dropped_length, &status,
-                         &timed_out)
+                         &timed_out, &transcript)
           != 1)
         break;
+      /* A reserved transcript is the pointer that keeps the delegation's
+         full run findable after this bounded output tail. */
+      transcript_note[0] = 0;
+      if (transcript != NULL)
+        snprintf (transcript_note, sizeof (transcript_note), "\nTranscript: %s", transcript);
       if (timed_out)
-        snprintf (result, sizeof (result), "Subagent timed out after %d seconds. Output tail:",
-                  command_timeout);
+        snprintf (result, sizeof (result), "Subagent timed out after %d seconds.%s\nOutput tail:",
+                  command_timeout, transcript_note);
       else
-        snprintf (result, sizeof (result), "Subagent finished, exit status %d. Output tail:", status);
+        snprintf (result, sizeof (result), "Subagent finished, exit status %d.%s\nOutput tail:",
+                  status, transcript_note);
       if (append_bounded_output (call, result, output, output_length, dropped_length) < 0)
         return -1;
       drained++;

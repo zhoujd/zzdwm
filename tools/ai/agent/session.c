@@ -462,12 +462,17 @@ session_open (const char *mode)
 {
   int needs_separator = 0;
 
-  /* A subagent's transcript is the task tool result in the parent's
-     session; a second writer appending to the same file is corruption
-     risk for no benefit. */
-  if (session_file != NULL || session_save_failed || session_subagent)
+  /* A subagent normally writes nothing: its transcript is the task tool
+     result in the parent's session, and a second writer appending to
+     the same file is corruption risk for no benefit — so a store
+     target stays unwritten. The one exception is an explicit --resume
+     path, which is how a delegated child is handed its own transcript
+     file, one no other writer touches. */
+  if (session_file != NULL || session_save_failed)
     return;
   if (session_path[0] == 0)
+    return;
+  if (session_subagent && session_path_is_store)
     return;
   if (session_path_is_store)
     ensure_store_directories ();
