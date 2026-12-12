@@ -214,17 +214,17 @@ Shipped (2026-11-23), all three, in the proposed build order:
   re-exec with its own empty context (`AI_SUBAGENT=1`), depth 1, live
   streamed output tail-bounded into the tool result, `/dev/tty`
   approval routing on a terminal, `--no-shell` children under the TUI,
-  no child transcripts.
+  no child transcripts until add-child-transcripts.md shipped them.
 
-Left on the table from the subagent sketch, both now proposed:
-add-parallel-tasks.md (several `task` calls in one model response run
-concurrently in a fixed-width table drained at the end of
+From the subagent sketch, both deferred follow-ups have shipped:
+add-parallel-tasks.md (done) — several `task` calls in one model
+response run concurrently in a fixed-width table drained at the end of
 process_tool_calls, results appended in call order, the depth-1 guard
-unchanged) and add-child-transcripts.md (with a session active each
-task child writes its own
-`~/.ai/projects/<slug>/<stem>.t<n>.jsonl` through the external
-`--resume` path; without a session nothing changes and no store
-directory is created).
+unchanged; and add-child-transcripts.md (done) — with a session active
+each task child writes its own `.ai/tasks/<stem>.t<n>.jsonl` through
+the external `--resume` path, the tool result gains a `Transcript:`
+pointer line, and `--continue` never picks a child file; without a
+session nothing changes and no store directory is created.
 
 Considered and set aside: workspace checkpoints with `/undo` (git
 already covers every repo this agent works in), an internal fetch tool
