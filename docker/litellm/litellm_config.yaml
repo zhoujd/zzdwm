@@ -1,0 +1,26 @@
+model_list:
+  # Local Ollama model
+  - model_name: qwen-coder
+    litellm_params:
+      model: ollama_chat/qwen2.5-coder:7b
+      api_base: http://127.0.0.1:11434
+
+  # Local vLLM model
+  - model_name: qwen-vllm
+    litellm_params:
+      model: hosted_vllm/Qwen/Qwen2.5-Coder-7B-Instruct
+      api_base: http://127.0.0
+
+  # Google Gemini cloud model
+  - model_name: gemini-flash
+    litellm_params:
+      model: gemini/gemini-2.5-flash
+      api_key: os.environ/GEMINI_API_KEY
+
+router_settings:
+  num_retries: 2
+  fallbacks:
+    - {"gemini-flash": ["qwen-coder"]} # Fall back to local Ollama if cloud fails
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
