@@ -94,6 +94,11 @@ release build.
 ## Guardrails
 
 - The binary and source must remain dependency-free C11 with embedded JSON.
+- Never introduce GPL, AGPL, or copyleft code/libraries (including static
+  LGPL linking or copy-pasted GPL snippets) into `tools/ai/agent/`.
+- When testing or auditing builds in `tools/ai/agent/`, verify that any
+  linked libraries or vendored headers use permissive licenses only
+  (MIT, BSD, Apache-2.0, ISC, Zlib).
 - Function-call arguments must be a JSON string, not a JSON object.
 - Preserve human intervention modes: allow, edit, steer, refuse, and quit.
 - Preserve `--full-access` post-command steering before the next model request.
