@@ -1,17 +1,21 @@
 model_list:
-  # Local Ollama model
+  # Local Ollama engine, native port
   - model_name: qwen-coder
     litellm_params:
       model: ollama_chat/qwen2.5-coder:7b
       api_base: http://127.0.0.1:11434
 
-  # Local vLLM model
+  # Local vLLM engine: the house vllm compose maps 8000 onto host 11434
+  # ("Ollama's old port"), so the engines alternate there — run one at
+  # a time. vLLM here serves tokenless; the key is the house placeholder
+  # it ignores.
   - model_name: qwen-vllm
     litellm_params:
       model: hosted_vllm/Qwen/Qwen2.5-Coder-7B-Instruct
-      api_base: http://127.0.0
+      api_base: http://127.0.0.1:11434/v1
+      api_key: vllm-not-needed
 
-  # Google Gemini cloud model
+  # Cloud model; the key comes from the shell environment, never a file
   - model_name: gemini-flash
     litellm_params:
       model: gemini/gemini-2.5-flash
@@ -20,7 +24,7 @@ model_list:
 router_settings:
   num_retries: 2
   fallbacks:
-    - {"gemini-flash": ["qwen-coder"]} # Fall back to local Ollama if cloud fails
+    - {"gemini-flash": ["qwen-coder"]} # cloud fails -> local engine
 
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
