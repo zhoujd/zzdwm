@@ -7,6 +7,7 @@ import select
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -2067,6 +2068,44 @@ class AgentTests(unittest.TestCase):
         # line, and the closing marker follows it with nothing interleaved.
         self.assertIn(b"\r\33[1A\33[M\r\nerror: receive response: Protocol error\r\n", output)
         self.assertIn(b"Protocol error\r\n[AI request inactive]", output)
+
+    def test_tty_reconnect_heartbeat_names_a_down_network(self):
+        # A refused endpoint is the network being down, not the model
+        # thinking: the heartbeat names the wait a reconnect for as long
+        # as the backoff runs, and so does every retry notice.
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{port}/v1",
+                "AI_TIMEOUT_SECONDS": "30",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "NO_COLOR": "1",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        os.close(slave)
+
+        register_pty_cleanup(self, process, master)
+
+        output = b""
+        output += read_until(master, b"[You]: ", 10)
+        os.write(master, b"hello\r")
+        output += read_until(master, b"[reconnecting... 3s]", 10)
+        output += read_until(master, b"[AI request inactive]", 30)
+        os.write(master, b"/exit\r")
+        output += read_until(master, b"[bye]", 5)
+        self.assertIn(b"[reconnecting... 3s]", output)
+        self.assertNotIn(b"[waiting for the model", output)
+        self.assertGreaterEqual(output.count(b"[reconnecting in"), 2)
+        self.assertIn(b"error: connect", output)
 
     def test_tty_steering_notice_not_glued_to_cut_off_response(self):
         # A stream that dies mid-answer leaves the last response row
@@ -5265,9 +5304,63 @@ class AgentTests(unittest.TestCase):
         )
         self.assertEqual(process.returncode, 1)
         combined = process.stdout + process.stderr
-        self.assertIn("[retrying in 1s (attempt 2/5)]", combined)
-        self.assertIn("[retrying in 8s (attempt 5/5)]", combined)
+        # A refused connection is the network being down, so the retry
+        # notice names it a reconnect, not a server-side retry.
+        self.assertIn("[reconnecting in 1s (attempt 2/5)]", combined)
+        self.assertIn("[reconnecting in 8s (attempt 5/5)]", combined)
+        self.assertNotIn("[retrying", combined)
         self.assertIn("connect", combined)
+
+    def test_reset_connection_reconnects_and_reports_reconnected(self):
+        # A connection reset mid-request retries as a network reconnect,
+        # and once a connection lands again the backend tells the TUI so:
+        # [AI reconnected] is the marker its border keys the wait wording
+        # back on. Run under --ui to observe the marker the plain modes
+        # do not print.
+        class ResetFirstRequest(Endpoint):
+            def __init__(self, responses):
+                super().__init__(responses)
+                self.resets = 1
+
+            def handle(self, client):
+                if self.resets > 0:
+                    self.resets -= 1
+                    # A zero-second linger closes with RST, so the client
+                    # meets ECONNRESET mid-request instead of a clean
+                    # end-of-stream.
+                    client.setsockopt(
+                        socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                    )
+                    client.close()
+                    return
+                super().handle(client)
+
+        endpoint = ResetFirstRequest([text_response("recovered")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        result = subprocess.run(
+            [EXECUTABLE, "--ui"],
+            input="go\n\n/exit\n\n",
+            text=True,
+            capture_output=True,
+            timeout=30,
+            cwd=scratch.name,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "10",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+                "HOME": self.scratch_home(),
+            },
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("[reconnecting in 1s (attempt 2/5)]", result.stdout)
+        self.assertIn("[AI reconnected]", result.stdout)
+        self.assertNotIn("[retrying", result.stdout)
+        self.assertIn("recovered", result.stdout)
+        self.assertEqual(len(endpoint.requests), 1)
 
     def test_context_compaction_keeps_a_user_message(self):
         # MAX_MESSAGES forces a fold while the single user prompt is still
@@ -9343,6 +9436,66 @@ class AgentTests(unittest.TestCase):
                 break
             time.sleep(0.2)
         self.assertIn("AI is working (2s)", output)
+
+    def test_tui_reconnect_border_names_a_down_network(self):
+        # While the endpoint is down the border's wait is a reconnect, not
+        # the model working, and the wording returns once the retries
+        # exhaust and the request ends.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI reconnect status")
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        server = f"ai-tui-reconnect-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{port}/v1",
+                "AI_TIMEOUT_SECONDS": "10",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-s", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        time.sleep(0.3)
+        subprocess.run(
+            ["tmux", "send-keys", "-t", server, "hello", "Enter"], check=True, timeout=5
+        )
+        deadline = time.monotonic() + 8
+        output = ""
+        while time.monotonic() < deadline:
+            output = self.capture_tui(server)
+            if "[reconnecting in 1s (attempt 2/5)]" in output:
+                break
+            time.sleep(0.2)
+        # The notice drives the border: once the pane shows the reconnect
+        # notice, the border names the wait a reconnect, not the model.
+        self.assertIn("[reconnecting in 1s (attempt 2/5)]", output)
+        self.assertIn("AI is reconnecting", output)
+        self.assertNotIn("AI is working", output)
+        # The retries exhaust, [AI request inactive] lands, and the border
+        # drops the reconnect naming with it.
+        deadline = time.monotonic() + 30
+        cleared = ""
+        while time.monotonic() < deadline:
+            cleared = self.capture_tui(server)
+            if "AI is reconnecting" not in cleared:
+                break
+            time.sleep(0.2)
+        self.assertNotIn("AI is reconnecting", cleared)
+        self.assertIn("error: connect", cleared)
 
     def test_tui_jobs_border_counts_while_idle(self):
         # The [jobs] line names the elapsed only as of its printing, and

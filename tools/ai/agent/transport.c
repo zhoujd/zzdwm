@@ -71,6 +71,15 @@ static int live_input_show_prompt;
    above it, and only the wait loop knows when that row math is safe.
    Stream printing is deferred to the wait loop's tick and final flushes. */
 static int wait_loop_owns_output;
+/* Set while a network-level failure — a refused, reset, or unreachable
+   endpoint, or a resolver hiccup — has the request inside its retry
+   backoff, and cleared once a connection is established again. While it
+   holds, the wait loop's heartbeat and the TUI's border status name the
+   wait "reconnecting" instead of "waiting for the model": the model is
+   not the thing being waited on. Server-side retries (429, 5xx, an
+   empty stream) leave it clear. Plain int like wait_loop_owns_output:
+   written by the worker, read by the wait loop. */
+static int network_reconnecting;
 
 
 /* Like parse_positive_integer, but 0 is accepted and means unlimited. */
@@ -1227,8 +1236,21 @@ transport_post_endpoint_once (const char *request, size_t request_length, const 
           return -EXIT_TIMEOUT;
         }
       if (resolve_transient || transient_network_error (errno))
-        *transient = 1;
+        {
+          *transient = 1;
+          network_reconnecting = 1;
+        }
       return -1;
+    }
+  if (network_reconnecting)
+    {
+      /* The reconnect landed, so the wait goes back to naming the model.
+         The TUI drives its border from printed markers, so it needs the
+         transition spelled out; every other mode's heartbeat picks the
+         plain wording up on its next tick. */
+      network_reconnecting = 0;
+      if (ui_mode)
+        print_formatted ("[AI reconnected]\n");
     }
   if (write_all (socket_fd, headers, (size_t)header_length) < 0 || write_all (socket_fd, request, request_length) < 0)
     {
@@ -1240,7 +1262,10 @@ transport_post_endpoint_once (const char *request, size_t request_length, const 
           return -EXIT_TIMEOUT;
         }
       if (transient_network_error (errno))
-        *transient = 1;
+        {
+          *transient = 1;
+          network_reconnecting = 1;
+        }
       return -1;
     }
   receive_status = receive_response (socket_fd, response_storage, MAX_RESPONSE, &response_length, &body,
@@ -1286,7 +1311,13 @@ transport_post_endpoint_once (const char *request, size_t request_length, const 
       if (receive_status == -3)
         agent_exit_status = EXIT_TIMEOUT;
       else if (retryable)
-        *transient = 1;
+        {
+          *transient = 1;
+          /* An empty or truncated stream (EPROTO) is a server-side flake:
+             only a transport-level error means the network went away. */
+          if (transient_network_error (receive_error))
+            network_reconnecting = 1;
+        }
       /* Never replay a request whose output is already on screen. */
       if (stream_printed_content)
         *transient = 0;
@@ -1358,17 +1389,22 @@ call_endpoint (const char **response_body, char *response_storage)
              input: this notice joins it there, later-showing over the
              heartbeat until the next heartbeat or the row's erase.
              Everything else (fallback synchronous call, TUI backend)
-             prints directly as its own transcript line. */
+             prints directly as its own transcript line. A network-level
+             failure says "reconnecting": the TUI keys its border status
+             off that word, and the plain heartbeats say it too. */
           char notice[64];
 
-          snprintf (notice, sizeof (notice), "[retrying in %ds (attempt %d/%d)] ", delay, attempt + 1,
+          snprintf (notice, sizeof (notice), "%s in %ds (attempt %d/%d)] ",
+                    network_reconnecting ? "[reconnecting" : "[retrying", delay, attempt + 1,
                     MAX_HTTP_ATTEMPTS);
           output_defer_status (notice);
         }
       else
         {
           print_line_break ();
-          print_formatted ("[retrying in %ds (attempt %d/%d)]\n", delay, attempt + 1, MAX_HTTP_ATTEMPTS);
+          print_formatted ("%s in %ds (attempt %d/%d)]\n",
+                           network_reconnecting ? "[reconnecting" : "[retrying", delay, attempt + 1,
+                           MAX_HTTP_ATTEMPTS);
         }
       if (sleep_slices (delay) < 0)
         return result;
@@ -1439,6 +1475,10 @@ run_endpoint_wait (const char *raw_body, size_t raw_length, const char **respons
   void *thread_result;
 
   memset (&wait, 0, sizeof (wait));
+  /* A cancelled request can leave the reconnect flag set mid-backoff;
+     the next request starts from a clean slate (its own first connect
+     decides again), and the reset happens before the worker exists. */
+  network_reconnecting = 0;
   wait.request.response_storage = response_storage;
   wait.request.raw_body = raw_body;
   wait.request.raw_length = raw_length;
@@ -1510,8 +1550,13 @@ run_endpoint_wait (const char *raw_body, size_t raw_length, const char **respons
               {
                 /* The heartbeat hook owns the placement: a dedicated row
                    above the live steering input on a terminal, in place
-                   otherwise. */
-                snprintf (heartbeat, sizeof (heartbeat), "[waiting for the model... %lds] ", waited);
+                   otherwise. While the worker is between attempts after a
+                   network-level failure, the wait is a reconnect, not the
+                   model thinking. */
+                if (network_reconnecting)
+                  snprintf (heartbeat, sizeof (heartbeat), "[reconnecting... %lds] ", waited);
+                else
+                  snprintf (heartbeat, sizeof (heartbeat), "[waiting for the model... %lds] ", waited);
                 live_input_heartbeat (heartbeat);
                 fflush (stdout);
                 heartbeat_shown = waited;

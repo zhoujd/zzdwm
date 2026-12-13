@@ -308,7 +308,11 @@ notice, and the reason line surfaces once if every attempt fails. Other
 4xx responses are never retried —
 a retry cannot fix a protocol or request error — and a failed attempt mutates
 nothing, so the conversation stays intact. Each retry prints
-`[retrying in Ns (attempt N/5)]` so the stall stays visible. A stream whose
+`[retrying in Ns (attempt N/5)]` so the stall stays visible — `[reconnecting
+in Ns (attempt N/5)]` when the failure is the network itself, and while the
+endpoint stays down the wait heartbeat says `[reconnecting... Ns]` (the
+TUI border: `AI is reconnecting (Ns)`) instead of waiting on the model,
+flipping back once a connection lands. A stream whose
 tokens already reached the screen is never replayed: once any output is
 visible, the attempt is final.
 

@@ -77,6 +77,11 @@ static WINDOW *input_window;
 static int live_steering_active;
 static int ai_request_active;
 static time_t ai_request_started;
+/* The backend's network-retry notice ([reconnecting ...) raises this and
+   [AI reconnected] — or the request's own end — lowers it, so while the
+   endpoint itself is down the border names the wait "reconnecting": the
+   model is not the thing being waited on. */
+static int ai_reconnecting;
 /* The second of the first F1 or Ctrl+C; 0 while no pair is pending. It
    drives both the quit window and the hint the input title shows meanwhile. */
 static time_t quit_press_time;
@@ -627,11 +632,13 @@ working_wait (void)
 
 /* The working status with the elapsed wait folded in: the reasoning phase
    of a stream emits deltas the scanner discards, so "how long has it been
-   quiet" is the one fact the border can surface. */
+   quiet" is the one fact the border can surface. A reconnecting wait says
+   so: the endpoint, not the model, holds it up. */
 static const char *
 working_status (char *buffer, size_t capacity)
 {
-  snprintf (buffer, capacity, " AI is working (%lds) ", working_wait ());
+  snprintf (buffer, capacity, ai_reconnecting ? " AI is reconnecting (%lds) " : " AI is working (%lds) ",
+            working_wait ());
   return buffer;
 }
 
@@ -678,7 +685,9 @@ draw_pane_status (PaneId pane_id, WINDOW *border, int height, int width)
       /* Every TUI request opens live steering alongside it, so while F2
          maximizes the thoughts pane the wait the hidden commands border
          carried joins the steering notice on this one border. */
-      snprintf (composed, sizeof (composed), " Live steering - AI is working (%lds) ",
+      snprintf (composed, sizeof (composed),
+                ai_reconnecting ? " Live steering - AI is reconnecting (%lds) "
+                                : " Live steering - AI is working (%lds) ",
                 working_wait ());
       status = composed;
     }
@@ -818,6 +827,18 @@ set_pane_status (PaneId pane_id, int active)
   /* A request transition redraws whichever border carries the fact: the
      commands one, or the thoughts one while F2 hides it. */
   redraw_pane_border (pane_id == PANE_COMMANDS ? status_border_pane () : pane_id);
+}
+
+/* The reconnect flag rides the same border the working wait does, and a
+   transition redraws it so the wording flips without waiting for the
+   aging tick. */
+static void
+set_reconnecting_status (int active)
+{
+  if (ai_reconnecting == active)
+    return;
+  ai_reconnecting = active;
+  redraw_pane_border (status_border_pane ());
 }
 
 /* The [jobs] marker only feeds the status line; the pane keeps silent. */
@@ -1248,8 +1269,27 @@ display_agent_line (const char *line)
   if (strcmp (line, "[AI request inactive]") == 0)
     {
       state_capture = 0;
+      /* The request's end lowers the reconnect flag too: a final network
+         failure never prints [AI reconnected], and neither does an
+         interrupt mid-backoff. */
+      set_reconnecting_status (0);
       set_pane_status (PANE_COMMANDS, 0);
       return;
+    }
+  if (strcmp (line, "[AI reconnected]") == 0)
+    {
+      state_capture = 0;
+      set_reconnecting_status (0);
+      return;
+    }
+  if (strncmp (line, "[reconnecting", 13) == 0)
+    {
+      /* The backend's network-retry notice: the border's wait naming
+         flips to reconnecting until the connection lands or the request
+         ends, while the notice line itself stays a thoughts row. */
+      state_capture = 0;
+      output_mode = PANE_THOUGHTS;
+      set_reconnecting_status (1);
     }
   if (strcmp (line, "[live steering active]") == 0)
     {
