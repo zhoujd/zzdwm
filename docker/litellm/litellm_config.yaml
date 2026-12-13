@@ -22,14 +22,15 @@ model_list:
       api_key: os.environ/GEMINI_API_KEY
 
   # The lab endpoint the ai agent itself defaults to (AI_MODEL=glm-5.3
-  # in ~/.ai/config): same shared key from the environment, never a
-  # committed value — unset means 401 per call, which the fallback
-  # below catches.
+  # in ~/.ai/config), reached through the ai-proxy on loopback
+  # (docker/proxy/ai-proxy): the proxy owns the shared key and the
+  # upstream address — both stay out of this file. Requires the
+  # ai-proxy stack to be up; its failure falls back to the local engine.
   - model_name: glm-5.3
     litellm_params:
       model: openai/glm-5.3
-      api_base: http://10.11.70.11:8090/v1
-      api_key: os.environ/AI_API_KEY
+      api_base: http://127.0.0.1:8090/v1
+      api_key: "none" # any placeholder: the proxy replaces the header
 
 router_settings:
   num_retries: 2
