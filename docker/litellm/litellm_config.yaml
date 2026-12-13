@@ -21,10 +21,21 @@ model_list:
       model: gemini/gemini-2.5-flash
       api_key: os.environ/GEMINI_API_KEY
 
+  # The lab endpoint the ai agent itself defaults to (AI_MODEL=glm-5.3
+  # in ~/.ai/config): same shared key from the environment, never a
+  # committed value — unset means 401 per call, which the fallback
+  # below catches.
+  - model_name: glm-5.3
+    litellm_params:
+      model: openai/glm-5.3
+      api_base: http://10.11.70.11:8090/v1
+      api_key: os.environ/AI_API_KEY
+
 router_settings:
   num_retries: 2
   fallbacks:
     - {"gemini-flash": ["qwen-coder"]} # cloud fails -> local engine
+    - {"glm-5.3": ["qwen-coder"]}      # lab endpoint fails -> local
 
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
