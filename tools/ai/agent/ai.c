@@ -2121,7 +2121,7 @@ print_startup_banner (void)
   if (full_access)
     print_formatted ("Full access: commands run immediately; steering is offered after each one.\n");
   else
-    print_formatted ("Every command is shown for allow/edit/steer/force/refuse before execution.\n");
+    print_formatted ("Every command is shown for allow/edit/steer/trust/force/refuse before execution.\n");
   /* Only when --quiet asked for it, so the default banner keeps its
      height; in the TUI this one line is the visible proof the flag
      reached the backend. */
