@@ -76,10 +76,15 @@ Conventions:
 ## Review and steering
 
 1. Gate the work yourself: `./tools/ai/agent/build.sh -p` (the musl
-   -Werror gate catches what local gcc does not), `python3
-   tools/ai/agent/test/test_lisp.py`, and read the suite evidence in
-   the job logs under `~/.ai/jobs/` — the OK line, not the exit code
-   alone.
+   -Werror gate catches what local gcc does not), `make -C
+   tools/ai/agent test-ai`, and `python3
+   tools/ai/agent/test/lint_pins.py` — the supervisor owns what the
+   agent's `make test` does not cover: the search-plugin e2e suite,
+   and the anchor lint on the final tree, since Status and roadmap
+   edits land after the agent's own suite ran. Read the suite evidence
+   in the job logs under `~/.ai/jobs/` — the OK line, not the exit
+   code alone; test_lisp.py is the agent's, evidenced there, not
+   re-run here.
 2. Review the full diff. Design decisions the agent made (behavior
    widenings, accepted residuals) belong in the brief; an unstated one
    is a review finding, not necessarily a code bug.
@@ -99,7 +104,9 @@ Conventions:
 ## Landing
 
 1. Move the brief to the Done paragraph of
-   `tools/ai/agent/TODO/roadmap.md`, matching the entry style there.
+   `tools/ai/agent/TODO/roadmap.md`, matching the entry style there,
+   then re-run `python3 tools/ai/agent/test/lint_pins.py` — the Done
+   paragraph is the last anchor change — before committing.
 2. Commit the sources with the `AI: ` subject prefix, no attribution
    lines. Then publish following the ai-agent-test skill: rerun
    `build.sh -p` after the source commit so `version.h` stamps it,
