@@ -7444,7 +7444,17 @@ class AgentTests(unittest.TestCase):
             self.assertTrue(applied, f"patch result not shown in TUI:\n{output}")
             with open(target) as handle:
                 self.assertEqual(handle.read(), "after\n")
-            self.assertEqual(len(endpoint.requests), 2)
+            # The follow-up request carrying the tool result races the
+            # "patch applied" rendering under load, so poll for it.
+            deadline = time.monotonic() + 8
+            count = 0
+            while time.monotonic() < deadline:
+                with endpoint.lock:
+                    count = len(endpoint.requests)
+                if count >= 2:
+                    break
+                time.sleep(0.2)
+            self.assertEqual(count, 2)
 
     def test_tui_multiline_banner_matches_input_keys(self):
         if shutil.which("tmux") is None:
