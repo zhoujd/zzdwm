@@ -5,10 +5,12 @@ BasedOnStyle: GNU
 
 # Strict GNU Constraints
 ColumnLimit: 79
+SortIncludes: false
+IndentPPDirectives: None
 
 # White Space & Line Endings
 UseTab: Never
-LineEnding: LF
+UseCRLF: false
 TabWidth: 8
 IndentWidth: 2
 ContinuationIndentWidth: 4
