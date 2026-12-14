@@ -2,7 +2,9 @@
   "permissions": {
     "blockReadsOutsideWorkingDirectories": false,
     "additionalDirectories": [
-      "/tmp"
+      "/tmp",
+      "~/.ai",
+      "~/.mel.d"
     ],
     "allow": [
       "Bash",
