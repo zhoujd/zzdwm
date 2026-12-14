@@ -12,15 +12,17 @@ runs where a question would only hang.
 
 ## Goal
 
-- The system prompt already orders the model to "Stop and ask the human
-  before using sudo, modifying system paths (/etc, /usr, /var),
-  restarting services, or performing any destructive, ambiguous, or
-  out-of-scope action" (prompt.c:39-40) — but no mechanism exists to
+- The system prompt already orders the model to "Stop and ask before
+  using sudo, modifying /etc, /usr, or /var, restarting services, or
+  taking destructive, ambiguous, or out-of-scope actions"
+  (prompt.c:61-63, mechanism-neutral by design since the 2026-12-14
+  prompt restructure) — but no mechanism exists to
   ask mid-run. The only channel is ending the turn with a question in
   prose, answered at the next [You] prompt a round later; interactive
   mode buries it under streamed tool output, and one-shot mode forbids
-  it outright (prompt.c:43-49): "no follow-up answer will arrive. Do
-  not end with questions". So exactly the runs where a wrong guess
+  it outright (prompt.c:70-77): "no follow-up answer will arrive" and
+  "Do not end with questions or requests for confirmation". So exactly
+  the runs where a wrong guess
   costs most — a supervised `--full-access -e` run about to delete or
   rewrite — are the runs told to guess.
 - The machinery for a mid-run human question already exists and is
@@ -121,11 +123,17 @@ runs where a question would only hang.
   the answer are separate turns of the same human, and the shared
   reader keeps their order the way it already orders approval answers
   against live steering.
-- prompt.c: the "Stop and ask the human" sentence (prompt.c:39-40)
-  gains its mechanism — ask through ask_user — and ONE_SHOT_PROMPT
-  (prompt.c:43-49) gains the carve-out: ask_user is the one sanctioned
-  mid-run question channel, failing safe when no human is reachable;
-  "Do not end with questions" stands for the final response.
+- prompt.c: the base strings stay mechanism-neutral and tool-name-free
+  (settled with the maintainer, 2026-12-14): two appended addenda —
+  ASK_ADDENDUM after the system prompt and ONE_SHOT_ASK_ADDENDUM after
+  ONE_SHOT_PROMPT — are concatenated at the request-assembly call site
+  (ai.c:312-315) only when the tool is registered, so "no prompt
+  sentence names a tool the run does not carry" holds by construction.
+  The addenda carry the mechanism (ask through ask_user) and the
+  carve-out: ask_user is the one sanctioned mid-run question channel,
+  failing safe when no human is reachable; "Do not end with questions"
+  stands for the final response (prompt.c:70-77, itself restructured
+  into the sectioned bullet form on 2026-12-14).
 
 ## Residuals, deliberately left
 
@@ -141,7 +149,7 @@ runs where a question would only hang.
   show a folded answer getting lost the remedy is task notes, not a
   new ledger.
 - The near-duplicate task_state discipline — the description's "3+
-  files" against prompt.c:37-39's "4+ steps" — is accepted: two tools
+  files" against prompt.c:57-59's "4+ steps" — is accepted: two tools
   teaching adjacent disciplines, the ask_user one framing task_state
   as the alternative to asking.
 

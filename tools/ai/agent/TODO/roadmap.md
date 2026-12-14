@@ -227,6 +227,23 @@ endpoint timeout cut the first run mid-suite — and steered through
 --continue for the pane routing, the cap tests, the pin, and the
 README).
 
+Shipped (2026-12-14) as a direct maintainer edit ahead of
+add-ask-user.md: the system prompt restructured from one run-on
+string into four markdown sections — Workflow, Files & Patching,
+Shell/Jobs & Delegation, State/Safety & Output — one rule per
+bullet so clause-level rules stop living mid-sentence, the wording
+maintainer-supplied verbatim; every load-bearing rule survived the
+compression and one rule gained — a failed apply_patch match
+re-reads the target region with read_file instead of guessing; the
+safety bullet is now mechanism-neutral ("Stop and ask before using
+sudo...", prompt.c:61-63), so the planned ask_user addenda append
+under tool presence and no base sentence names a tool the run does
+not carry; no test pins the prompt text so the suite gate ran
+unchanged, and add-ask-user.md's anchors were refreshed to the
+post-restructure tree (prompt.c:57-59, 61-63, 70-77); ONE_SHOT_PROMPT
+followed into the same shape — a "# One-shot mode" header and four
+bullets preserving every clause of the old run-on notice.
+
 ## Tier 2 — bigger bets
 
 Shipped (2026-11-23), all three, in the proposed build order:
