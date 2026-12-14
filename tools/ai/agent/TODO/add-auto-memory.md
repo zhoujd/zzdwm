@@ -1,9 +1,16 @@
 # Add Auto Memory
 
-Status: open — design settled 2026-12-12. Write side: a model-driven
-`memory` tool (chosen over human-only `/memory` curation and over
-review-gated writes). Read side: index injection plus a `read_file`
-exemption for the memory directory — no retrieval heuristics in C.
+Status: done — 2026-12-12. Landed in full: memory.c/memory.h
+(load/save/delete/index over ~/.ai/projects/<slug>/memory/, mkdir -p
+semantics on store create), Makefile wiring, a `memory` tool
+(save/delete/list), a read_file memory exemption, a `/memory`
+command, and a system-prompt guardrail against printing the store's
+absolute path. memory_load runs at the top of conversation_reset
+(post-chdir, so entries are workspace-keyed under `-C`) and is
+idempotent via a load-once guard, so `/new` keeps in-memory entries
+while memory_save persists them durably. Verified end-to-end: 9/9
+memory tests, full `make test` green (361/361 + 36/36). Memory tests
+run with cwd=workspace so the session slug matches the workspace.
 
 ## Goal
 

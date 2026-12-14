@@ -46,6 +46,7 @@ typedef enum
   TOOL_STOP_JOB,
   TOOL_TASK,
   TOOL_LISP,
+  TOOL_MEMORY,
 } ToolKind;
 
 typedef struct

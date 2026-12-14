@@ -20,6 +20,7 @@
 #include "tasks.h"
 #include "toolcall.h"
 #include "landlock.h"
+#include "memory.h"
 #include "config.h"
 #include "util.h"
 #include "json.h"
@@ -282,16 +283,43 @@ add_workspace_message (void)
   return msg_add_text ("system", content, 1);
 }
 
+/* The saved-memory listing rides as a system message right after the
+   skills, so every conversation, fresh or resumed, starts knowing which
+   durable facts exist and where their bodies live. */
+static int
+add_memory_message (void)
+{
+  const char *directory = memory_directory ();
+  const char *listing = memory_listing ();
+  char content[MEMORY_LISTING_SIZE + PATH_MAX + 256];
+
+  if (listing[0] == 0 || directory == NULL)
+    return 0;
+  snprintf (content, sizeof (content),
+            "Durable memory for this workspace lives in %s. One fact per line, as - [name](name.md) - "
+            "description:\n%s\nRead a fact's full body with read_file on <name>.md inside that directory; "
+            "it is the only path outside the workspace read_file opens. The memory tool saves and deletes "
+            "these facts.",
+            directory, listing);
+  return msg_add_text ("system", content, 1);
+}
+
 static void
 conversation_reset (void)
 {
+  /* One durable-memory scan per process: the injected listing, /memory,
+     and the tool all read this cache, and a fresh process rescans.  Called
+     after enter_workspace, so the store is keyed to the workspace root
+     rather than the directory the process started in. */
+  memory_load ();
   msg_clear ();
   patches_applied = 0;
   if (msg_add_text ("system", prompt_system (), 1) < 0 || add_workspace_message () < 0
       /* One-shot runs and the task-tool children they spawn learn the mode
          here; interactive conversations never do. */
       || (one_shot && msg_add_text ("system", prompt_one_shot (), 1) < 0)
-      || add_skills_message () < 0)
+      || add_skills_message () < 0
+      || add_memory_message () < 0)
     {
       print_formatted ("error: unable to initialize conversation\n");
       exit (1);
@@ -575,6 +603,28 @@ build_request (char *request, size_t capacity, size_t *length)
                                         "\"id\":{\"type\":\"integer\",\"description\":"
                                         "\"Job id returned by start_job.\"}},"
                                         "\"required\":[\"id\"]}}}")
+      < 0)
+    return -1;
+  /* Durable memory stays visible in every run, subagents included: the
+     store is per-workspace, not per-conversation. */
+  if (buffer_append_string (&buffer, ",{\"type\":\"function\",\"function\":{"
+                                        "\"name\":\"memory\",\"description\":"
+                                        "\"Save or delete one durable memory fact for this workspace. "
+                                        "action save takes name (kebab-case, at most 64 bytes), "
+                                        "description (at most 512 bytes), and content (at most 8192 "
+                                        "bytes); action delete takes name. Save durable facts the "
+                                        "workspace will need across conversations, never credentials, "
+                                        "keys, or verbatim output.\","
+                                        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+                                        "\"action\":{\"type\":\"string\",\"description\":"
+                                        "\"save or delete\"},"
+                                        "\"name\":{\"type\":\"string\",\"description\":"
+                                        "\"Kebab-case fact name.\"},"
+                                        "\"description\":{\"type\":\"string\",\"description\":"
+                                        "\"One line naming what the fact covers.\"},"
+                                        "\"content\":{\"type\":\"string\",\"description\":"
+                                        "\"The full fact body, at most 8192 bytes.\"}},"
+                                        "\"required\":[\"action\",\"name\"]}}}")
       < 0)
     return -1;
   /* Delegation never nests: subagents do not see the task tool. */
@@ -1459,6 +1509,25 @@ handle_lisp_tool (ToolCall *call, const char *scope_root, char *steer)
   return 0;
 }
 
+/* A memory call applies its raw arguments directly: the module validates
+   the schema and enforces the caps, its note becomes the tool result, and
+   the marker echoes to the thoughts pane. Nothing is steered because a
+   durable fact is workspace state, not a host side effect. */
+static int
+handle_memory (ToolCall *call, const char *scope_root, char *steer)
+{
+  char result[MAX_COMMAND];
+
+  (void) scope_root;
+  (void) steer;
+  print_labeled_data ("\n[AI memory tool]: ", call->name);
+  memory_apply (call->task_args, result, sizeof (result));
+  print_formatted ("[memory] %s\n", result);
+  if (toolcall_append_result (call, result) < 0)
+    return -1;
+  return 0;
+}
+
 static const struct
 {
   ToolKind kind;
@@ -1475,6 +1544,7 @@ static const struct
   {TOOL_STOP_JOB, handle_stop_job},
   {TOOL_TASK, handle_task},
   {TOOL_LISP, handle_lisp_tool},
+  {TOOL_MEMORY, handle_memory},
 };
 
 static int
@@ -2360,6 +2430,16 @@ ai_main (int argc, char **argv)
             handle_skill_command (prompt + 7);
           else
             print_formatted ("usage: /skill <name>; /skills lists them\n");
+          continue;
+        }
+      if (!one_shot && strcmp (prompt, "/memory") == 0)
+        {
+          const char *listing = memory_listing ();
+
+          if (listing[0] == 0)
+            print_formatted ("No memory saved for this workspace yet.\n");
+          else
+            print_formatted ("Saved memory, read-only, one fact per line:\n%s", listing);
           continue;
         }
       if (!one_shot && strncmp (prompt, "/file", 5) == 0)

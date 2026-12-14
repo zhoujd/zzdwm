@@ -42,7 +42,8 @@ AGENT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Agent-output markers: a test literal carrying one is a message pin.
 MARKERS = ("Error: ", "error: ", "usage: ", "Usage: ", "[AI ",
-           "[plugin", "[usage", "[trusted", "[job", "[You]", "[patch")
+           "[plugin", "[usage", "[trusted", "[job", "[You]", "[patch",
+           "[memory")
 
 ASSERT_METHODS = ("assertIn", "assertNotIn", "assertEqual")
 

@@ -21,6 +21,7 @@
 
 #include "msg.h"
 #include "tool.h"
+#include "memory.h"
 
 /* Lines longer than this are split and numbered as two lines; files with
    such lines are better patched through the terminal tool anyway. */
@@ -105,9 +106,19 @@ tool_read_file (const char *root, const char *path, long offset, long limit, Too
   result->failed = 0;
   if (tool_confine_path (root, path, resolved, sizeof (resolved)) < 0)
     {
-      snprintf (result->status, sizeof (result->status), "Error: %s resolves outside the workspace scope.", path);
-      result->failed = 1;
-      return 0;
+      /* Memory bodies live outside the workspace by design, so read_file
+         gets exactly one read-only exemption: a path that confines to the
+         memory directory opens, and every other outside path stays
+         rejected. */
+      const char *memory_root = memory_directory ();
+
+      if (memory_root == NULL
+          || tool_confine_path (memory_root, path, resolved, sizeof (resolved)) < 0)
+        {
+          snprintf (result->status, sizeof (result->status), "Error: %s resolves outside the workspace scope.", path);
+          result->failed = 1;
+          return 0;
+        }
     }
   file = fopen (resolved, "rb");
   if (file == NULL)

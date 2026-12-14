@@ -38,7 +38,8 @@
   "(insertion points, hunk shapes, test matrix) in each task's notes -- they survive context pruning; skip "           \
   "task_state for small changes. Stop and ask the human before using sudo, modifying system paths (/etc, /usr, "       \
   "/var), restarting services, or performing any destructive, ambiguous, or out-of-scope action. Finish with a "       \
-  "concise conclusion."
+  "concise conclusion. Save durable facts worth keeping across conversations with the memory tool -- never "       \
+  "credentials, keys, or verbatim output."
 
 /* One-shot runs have no second turn: asking the human anything strands the
    task, so the model must settle for itself. */

@@ -2,7 +2,8 @@
 
 Proposals for the next features. Grounded in the current set: tools =
 `terminal` + `read_file`/`list_dir`/`apply_patch` + `task_state` +
-`start_job`/`job_status`/`stop_job` + `task`; flags `-C`, `--full-access`,
+`start_job`/`job_status`/`stop_job` + `task` + `memory`; flags `-C`,
+`--full-access`,
 `--no-shell`, `--ui`, `-f` (up to 8), `-m`, `-e`, `-t`, `--think`; skills support;
 sessions with `-S` (ephemeral default, transcripts under
 `~/.ai/projects/<workspace-slug>/`), `--continue`/`--resume`, and
@@ -198,6 +199,33 @@ seconds instead of a suite: 94 anchors, 102 message pins, two
 allowlisted syntax examples — the marker list grew to cover the
 worklog's `[patch` family the day it landed, per the brief's own
 growth rule; implemented by a supervised one-shot session).
+
+Shipped (2026-12-14) from the agent-implements-its-own-roadmap loop:
+add-auto-memory.md (`memory.c` — a per-workspace store under
+`~/.ai/projects/<slug>/memory/`, one fact per `<name>.md` with a
+`description:`-only frontmatter and a `MEMORY.md` index rewritten
+whole through temp+rename on every save and delete, the first save
+mkdir -p'ing the store 0700; a model-driven `memory` tool in the
+task_state plumbing shape — raw JSON arguments, action save or
+delete — enforcing name ≤ 64 kebab-case, description one line ≤ 512,
+content ≤ 8192, and 128 files as named tool errors the model can
+retry, overwrite refreshing in place at the cap; the listing
+injects as a pinned system message from the top of
+conversation_reset — after the workspace is entered, one scan per
+process — capped 4 KiB with an elision count, so one-shot, `-S`
+resume, `/new`, and compaction all carry it; read_file gains a
+single read-only exact-directory exemption so fact bodies come
+through the normal tool while arbitrary outside paths stay
+rejected; `/memory` lists read-only, the `[skill]` precedent;
+subagents carry the tool — the store is workspace state, not
+conversation history — pinned by a test; the `[memory` marker family
+joined the lint list the day it landed (171 anchors, 119 message
+pins) and the `[memory]` result line routes to the TUI thoughts
+pane; README documents caps, store layout, and pane routing;
+implemented by a supervised one-shot session — resumed after an
+endpoint timeout cut the first run mid-suite — and steered through
+--continue for the pane routing, the cap tests, the pin, and the
+README).
 
 ## Tier 2 — bigger bets
 

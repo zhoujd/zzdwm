@@ -177,7 +177,8 @@ line_style (const char *line)
   if (strncmp (line, "[AI Response]", 13) == 0 || strncmp (line, "[AI requests command]", 21) == 0
       || strncmp (line, "[AI reads file]", 15) == 0 || strncmp (line, "[AI lists dir]", 14) == 0
       || strncmp (line, "[AI starts job]", 15) == 0 || strncmp (line, "[AI stops job]", 14) == 0
-      || strncmp (line, "[AI requests patch]", 19) == 0)
+      || strncmp (line, "[AI requests patch]", 19) == 0
+      || strncmp (line, "[AI memory tool]", 16) == 0)
     return COLOR_PAIR (1) | A_BOLD;
   if (strncmp (line, "[You]", 5) == 0 || strncmp (line, "[steer]", 7) == 0)
     return COLOR_PAIR (3) | A_BOLD;
@@ -187,7 +188,7 @@ line_style (const char *line)
       || strncmp (line, "[Task state", 11) == 0 || strncmp (line, "[force mode", 11) == 0
       || strncmp (line, "[quiet mode", 11) == 0 || strncmp (line, "[trust", 6) == 0
       || strncmp (line, "[file read", 10) == 0 || strncmp (line, "[dir listing", 12) == 0
-      || strncmp (line, "[patch applied", 14) == 0)
+      || strncmp (line, "[patch applied", 14) == 0 || strncmp (line, "[memory]", 8) == 0)
     return COLOR_PAIR (4) | A_BOLD;
   return 0;
 }
@@ -1234,6 +1235,7 @@ display_agent_line (const char *line)
            || strncmp (line, "[AI reads file]", 15) == 0 || strncmp (line, "[AI lists dir]", 14) == 0
            || strncmp (line, "[AI requests patch]", 19) == 0 || strncmp (line, "[file read", 10) == 0
            || strncmp (line, "[dir listing", 12) == 0 || strncmp (line, "[patch applied", 14) == 0
+           || strncmp (line, "[AI memory tool]", 16) == 0
            || strncmp (line, "Patch blocked:", 14) == 0 || strncmp (line, "Patch rejected:", 15) == 0)
     {
       output_mode = PANE_COMMANDS;
@@ -1243,7 +1245,8 @@ display_agent_line (const char *line)
            || strncmp (line, "[a]llow", 7) == 0 || strncmp (line, "[edited command]", 16) == 0
            || strncmp (line, "[steer]", 7) == 0 || strncmp (line, "[s]teer", 7) == 0
            || strncmp (line, "[force mode", 11) == 0 || strncmp (line, "[quiet mode", 11) == 0
-          || strncmp (line, "[trust", 6) == 0 || strncmp (line, "[context", 8) == 0)
+           || strncmp (line, "[trust", 6) == 0 || strncmp (line, "[context", 8) == 0
+           || strncmp (line, "[memory]", 8) == 0)
     {
       output_mode = PANE_THOUGHTS;
       routed = 1;

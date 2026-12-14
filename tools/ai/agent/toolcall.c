@@ -72,7 +72,7 @@ toolcall_append_call_arguments (Buffer *buffer, const ToolCall *call)
      again for the enclosing message string. The task_state and plugin tool
      arguments are already validated JSON objects, so they ride verbatim as
      the argument text instead of being rebuilt field by field. */
-  if (call->kind == TOOL_TASK_STATE || call->kind == TOOL_LISP)
+  if (call->kind == TOOL_TASK_STATE || call->kind == TOOL_MEMORY || call->kind == TOOL_LISP)
     {
       const char *raw = call->kind == TOOL_LISP ? call->tool_args : call->task_args;
 
@@ -143,6 +143,8 @@ classify_tool_call (ToolCall *call)
     call->kind = TOOL_STOP_JOB;
   else if (strcmp (call->name, "task") == 0)
     call->kind = TOOL_TASK;
+  else if (strcmp (call->name, "memory") == 0)
+    call->kind = TOOL_MEMORY;
   else if (lisp_tool_exists (call->name))
     call->kind = TOOL_LISP;
   else
@@ -153,6 +155,28 @@ classify_tool_call (ToolCall *call)
 /* One argument parser per tool kind. Each owns the parsed argument
    object - it deletes it before returning - and sets call->valid;
    -1 is only for a value that cannot be carried at all. */
+/* Memory arguments ride raw like the task_state ones: memory_apply owns
+   the schema and the caps, so a bad action or an oversized fact comes
+   back as a tool result the model can act on instead of the generic
+   malformed-arguments refusal. Only carriage is checked here. */
+static int
+parse_memory_arguments (ToolCall *call, cJSON *argument_object, const cJSON *raw_arguments)
+{
+  const char *text = cJSON_GetStringValue (raw_arguments);
+
+  cJSON_Delete (argument_object);
+  if (text == NULL)
+    return -1;
+  if (strlen (text) >= sizeof (call->task_args))
+    {
+      call->valid = 0;
+      return 0;
+    }
+  strcpy (call->task_args, text);
+  call->valid = 1;
+  return 0;
+}
+
 static int
 parse_task_state_arguments (ToolCall *call, cJSON *argument_object, const cJSON *raw_arguments)
 {
@@ -333,6 +357,8 @@ toolcall_parse (const cJSON *tool_call, ToolCall *call)
 
   if (call->kind == TOOL_TASK_STATE)
     return parse_task_state_arguments (call, argument_object, arguments);
+  if (call->kind == TOOL_MEMORY)
+    return parse_memory_arguments (call, argument_object, arguments);
   if (call->kind == TOOL_LISP)
     {
       int rc = parse_lisp_arguments (call, argument_object, arguments);
