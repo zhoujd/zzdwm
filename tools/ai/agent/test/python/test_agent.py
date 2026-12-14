@@ -1,0 +1,2199 @@
+"""Core agent tests: the request loop, prompts and system messages,
+config/flags, mode matrix, compaction, one-shot behavior, and the
+binary provenance checks. Split from test/test_agent.py."""
+# SPDX-License-Identifier: GPL-3.0-or-later
+import fcntl
+import json
+import os
+import pty
+import select
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+import unittest
+
+from harness import (
+    AgentHarness, ROOT, EXECUTABLE, TUI_EXECUTABLE, read_until,
+    register_pty_cleanup, register_reap_cleanup, quiet_tmux_kill_session,
+    quiet_tmux_kill_server, tool_response, named_tool_response,
+    text_response, sse_response, task_state_response, ProgressTestRunner,
+    Endpoint
+)
+
+
+def reasoning_storm(count):
+    """Raw reasoning_content events, as a reasoning model emits them before
+    its first answer token. The scanner skips them, but their raw bytes must
+    not exhaust the receive buffer."""
+    return [
+        "data: "
+        + json.dumps(
+            {"choices": [{"index": 0, "delta": {"reasoning_content": "w" * 96}}]},
+            separators=(",", ":"),
+        )
+        for _ in range(count)
+    ]
+
+class AgentTests(AgentHarness):
+
+    def test_quiet_folds_command_output_on_screen(self):
+        # seq 1 200 writes 692 bytes; the fold hides them all — the command
+        # line and exit status stay, the model's tool result keeps the full
+        # output, so the fold is display-only. Each slash command submits
+        # with its own empty line, like every prompt.
+        result, endpoint = self.run_agent(
+            [tool_response("seq 1 200"), text_response("done")],
+            "/quiet\n\ndiagnose\n\na\n\n\n/exit\n\n",
+        )
+        self.assertIn("[quiet mode is now ON", result.stdout)
+        self.assertIn("[AI requests command]: seq 1 200", result.stdout)
+        self.assertIn("[output folded: 692 bytes, exit status 0", result.stdout)
+        self.assertNotIn("\n7\n8\n9\n", result.stdout)
+        self.assertNotIn("199\n200", result.stdout, "the fold peeked at the output tail")
+        model_content = endpoint.requests[-1]["messages"][-1]["content"]
+        self.assertIn("\n7\n8\n9\n", model_content, "the fold reached the model's tool result")
+        self.assertIn("199\n200", model_content, "the model lost the output tail")
+
+    def test_quiet_flag_folds_from_the_banner_on(self):
+        result, endpoint = self.run_agent(
+            [tool_response("seq 1 200"), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            flags=["--quiet"],
+        )
+        self.assertIn("Command output folds on screen (--quiet)", result.stdout)
+        self.assertIn("[command output folded]\n", result.stdout)
+        self.assertIn("[output folded: 692 bytes, exit status 0", result.stdout)
+        self.assertNotIn("\n7\n8\n9\n", result.stdout)
+        self.assertNotIn("199\n200", result.stdout, "the fold peeked at the output tail")
+        self.assertIn("\n7\n8\n9\n", endpoint.requests[-1]["messages"][-1]["content"])
+
+    def test_quiet_one_shot_fold_omits_slash_quiet_pointer(self):
+        # /quiet is an interactive command, and a one-shot run has no
+        # prompt to type it at, so the fold marker stops advising it there.
+        result, endpoint = self.run_agent(
+            [tool_response("seq 1 200"), text_response("done")],
+            exec_prompt="diagnose",
+            full_access=True,
+            flags=["--quiet"],
+        )
+        self.assertIn("[output folded: 692 bytes, exit status 0]", result.stdout)
+        self.assertNotIn("/quiet", result.stdout)
+        self.assertNotIn("199\n200", result.stdout, "the fold peeked at the output tail")
+        self.assertIn("199\n200", endpoint.requests[-1]["messages"][-1]["content"])
+
+    def test_quiet_toggle_restores_full_output(self):
+        result, _ = self.run_agent(
+            [tool_response("seq 1 30"), text_response("done")],
+            "/quiet\n\n/quiet\n\ndiagnose\n\na\n\n\n/exit\n\n",
+        )
+        self.assertIn("[quiet mode is now ON", result.stdout)
+        self.assertIn("[quiet mode is now OFF; command output streams in full]", result.stdout)
+        self.assertNotIn("[output folded", result.stdout)
+        self.assertIn("\n7\n8\n9\n", result.stdout)
+
+    def test_quiet_never_folds_shell_mode_commands(self):
+        result, _ = self.run_agent(
+            [text_response("unused")],
+            "/quiet\n\n!seq 1 30\n\n/exit\n\n",
+        )
+        self.assertIn("[quiet mode is now ON", result.stdout)
+        self.assertIn("[shell command]: seq 1 30", result.stdout)
+        self.assertIn("\n7\n8\n9\n", result.stdout)
+        self.assertNotIn("[output folded", result.stdout)
+
+    def test_force_choice_enables_full_access_at_runtime(self):
+        result, endpoint = self.run_agent(
+            [
+                tool_response("printf 'first\\n'"),
+                tool_response("printf 'second\\n'"),
+                text_response("done"),
+            ],
+            "diagnose\n\nf\n/exit\n\n",
+        )
+        self.assertIn("[force mode is now ON; commands run without approval]", result.stdout)
+        self.assertIn("first", result.stdout)
+        self.assertIn("second", result.stdout)
+        self.assertEqual(result.stdout.count("[a]llow"), 1)
+        self.assertEqual(len(endpoint.requests), 3)
+
+    def test_shell_mode_escapes_output_for_context(self):
+        result, endpoint = self.run_agent(
+            [text_response("ok")],
+            "!echo '<tag> & text'\n\nnext\n\n/exit\n\n",
+        )
+        self.assertIn("<tag> & text", result.stdout)
+        shell_messages = [
+            message
+            for message in endpoint.requests[0]["messages"]
+            if message["role"] == "user" and "<bash-input>" in message["content"]
+        ]
+        self.assertEqual(len(shell_messages), 1)
+        content = shell_messages[0]["content"]
+        self.assertIn(
+            "<bash-input>echo &apos;&lt;tag&gt; &amp; text&apos;</bash-input>", content
+        )
+        self.assertIn("&lt;tag&gt; &amp; text", content)
+
+    def test_shell_mode_usage_hint_without_command(self):
+        result, endpoint = self.run_agent(
+            [text_response("unused")],
+            "!\n\n/exit\n\n",
+        )
+        self.assertIn("usage: ! <command>", result.stdout)
+        self.assertEqual(len(endpoint.requests), 0)
+
+    def test_status_notices_start_on_fresh_line_after_log_tail(self):
+        # A log tail without a trailing newline (pytest dots are the real
+        # case) leaves the cursor mid-line; the next notice must step below
+        # it instead of gluing to the tail.
+        responses = [
+            named_tool_response("start_job", {"command": "printf abcdef"}),
+            named_tool_response("job_status", {"id": 1}),
+        ]
+        responses.extend(tool_response("true") for _ in range(11))
+        responses.append(text_response("done"))
+        result, endpoint = self.run_agent(
+            responses,
+            "fill the window\n\n/exit\n\n",
+            full_access=True,
+            timeout=30,
+        )
+        # The raw tail updates the partial-line flag, so the very next
+        # notice steps to a fresh line (pre-fix it glued as
+        # "abcdef[AI request active]").
+        self.assertNotIn("abcdef[AI request active]", result.stdout)
+        self.assertIn("abcdef\n[AI request active]", result.stdout)
+
+    def test_clean_without_home_sweeps_tmp_only(self):
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        home_jobs, tmp_jobs = self.make_job_log_dirs(home)
+        # No HOME in the environment, so the ~/.ai/jobs sweep is skipped
+        # entirely and the singular report covers one planted log.
+        open(os.path.join(tmp_jobs, "1.log"), "w").close()
+        result = self.run_clean(["--clean"], None)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("[1 job log cleaned]", result.stdout)
+        self.assertEqual(os.listdir(tmp_jobs), [])
+
+    def test_one_shot_sends_prompt_and_exits(self):
+        result, endpoint = self.run_agent(
+            [tool_response("printf 'one-shot\\n'"), text_response("done")],
+            full_access=True,
+            exec_prompt="/exit should be sent verbatim",
+        )
+        self.assertIn("one-shot", result.stdout)
+        self.assertIn("done", result.stdout)
+        self.assertNotIn("[bye]", result.stdout)
+        self.assertEqual(len(endpoint.requests), 2)
+        self.assertEqual(
+            endpoint.requests[0]["messages"][-1]["content"],
+            "/exit should be sent verbatim",
+        )
+
+    def test_one_shot_assembles_files_stdin_and_prompt(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            source = os.path.join(workspace, "source.txt")
+            with open(source, "w", encoding="utf-8") as handle:
+                handle.write("file <value> & \"path\"")
+            result, endpoint = self.run_agent(
+                [text_response("done")],
+                "piped <input> & text\n",
+                cwd=workspace,
+                exec_prompt="final & <prompt>",
+                files=("source.txt",),
+            )
+        content = endpoint.requests[0]["messages"][-1]["content"]
+        self.assertIn(
+            '<file path="source.txt">\nfile &lt;value&gt; &amp; &quot;path&quot;\n</file>',
+            content,
+        )
+        self.assertIn("<stdin>\npiped &lt;input&gt; &amp; text\n\n</stdin>", content)
+        self.assertTrue(content.endswith("final & <prompt>"))
+
+    def test_one_shot_rejects_binary_context(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            source = os.path.join(workspace, "binary")
+            with open(source, "wb") as handle:
+                handle.write(b"text\x00file")
+            process = subprocess.run(
+                [EXECUTABLE, "-f", source, "-exec", "diagnose"],
+                input=b"",
+                capture_output=True,
+                timeout=5,
+                env={
+                    "AI_API_URL": "http://127.0.0.1:1/v1",
+                    "PATH": os.environ["PATH"],
+                },
+            )
+        self.assertEqual(process.returncode, 1)
+        self.assertIn(b"contains a NUL byte", process.stdout + process.stderr)
+
+    def test_one_shot_omits_banner_but_states_working_directory(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            resolved = os.path.realpath(workspace)
+            result, endpoint = self.run_agent(
+                [text_response("done")], exec_prompt="diagnose", workspace=workspace
+            )
+        self.assertNotIn("Workspace:", result.stdout)
+        self.assertIn(
+            f"Working directory: {resolved}", self.system_content(endpoint)
+        )
+
+    def test_one_shot_prints_run_info_before_the_first_request(self):
+        # One line, and the first thing on screen: a -e run stays otherwise
+        # silent until the model answers, and this names what is answering.
+        result, endpoint = self.run_agent(
+            [text_response("done")], exec_prompt="diagnose", model="cli-model"
+        )
+        info = result.stdout.splitlines()[0]
+        self.assertTrue(info.startswith("ai "), info)
+        self.assertIn("one-shot", info)
+        self.assertIn("Model: cli-model", info)
+        self.assertIn(
+            f"Endpoint: http://127.0.0.1:{endpoint.port}/v1/chat/completions", info
+        )
+
+    def test_one_shot_omits_request_status_markers(self):
+        # A plain -e run never prints the "[AI request active]" pair, so it
+        # is not left with closing markers either; interactive runs, whose
+        # requests are bracketed by both, keep them.
+        result, _ = self.run_agent([text_response("done")], exec_prompt="diagnose")
+        self.assertNotIn("[AI request inactive]", result.stdout)
+        self.assertNotIn("[live steering inactive]", result.stdout)
+        interactive, _ = self.run_agent(
+            [text_response("done")], "diagnose\n\n/exit\n\n"
+        )
+        self.assertIn("[AI request inactive]", interactive.stdout)
+        self.assertIn("[live steering inactive]", interactive.stdout)
+
+    def test_model_override_takes_precedence(self):
+        result, endpoint = self.run_agent(
+            [text_response("done")],
+            exec_prompt="diagnose",
+            model="cli-model",
+        )
+        self.assertEqual(endpoint.requests[0]["model"], "cli-model")
+
+    def test_interactive_attachment_preloads_first_prompt(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            source = os.path.join(workspace, "source.txt")
+            with open(source, "w", encoding="utf-8") as handle:
+                handle.write("attached <value>")
+            result, endpoint = self.run_agent(
+                [text_response("done")],
+                "diagnose\n\n/exit\n\n",
+                cwd=workspace,
+                files=("source.txt",),
+            )
+        content = endpoint.requests[0]["messages"][-1]["content"]
+        self.assertIn(
+            '<file path="source.txt">\nattached &lt;value&gt;\n</file>', content
+        )
+        self.assertTrue(content.endswith("diagnose"))
+
+    def test_file_attachment_applies_to_one_prompt(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            source = os.path.join(workspace, "source.txt")
+            with open(source, "w", encoding="utf-8") as handle:
+                handle.write("attached <value>")
+            result, endpoint = self.run_agent(
+                [text_response("first"), text_response("done")],
+                "/file source.txt\n\nfirst\n\nsecond\n\n/exit\n\n",
+                cwd=workspace,
+            )
+        first = endpoint.requests[0]["messages"][-1]["content"]
+        second = endpoint.requests[1]["messages"][-1]["content"]
+        self.assertIn('<file path="source.txt">', first)
+        self.assertNotIn("<file path=", second)
+        self.assertTrue(second.endswith("second"))
+
+    def test_attachment_without_prompt_exits(self):
+        process = subprocess.run(
+            [EXECUTABLE, "-f", "source.txt"],
+            input="",
+            text=True,
+            capture_output=True,
+            timeout=5,
+            env={
+                "AI_API_URL": "http://127.0.0.1:1/v1",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        self.assertEqual(process.returncode, 0)
+
+    def test_one_shot_requires_prompt(self):
+        process = subprocess.run(
+            [EXECUTABLE, "-exec"],
+            text=True,
+            capture_output=True,
+            timeout=5,
+            env={
+                "AI_API_URL": "http://127.0.0.1:1/v1",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        self.assertEqual(process.returncode, 2)
+        self.assertIn("-exec requires a non-empty prompt", process.stderr)
+
+    def test_utf8_output_is_preserved(self):
+        result, endpoint = self.run_agent(
+            [tool_response("printf '中文 UTF-8\\n'"), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+        )
+        self.assertIn("中文 UTF-8", result.stdout)
+        self.assertIn(
+            "中文 UTF-8", endpoint.requests[1]["messages"][-1]["content"]
+        )
+
+    def test_export_after_new_reports_empty_conversation(self):
+        result, endpoint = self.run_agent(
+            [text_response("done")],
+            "say hi\n\n/new\n\n/export\n\n/exit\n\n",
+        )
+        self.assertIn("[export] nothing to export yet", result.stdout)
+
+    def test_tty_multiline_cj_newline_enter_submit(self):
+        endpoint = Endpoint([text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "8",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "NO_COLOR": "1",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        os.close(slave)
+
+        register_pty_cleanup(self, process, master)
+
+        output = read_until(master, b"[You]: ", 10)
+        self.assertIn(b"Multiline: C-J newline, Enter submit", output)
+        self.assertNotIn(b"Multiline input ends with an empty line", output)
+        os.write(master, b"first line")
+        os.write(master, b"\n")
+        output += read_until(master, b"[...]: ", 5)
+        os.write(master, b"second line")
+        os.write(master, b"\r")
+        output += read_until(master, b"[AI Response]", 10)
+        os.write(master, b"/exit\r")
+        output += read_until(master, b"[bye]", 5)
+        self.assertIn(b"second line", output)
+        messages = endpoint.requests[0]["messages"]
+        user = next(m for m in messages if m["role"] == "user")
+        self.assertIn("first line\nsecond line", user["content"])
+
+    def test_tty_backspace_removes_full_runes(self):
+        endpoint = Endpoint([text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "8",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "NO_COLOR": "1",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        os.close(slave)
+
+        register_pty_cleanup(self, process, master)
+
+        output = read_until(master, b"[You]: ", 10)
+        os.write(master, "你好".encode())
+        output += read_until(master, "你好".encode(), 5)
+        os.write(master, b"\x7f")
+        os.write(master, b"\r")
+        output += read_until(master, b"[AI Response]", 10)
+        os.write(master, b"/exit\r")
+        read_until(master, b"[bye]", 5)
+        messages = endpoint.requests[0]["messages"]
+        user = next(m for m in messages if m["role"] == "user")
+        self.assertEqual(user["content"], "你")
+
+    def test_tty_prompt_labels_are_colorized(self):
+        endpoint = Endpoint([text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "8",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "TERM": "xterm",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        os.close(slave)
+
+        register_pty_cleanup(self, process, master)
+
+        output = read_until(master, b"[You]: ", 10)
+        self.assertIn(b"\x1b[1;32m", output)
+        os.write(master, b"hi\r")
+        output += read_until(master, b"[AI Response]", 10)
+        self.assertIn(b"\x1b[1;36m", output)
+        os.write(master, b"/exit\r")
+        read_until(master, b"[bye]", 5)
+
+    def test_tty_decision_prompts_take_answers_on_the_prompt_line(self):
+        endpoint = Endpoint([tool_response("true"), text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "8",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "NO_COLOR": "1",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        os.close(slave)
+
+        register_pty_cleanup(self, process, master)
+
+        output = read_until(master, b"[You]: ", 10)
+        os.write(master, b"run command\r")
+        output += read_until(master, b"[q]uit: ", 10)
+        os.write(master, b"n\r")
+        output += read_until(master, b"[AI Response]", 10)
+        os.write(master, b"/exit\r")
+        output += read_until(master, b"[bye]", 5)
+        self.assertIn(b"[You]: run command", output)
+        self.assertIn(b"[q]uit: n", output)
+        self.assertNotIn(b"[q]uit: \r\n", output)
+
+    def test_tty_editing_keys_move_and_kill_within_the_line(self):
+        endpoint = Endpoint(
+            [text_response("one"), text_response("two"), text_response("three")]
+        )
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "8",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "NO_COLOR": "1",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        os.close(slave)
+
+        register_pty_cleanup(self, process, master)
+
+        output = read_until(master, b"[You]: ", 10)
+        os.write(master, b"world")           # "world"
+        os.write(master, b"\x01")            # C-A to the start
+        os.write(master, b"hello ")          # insert mid-line -> "hello world"
+        os.write(master, b"\x05")            # C-E to the end
+        os.write(master, b"!")
+        os.write(master, b"\r")
+        output += read_until(master, b"[You]: ", 10)
+        os.write(master, b"abc")
+        os.write(master, b"\x02")            # C-B onto 'c'
+        os.write(master, b"\x04")            # C-D deletes 'c' -> "ab"
+        os.write(master, b"\r")
+        output += read_until(master, b"[You]: ", 10)
+        os.write(master, b"nope")
+        os.write(master, b"\x01")            # C-A
+        os.write(master, b"\x0b")            # C-K kills to the end -> ""
+        os.write(master, b"ok")
+        os.write(master, b"\r")
+        output += read_until(master, b"[You]: ", 10)
+        os.write(master, b"/exit\r")
+        output += read_until(master, b"[bye]", 5)
+        contents = [
+            next(
+                m["content"] for m in reversed(endpoint.requests[index]["messages"])
+                if m["role"] == "user"
+            )
+            for index in range(3)
+        ]
+        self.assertEqual(contents[0], "hello world!")
+        self.assertEqual(contents[1], "ab")
+        self.assertEqual(contents[2], "ok")
+
+    def test_tty_control_u_clears_all_multiline_input(self):
+        endpoint = Endpoint([text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "8",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "NO_COLOR": "1",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        os.close(slave)
+
+        register_pty_cleanup(self, process, master)
+
+        output = read_until(master, b"[You]: ", 10)
+        os.write(master, b"first")
+        os.write(master, b"\n")            # C-J starts a second line
+        os.write(master, b"second")
+        os.write(master, b"\x15")          # C-U clears every line like the TUI
+        os.write(master, b"fresh")
+        os.write(master, b"\r")
+        output += read_until(master, b"[You]: ", 10)
+        os.write(master, b"/exit\r")
+        output += read_until(master, b"[bye]", 5)
+        self.assertIn(b"\x1b[A", output)   # continuation lines erased via cursor-up
+        content = next(
+            m["content"] for m in reversed(endpoint.requests[0]["messages"])
+            if m["role"] == "user"
+        )
+        self.assertEqual(content, "fresh")
+
+    def test_tty_control_p_n_move_between_input_lines(self):
+        endpoint = Endpoint([text_response("one"), text_response("two")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "8",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "NO_COLOR": "1",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        os.close(slave)
+
+        register_pty_cleanup(self, process, master)
+
+        output = read_until(master, b"[You]: ", 10)
+        os.write(master, b"one two")
+        os.write(master, b"\n")            # C-J starts a second line
+        os.write(master, b"three four")
+        os.write(master, b"\x10")          # C-P up to line one (column clamps)
+        os.write(master, b"\x7f")          # backspace trims "one two" -> "one tw"
+        os.write(master, b"\x0e")          # C-N down, same column
+        os.write(master, b"\x05")          # C-E to the end of the second line
+        os.write(master, b"!")
+        os.write(master, b"\r")
+        # C-P reprints the "[You]: " prompt, so wait for the response marker.
+        output += read_until(master, b"[AI Response]", 10)
+        output += read_until(master, b"[You]: ", 10)
+        os.write(master, b"aa")
+        os.write(master, b"\n")            # C-J
+        os.write(master, b"bb")
+        os.write(master, b"\x10")          # C-P up, then C-J appends below "bb"
+        os.write(master, b"\n")
+        os.write(master, b"cc")
+        os.write(master, b"\r")
+        output += read_until(master, b"[AI Response]", 10)
+        output += read_until(master, b"[You]: ", 10)
+        os.write(master, b"/exit\r")
+        output += read_until(master, b"[bye]", 5)
+        self.assertIn(b"\x1b[A", output)   # C-P stepped up a row
+        self.assertIn(b"\x1b[B", output)   # C-N / C-J stepped down a row
+        contents = [
+            next(
+                m["content"] for m in reversed(endpoint.requests[index]["messages"])
+                if m["role"] == "user"
+            )
+            for index in range(2)
+        ]
+        self.assertEqual(contents[0], "one tw\nthree four!")
+        self.assertEqual(contents[1], "aa\nbb\ncc")
+
+    def test_tty_prompt_redraw_keeps_the_screen_clean(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for tty rendering")
+
+        endpoint = Endpoint([text_response("ok")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tty-clean-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "5",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "NO_COLOR": "1",
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-n", server, EXECUTABLE,
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+
+        def pane():
+            time.sleep(0.3)
+            return subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout
+
+        time.sleep(1.0)
+        subprocess.run(["tmux", "send-keys", "-t", server, "one two"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-j"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "three four"], check=True)
+        screen = pane()
+        self.assertEqual(screen.count("[You]:"), 1)
+        self.assertIn("[...]: three four", screen)
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-p"], check=True)
+        screen = pane()
+        self.assertEqual(screen.count("[You]:"), 1)  # the reprint stays on its row
+        self.assertIn("[...]: three four", screen)    # the second row is untouched
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-u"], check=True)
+        screen = pane()
+        self.assertEqual(screen.count("[You]:"), 1)
+        self.assertNotIn("[...]:", screen)            # continuation row erased too
+        subprocess.run(["tmux", "send-keys", "-t", server, "ok"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        time.sleep(2)
+        self.assertIn("ok", pane())
+
+    def test_new_command_clears_task_state(self):
+        result, endpoint = self.run_agent(
+            [
+                task_state_response({"replace": [{"id": 1, "title": "Only step"}]}),
+                text_response("a"),
+                text_response("b"),
+            ],
+            "go\n\n/new\n\nagain\n\n/exit\n\n",
+        )
+        self.assertIn("[context reset]", result.stdout)
+        self.assertIn("[Task state updated]:", result.stdout)
+        self.assertNotIn("TASK STATE", json.dumps(endpoint.requests[2]["messages"]))
+
+    def test_patch_worklog_rides_the_compaction_fold_request(self):
+        # /compact folds the turns away, but the model's own edits ride
+        # both the fold request and the pinned block after it.
+        workspace = self.make_workspace({"app.txt": "alpha\nbeta\n"})
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "alpha\n"
+            "=======\n"
+            "ALPHA\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("apply_patch", {"patch": patch}),
+                text_response("answer-01"),
+                text_response("answer-02"),
+                text_response("folded patch state"),
+                text_response("done"),
+            ],
+            "diagnose\n\nturn-02\n\n/compact\n\nturn-03\n\n/exit\n\n",
+            full_access=True,
+            workspace=workspace,
+            timeout=30,
+        )
+        self.assertIn("[context] Compacted", result.stdout)
+        summarize = self.summarize_request(endpoint)
+        self.assertIsNotNone(summarize)
+        # The worklog rides the fold request beside the folded fragments,
+        # not in the standalone fold instruction.
+        fold_text = "\n".join(
+            message.get("content") or "" for message in summarize["messages"]
+        )
+        self.assertIn(
+            "Patches already applied this session (your own edits):",
+            fold_text,
+        )
+        self.assertIn("app.txt (1 hunk, first: ALPHA)", fold_text)
+        block = None
+        for request in endpoint.requests:
+            candidate = self.pinned_patches(request)
+            if candidate is not None:
+                block = candidate
+        self.assertIsNotNone(block)
+        self.assertIn("app.txt (1 hunk, first: ALPHA)", block["content"])
+
+    def test_read_ledger_survives_context_compaction(self):
+        # /compact folds the turns away; the ledger block and a one-line
+        # directive pointing the model at it ride the next request.
+        workspace = self.make_workspace(
+            {"notes.txt": "alpha\nbeta\n", "lines.txt": "one\ntwo\nthree\n"}
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("read_file", {"path": "notes.txt"}),
+                named_tool_response(
+                    "read_file", {"path": "lines.txt", "offset": 2, "limit": 2}
+                ),
+                text_response("answer-01"),
+                text_response("answer-02"),
+                text_response("folded ledger state"),
+                text_response("done"),
+            ],
+            "diagnose\n\nturn-02\n\n/compact\n\nturn-03\n\n/exit\n\n",
+            workspace=workspace,
+            timeout=30,
+        )
+        self.assertIn("[context] Compacted", result.stdout)
+        self.assertIn(
+            "[context] The read ledger (2 entries) stays pinned across the fold.",
+            result.stdout,
+        )
+        followup = endpoint.requests[-1]
+        ledger = self.pinned_ledger(followup)
+        self.assertIsNotNone(ledger)
+        self.assertIn("notes.txt (full)", ledger["content"])
+        self.assertIn("lines.txt (offset 2, limit 2)", ledger["content"])
+        # The block rides after the pinned summary.
+        summary = self.pinned_summary(followup)
+        self.assertIsNotNone(summary)
+        self.assertLess(
+            followup["messages"].index(summary),
+            followup["messages"].index(ledger),
+        )
+        # The fold directive rides the window as a user message.
+        directives = [
+            message["content"]
+            for message in followup["messages"]
+            if message.get("role") == "user"
+            and (message.get("content") or "").startswith("SYSTEM NOTICE")
+        ]
+        self.assertEqual(
+            directives,
+            [
+                "SYSTEM NOTICE: earlier conversation was compacted into the "
+                "running summary. The [read this session] ledger pinned into "
+                "every request is authoritative: do not re-read the files it "
+                "lists - re-orient from the summary and the pinned task "
+                "state, then continue the task."
+            ],
+        )
+
+    def test_one_shot_exit_codes(self):
+        process = subprocess.run(
+            [EXECUTABLE, "--invalid"],
+            input="",
+            text=True,
+            capture_output=True,
+            timeout=5,
+            env={"AI_API_URL": "http://127.0.0.1:1/v1", "PATH": os.environ["PATH"]},
+        )
+        self.assertEqual(process.returncode, 2)
+
+        process = subprocess.run(
+            [EXECUTABLE, "-e", "diagnose"],
+            input="",
+            text=True,
+            capture_output=True,
+            # Connection-refused retries back off 1s+2s+4s+8s before the
+            # final failure, so this needs more than the 5s above.
+            timeout=30,
+            env={"AI_API_URL": "http://127.0.0.1:1/v1", "PATH": os.environ["PATH"]},
+        )
+        self.assertEqual(process.returncode, 1)
+
+        with tempfile.TemporaryDirectory() as workspace:
+            process = subprocess.run(
+                [EXECUTABLE, "-f", os.path.join(workspace, "missing"), "-e", "diagnose"],
+                input="",
+                text=True,
+                capture_output=True,
+                timeout=30,
+                env={"AI_API_URL": "http://127.0.0.1:1/v1", "PATH": os.environ["PATH"]},
+            )
+        self.assertEqual(process.returncode, 1)
+
+    def test_one_shot_sigint_exit_code(self):
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        client = None
+
+        def accept_client():
+            nonlocal client
+            client, _ = listener.accept()
+
+        thread = threading.Thread(target=accept_client)
+        thread.start()
+        self.addCleanup(lambda: client.close() if client else None)
+        self.addCleanup(listener.close)
+        self.addCleanup(thread.join, timeout=2)
+        with tempfile.TemporaryDirectory() as workspace:
+            process = subprocess.Popen(
+                [EXECUTABLE, "-e", "diagnose"],
+                cwd=workspace,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                env={
+                    "AI_API_URL": f"http://127.0.0.1:{listener.getsockname()[1]}/v1",
+                    "PATH": os.environ["PATH"],
+                },
+            )
+            register_reap_cleanup(self, process)
+            deadline = time.monotonic() + 5
+            while client is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertIsNotNone(client)
+            time.sleep(0.1)
+            process.send_signal(signal.SIGINT)
+            output, _ = process.communicate(timeout=5)
+        self.assertEqual(process.returncode, 130)
+        self.assertIn("request interrupted", output)
+
+    def test_usage_stats_printed_at_interactive_exit(self):
+        result, _ = self.run_agent(
+            [text_response("ok", prompt_tokens=12400, completion_tokens=3100)],
+            "go\n\n/exit\n\n",
+        )
+        self.assertIn(
+            "[usage] tokens: 12.4k in / 3.1k out, 1 rounds, context 12.4k",
+            result.stdout,
+        )
+
+    def test_usage_stats_survive_new_conversation(self):
+        result, _ = self.run_agent(
+            [text_response("a", 1000, 10), text_response("b", 1100, 20)],
+            "go\n\n/new\n\nagain\n\n/exit\n\n",
+        )
+        self.assertIn(
+            "[usage] tokens: 2.1k in / 30 out, 2 rounds, context 1.1k",
+            result.stdout,
+        )
+
+    def test_usage_stats_printed_after_each_one_shot_round(self):
+        result, _ = self.run_agent(
+            [tool_response("printf 'x\\n'"), text_response("done", 500, 25)],
+            full_access=True,
+            exec_prompt="do",
+        )
+        self.assertIn(
+            "[usage] tokens: 0 in / 0 out, 1 rounds, context 0", result.stdout
+        )
+        self.assertIn(
+            "[usage] tokens: 500 in / 25 out, 2 rounds, context 500",
+            result.stdout,
+        )
+
+    def test_one_shot_mode_notice_in_system_messages(self):
+        _, endpoint = self.run_agent(
+            [text_response("done")],
+            full_access=True,
+            exec_prompt="diagnose",
+        )
+        system_texts = [
+            message["content"]
+            for message in endpoint.requests[0]["messages"]
+            if message["role"] == "system"
+        ]
+        # The model must know there is no second turn, so it settles
+        # questions itself instead of stranding the run.
+        self.assertTrue(any("One-shot mode" in text for text in system_texts))
+
+        _, endpoint = self.run_agent(
+            [text_response("ok")],
+            "go\n\n/exit\n\n",
+        )
+        system_texts = [
+            message["content"]
+            for message in endpoint.requests[0]["messages"]
+            if message["role"] == "system"
+        ]
+        self.assertFalse(any("One-shot mode" in text for text in system_texts))
+
+    def test_tty_usage_line_starts_after_interrupt(self):
+        endpoint = Endpoint([text_response("ok", 100, 10)])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "8",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "NO_COLOR": "1",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        os.close(slave)
+
+        register_pty_cleanup(self, process, master)
+
+        output = read_until(master, b"[You]: ", 10)
+        os.write(master, b"hi\r")
+        output += read_until(master, b"[You]: ", 10)
+        process.send_signal(signal.SIGINT)
+        output += read_until(master, b"[bye]", 5)
+        self.assertIn(b"[usage] tokens: 100 in / 10 out, 1 rounds, context 100", output)
+        self.assertNotIn(b"[You]: [usage]", output)
+
+    def run_interruptible_tty_agent(self, endpoint, arguments):
+        # Shared spawn for the ESC-interrupt tests: an agent on a pty
+        # against a delayed endpoint, so a request is reliably in flight
+        # when the test writes to the master.
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE] + arguments,
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "8",
+                "NO_COLOR": "1",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        os.close(slave)
+        register_pty_cleanup(self, process, master)
+        return process, master
+
+    def test_tty_esc_interrupts_request_and_keeps_session(self):
+        # ESC during a request unwinds it with the same [request
+        # interrupted] line a SIGINT prints, but the session stays: the
+        # prompt returns and the next turn answers.
+        endpoint = Endpoint([text_response("done"), text_response("after")], delay=3)
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        process, master = self.run_interruptible_tty_agent(endpoint, [])
+        output = read_until(master, b"[You]: ", 10)
+        os.write(master, b"hi\r")
+        time.sleep(1)  # the request is in flight against the 3s delay
+        os.write(master, b"\x1b")
+        output += read_until(master, b"[request interrupted]", 10)
+        self.assertIn(b"[request interrupted]", output)
+        output += read_until(master, b"[You]: ", 10)
+        os.write(master, b"again\r")
+        output += read_until(master, b"after", 20)
+        self.assertIn(b"after", output, f"session did not survive the interrupt:\n{output.decode(errors='replace')}")
+        os.write(master, b"/exit\r")
+        output += read_until(master, b"[bye]", 10)
+        self.assertIn(b"[bye]", output)
+        process.wait(timeout=5)
+
+    def test_tty_arrow_key_during_request_does_not_interrupt(self):
+        # Arrow keys are escape sequences: the disambiguation window must
+        # read the whole sequence and drop it, not treat the leading ESC
+        # as the interrupt gesture.
+        endpoint = Endpoint([text_response("done")], delay=3)
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        process, master = self.run_interruptible_tty_agent(endpoint, [])
+        output = read_until(master, b"[You]: ", 10)
+        os.write(master, b"hi\r")
+        time.sleep(1)
+        os.write(master, b"\x1b[D")  # left arrow
+        output += read_until(master, b"done", 15)
+        self.assertIn(b"done", output, f"arrow key derailed the request:\n{output.decode(errors='replace')}")
+        self.assertNotIn(b"[request interrupted]", output)
+        process.terminate()
+        process.wait(timeout=5)
+
+    def test_one_shot_esc_exit_code(self):
+        # A one-shot run has no next turn to keep, so ESC ends it with the
+        # cancelled status, like a SIGINT would.
+        endpoint = Endpoint([text_response("done")], delay=3)
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        process, master = self.run_interruptible_tty_agent(endpoint, ["-e", "diagnose"])
+        time.sleep(1)  # the single request is in flight
+        os.write(master, b"\x1b")
+        output = read_until(master, b"[request interrupted]", 10)
+        self.assertIn(b"[request interrupted]", output)
+        process.wait(timeout=10)
+        self.assertEqual(process.returncode, 130)
+
+    def test_endpoint_http_error_keeps_agent_alive(self):
+        result, endpoint = self.run_agent(
+            [
+                b"HTTP/1.1 400 Bad Request\r\n"
+                b"Content-Length: 0\r\n"
+                b"Connection: close\r\n\r\n",
+                text_response("second ok"),
+            ],
+            "first\n\nsecond\n\n/exit\n\n",
+        )
+        self.assertIn("AI endpoint returned HTTP 400", result.stdout)
+        # The failed round kills only that round; the next turn still runs.
+        self.assertIn("second ok", result.stdout)
+        self.assertIn("[bye]", result.stdout)
+        self.assertGreaterEqual(len(endpoint.requests), 1)
+
+    def test_endpoint_http_error_reports_detail(self):
+        body = json.dumps(
+            {"error": {"code": "1214", "message": "messages 参数非法"}}
+        ).encode()
+        result, endpoint = self.run_agent(
+            [
+                b"HTTP/1.1 400 Bad Request\r\n"
+                b"Content-Type: application/json\r\n"
+                b"Content-Length: %d\r\n" % len(body)
+                + b"Connection: close\r\n\r\n"
+                + body,
+                text_response("recovered"),
+            ],
+            "first\n\nsecond\n\n/exit\n\n",
+        )
+        self.assertIn("AI endpoint returned HTTP 400: messages 参数非法", result.stdout)
+        self.assertIn("recovered", result.stdout)
+        self.assertIn("[bye]", result.stdout)
+        self.assertEqual(len(endpoint.requests), 2)
+
+    def test_hostname_endpoint_url_resolves(self):
+        result, endpoint = self.run_agent(
+            [text_response("hello over a hostname")],
+            "go\n\n/exit\n\n",
+            url_host="localhost",
+        )
+        self.assertIn("hello over a hostname", result.stdout)
+        self.assertEqual(len(endpoint.requests), 1)
+
+    def test_unresolvable_endpoint_host_fails_without_retry(self):
+        result, _ = self.run_agent(
+            [],
+            "go\n\n/exit\n\n",
+            extra_env={
+                "AI_API_URL": "http://no-such-host-zz.invalid:8090/v1/chat/completions"
+            },
+        )
+        self.assertEqual(
+            result.stdout.count("error: resolve no-such-host-zz.invalid"), 1
+        )
+        self.assertNotIn("[retrying", result.stdout)
+        self.assertIn("[bye]", result.stdout)
+
+    def test_http_429_is_retried_with_retry_after(self):
+        result, endpoint = self.run_agent(
+            [
+                b"HTTP/1.1 429 Too Many Requests\r\n"
+                b"Retry-After: 2\r\n"
+                b"Content-Length: 0\r\n"
+                b"Connection: close\r\n\r\n",
+                text_response("recovered"),
+            ],
+            "go\n\n/exit\n\n",
+        )
+        self.assertIn("AI endpoint returned HTTP 429", result.stdout)
+        self.assertIn("[retrying in 2s (attempt 2/5)]", result.stdout)
+        self.assertIn("recovered", result.stdout)
+        self.assertEqual(len(endpoint.requests), 2)
+        self.assertEqual(endpoint.requests[0], endpoint.requests[1])
+
+    def test_http_500_is_retried_until_exhausted(self):
+        refused = (
+            b"HTTP/1.1 500 Internal Server Error\r\n"
+            b"Content-Length: 0\r\n"
+            b"Connection: close\r\n\r\n"
+        )
+        result, endpoint = self.run_agent(
+            [refused] * 5,
+            "go\n\n/exit\n\n",
+            timeout=40,
+        )
+        self.assertIn("AI endpoint returned HTTP 500", result.stdout)
+        self.assertIn("[retrying in 1s (attempt 2/5)]", result.stdout)
+        self.assertIn("[retrying in 2s (attempt 3/5)]", result.stdout)
+        self.assertIn("[retrying in 4s (attempt 4/5)]", result.stdout)
+        self.assertIn("[retrying in 8s (attempt 5/5)]", result.stdout)
+        self.assertNotIn("attempt 6/5", result.stdout)
+        self.assertEqual(len(endpoint.requests), 5)
+
+    def test_empty_stream_is_retried(self):
+        empty = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/event-stream\r\n"
+            b"Connection: close\r\n\r\n"
+        )
+        result, endpoint = self.run_agent(
+            [empty, sse_response(["recovered"])],
+            "go\n\n/exit\n\n",
+        )
+        # A recovered retry shows only the notice; the reason line waits
+        # for a final failure.
+        self.assertNotIn("AI stream ended without content", result.stdout)
+        self.assertNotIn("Protocol error", result.stdout)
+        self.assertIn("[retrying in 1s (attempt 2/5)]", result.stdout)
+        self.assertIn("recovered", result.stdout)
+        self.assertEqual(len(endpoint.requests), 2)
+        self.assertEqual(endpoint.requests[0], endpoint.requests[1])
+
+    def test_empty_stream_retries_until_exhausted(self):
+        empty = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/event-stream\r\n"
+            b"Connection: close\r\n\r\n"
+        )
+        result, endpoint = self.run_agent(
+            [empty] * 5,
+            "go\n\n/exit\n\n",
+            timeout=40,
+        )
+        # Silent while retrying; the reason surfaces once, on giving up.
+        self.assertEqual(result.stdout.count("AI stream ended without content"), 1)
+        self.assertNotIn("Protocol error", result.stdout)
+        self.assertIn("[retrying in 8s (attempt 5/5)]", result.stdout)
+        self.assertNotIn("attempt 6/5", result.stdout)
+        self.assertEqual(len(endpoint.requests), 5)
+        self.assertIn("[bye]", result.stdout)
+
+    def test_http_400_is_not_retried(self):
+        result, endpoint = self.run_agent(
+            [
+                b"HTTP/1.1 400 Bad Request\r\n"
+                b"Content-Length: 0\r\n"
+                b"Connection: close\r\n\r\n",
+                text_response("recovered"),
+            ],
+            "first\n\nsecond\n\n/exit\n\n",
+        )
+        self.assertIn("AI endpoint returned HTTP 400", result.stdout)
+        self.assertNotIn("retrying", result.stdout)
+        self.assertEqual(len(endpoint.requests), 2)
+
+    def test_connection_refused_is_retried(self):
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        process = subprocess.run(
+            [EXECUTABLE, "-e", "diagnose"],
+            input="",
+            text=True,
+            capture_output=True,
+            timeout=30,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{port}/v1",
+                "AI_TIMEOUT_SECONDS": "2",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        self.assertEqual(process.returncode, 1)
+        combined = process.stdout + process.stderr
+        # A refused connection is the network being down, so the retry
+        # notice names it a reconnect, not a server-side retry.
+        self.assertIn("[reconnecting in 1s (attempt 2/5)]", combined)
+        self.assertIn("[reconnecting in 8s (attempt 5/5)]", combined)
+        self.assertNotIn("[retrying", combined)
+        self.assertIn("connect", combined)
+
+    def test_context_compaction_keeps_a_user_message(self):
+        # MAX_MESSAGES forces a fold while the single user prompt is still
+        # the only user message; every request must keep one. Two system
+        # messages plus the prompt and eleven tool rounds fill the window,
+        # so the tool reply of round eleven triggers the fold.
+        responses = [tool_response("true") for _ in range(11)]
+        responses.append(text_response("running summary of the diagnosis"))
+        responses.append(text_response("done"))
+        result, endpoint = self.run_agent(
+            responses,
+            full_access=True,
+            exec_prompt="diagnose",
+            timeout=60,
+        )
+        self.assertIn("done", result.stdout)
+        self.assertIn("[context] Compacted 2 message(s)", result.stdout)
+        self.assertIn(", compacted ×1", result.stdout)
+        self.assertEqual(len(endpoint.requests), 13)
+        for request in endpoint.requests:
+            roles = [message["role"] for message in request["messages"]]
+            self.assertIn("user", roles)
+            for index, message in enumerate(request["messages"]):
+                if message.get("role") != "tool":
+                    continue
+                previous = request["messages"][index - 1]
+                self.assertIn("tool_calls", previous)
+                ids = {call["id"] for call in previous["tool_calls"]}
+                self.assertIn(message["tool_call_id"], ids)
+
+    def summarize_request(self, endpoint):
+        for request in endpoint.requests:
+            messages = request.get("messages", [])
+            if (
+                messages
+                and messages[0]["role"] == "system"
+                and "running summary" in messages[0]["content"]
+            ):
+                return request
+        return None
+
+    def test_auto_compaction_folds_oldest_turn_into_summary(self):
+        responses = [text_response(f"answer-{index:02d}") for index in range(1, 12)]
+        responses.append(text_response("folded everything so far"))
+        responses.append(text_response("answer-12"))
+        responses.append(text_response("answer-13"))
+        stdin = "".join(f"turn-{index:02d}\n\n" for index in range(1, 14)) + "/exit\n\n"
+        result, endpoint = self.run_agent(responses, stdin, timeout=30)
+        self.assertIn("[context] Compacted 1 message(s)", result.stdout)
+        # The summarize request is buffered and single-shot.
+        summarize = self.summarize_request(endpoint)
+        self.assertIsNotNone(summarize)
+        self.assertNotIn("stream", summarize)
+        payload = summarize["messages"][1]["content"]
+        self.assertIn("Existing summary:\n(none)", payload)
+        self.assertIn("turn-01", payload)
+        # The fold is pinned as a system message in the next chat request.
+        followup = endpoint.requests[-1]
+        pinned = self.pinned_summary(followup)
+        self.assertIsNotNone(pinned)
+        self.assertIn("folded everything so far", pinned["content"])
+        contents = [m.get("content") or "" for m in followup["messages"]]
+        self.assertNotIn("turn-01", contents)
+        self.assertIn("turn-03", contents)
+        self.assertIn("turn-12", contents)
+        self.assertIn(", compacted ×1", result.stdout)
+
+    def test_auto_compaction_is_rate_limited(self):
+        responses = [text_response(f"answer-{index:02d}") for index in range(1, 12)]
+        responses.append(text_response("folded everything so far"))
+        responses.extend(text_response(f"answer-{index:02d}") for index in range(12, 14))
+        stdin = "".join(f"turn-{index:02d}\n\n" for index in range(1, 14)) + "/exit\n\n"
+        result, endpoint = self.run_agent(responses, stdin, timeout=30)
+        self.assertEqual(result.stdout.count("[context] Compacted"), 1)
+        # Overflows within the rate-limit window drop instead of
+        # re-querying the endpoint for a fresh fold.
+        summarize_count = sum(
+            1
+            for request in endpoint.requests
+            if request.get("messages")
+            and request["messages"][0]["role"] == "system"
+            and "running summary" in request["messages"][0]["content"]
+        )
+        self.assertEqual(summarize_count, 1)
+        self.assertIn("[context] Dropped the oldest non-system message.", result.stdout)
+        self.assertIn(", compacted ×1", result.stdout)
+        followup = endpoint.requests[-1]
+        self.assertIsNotNone(self.pinned_summary(followup))
+        contents = [m.get("content") or "" for m in followup["messages"]]
+        self.assertNotIn("turn-01", contents)
+        self.assertNotIn("turn-02", contents)
+        self.assertIn("turn-03", contents)
+
+    def test_auto_compaction_fold_is_announced_and_marked(self):
+        # The fold's summarize round trip used to block silently between
+        # requests: no working indicator, no interrupt, just a stuck
+        # prompt until the reply landed. The fold now says so before its
+        # request runs, and the request markers that bracket a model round
+        # bracket it too — what the TUI turns into its working border and
+        # what keeps the ESC gesture live.
+        responses = [text_response(f"answer-{index:02d}") for index in range(1, 12)]
+        responses.append(text_response("folded everything so far"))
+        responses.extend(text_response(f"answer-{index:02d}") for index in range(12, 14))
+        stdin = "".join(f"turn-{index:02d}\n\n" for index in range(1, 14)) + "/exit\n\n"
+        result, endpoint = self.run_agent(responses, stdin, timeout=30)
+        folding = result.stdout.index("[context] Folding")
+        compacted = result.stdout.index("[context] Compacted")
+        self.assertLess(folding, compacted)
+        window = result.stdout[folding:compacted]
+        self.assertIn("[AI request active]", window)
+        self.assertIn("[AI request inactive]", window)
+        # The fold lands between one response's stream and the reprint
+        # check, so the response that triggered it must still print
+        # exactly once.
+        for index in range(1, 14):
+            self.assertLessEqual(result.stdout.count(f"answer-{index:02d}"), 1)
+
+    def test_esc_during_compaction_fold_keeps_the_session(self):
+        # ESC is the interrupt gesture while the agent is busy, and a
+        # running fold now counts as busy. ESC unwinds it, the window is
+        # left un-folded (an explicit /compact that fails never prunes on
+        # its own), and the spent interrupt must not leak to the idle
+        # prompt, where it would read as Ctrl+C and end the run instead
+        # of keeping the session alive.
+        endpoint = Endpoint(
+            [
+                text_response("turn-one-done"),
+                text_response("turn-two-done"),
+                text_response("turn-three-done"),
+            ],
+            summarize_response=text_response("folded-state"),
+            summarize_delay=8,
+        )
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "30",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "NO_COLOR": "1",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        os.close(slave)
+
+        register_pty_cleanup(self, process, master)
+
+        output = b""
+        output += read_until(master, b"[You]: ", 10)
+        os.write(master, b"alpha\r")
+        output += read_until(master, b"turn-one-done", 10)
+        output += read_until(master, b"[You]: ", 5)
+        os.write(master, b"beta\r")
+        output += read_until(master, b"turn-two-done", 10)
+        output += read_until(master, b"[You]: ", 5)
+        os.write(master, b"/compact\r")
+        output += read_until(master, b"[context] Folding 2 message(s)", 10)
+        # The fold hangs on its delayed summarize reply: ESC unwinds it.
+        os.write(master, b"\x1b")
+        output += read_until(master, b"[request interrupted]", 10)
+        # The next prompt is still served and answered: the session
+        # survived the interrupt the fold consumed.
+        output += read_until(master, b"[You]: ", 5)
+        os.write(master, b"gamma\r")
+        output += read_until(master, b"turn-three-done", 10)
+        os.write(master, b"/exit\r")
+        output += read_until(master, b"[bye]", 5)
+        self.assertIn(b"[context] Folding 2 message(s)", output)
+        self.assertIn(b"[request interrupted]", output)
+        self.assertNotIn(b"[context] Compacted", output)
+        self.assertIn(b"turn-three-done", output)
+
+    def test_compaction_failure_falls_back_to_plain_drop(self):
+        responses = [text_response(f"answer-{index:02d}") for index in range(1, 12)]
+        responses.append(text_response(""))  # broken summarize reply
+        responses.extend(text_response(f"answer-{index:02d}") for index in range(12, 14))
+        stdin = "".join(f"turn-{index:02d}\n\n" for index in range(1, 14)) + "/exit\n\n"
+        result, endpoint = self.run_agent(responses, stdin, timeout=30)
+        self.assertNotIn("[context] Compacted", result.stdout)
+        self.assertIn("[context] Dropped the oldest non-system message.", result.stdout)
+        self.assertIn("answer-13", result.stdout)
+        followup = endpoint.requests[-1]
+        self.assertIsNone(self.pinned_summary(followup))
+        contents = [m.get("content") or "" for m in followup["messages"]]
+        self.assertNotIn("turn-01", contents)
+        self.assertIn("turn-03", contents)
+        self.assertNotIn(", compacted", result.stdout)
+
+    def test_compact_command_folds_older_half(self):
+        result, endpoint = self.run_agent(
+            [
+                text_response("answer-01"),
+                text_response("answer-02"),
+                text_response("folded: goal and decisions"),
+                text_response("answer-03"),
+            ],
+            "turn-01\n\nturn-02\n\n/compact\n\nturn-03\n\n/exit\n\n",
+            timeout=30,
+        )
+        self.assertIn("[context] Compacted 2 message(s)", result.stdout)
+        summarize = self.summarize_request(endpoint)
+        self.assertIsNotNone(summarize)
+        self.assertIn("Existing summary:\n(none)", summarize["messages"][1]["content"])
+        followup = endpoint.requests[-1]
+        pinned = self.pinned_summary(followup)
+        self.assertIsNotNone(pinned)
+        self.assertIn("folded: goal and decisions", pinned["content"])
+        contents = [m.get("content") or "" for m in followup["messages"]]
+        self.assertNotIn("turn-01", contents)
+        self.assertIn("turn-02", contents)
+        self.assertIn(", compacted ×1", result.stdout)
+
+    def test_compact_command_with_little_conversation_refuses(self):
+        result, endpoint = self.run_agent(
+            [text_response("answer-01")],
+            "turn-01\n\n/compact\n\n/exit\n\n",
+        )
+        self.assertIn("[context] Too little conversation to compact safely yet.", result.stdout)
+        self.assertNotIn("[context] Compacted", result.stdout)
+        self.assertEqual(len(endpoint.requests), 1)
+
+    def test_thinking_effort_is_sent_when_configured(self):
+        result, endpoint = self.run_agent(
+            [text_response("done")],
+            "diagnose\n\n/exit\n\n",
+            extra_env={"AI_THINKING": "low"},
+        )
+        self.assertIn("thinking: low", result.stdout)
+        self.assertEqual(endpoint.requests[0]["reasoning_effort"], "low")
+
+    def test_thinking_effort_is_absent_by_default(self):
+        result, endpoint = self.run_agent(
+            [text_response("done")],
+            "diagnose\n\n/exit\n\n",
+        )
+        self.assertIn("thinking: auto", result.stdout)
+        self.assertNotIn("reasoning_effort", endpoint.requests[0])
+
+    def test_invalid_thinking_effort_is_rejected(self):
+        process = subprocess.run(
+            [EXECUTABLE],
+            input="diagnose\n\n/exit\n\n",
+            text=True,
+            capture_output=True,
+            env={
+                "AI_API_URL": "http://127.0.0.1:1/v1",
+                "AI_THINKING": "medium",
+            },
+            timeout=5,
+        )
+        self.assertEqual(process.returncode, 2)
+        self.assertIn("AI_THINKING is invalid", process.stdout + process.stderr)
+
+    def test_think_flag_supplies_effort(self):
+        process, endpoint = self.run_agent_raw(
+            [text_response("done")],
+            ["--think", "high"],
+            input=b"diagnose\n\n/exit\n\n",
+        )
+        self.assertIn(b"thinking: high", process.stdout)
+        self.assertEqual(endpoint.requests[0]["reasoning_effort"], "high")
+
+    def test_think_flag_wins_over_environment(self):
+        endpoint = Endpoint([text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        process = subprocess.run(
+            [EXECUTABLE, "--think", "high"],
+            input="diagnose\n\n/exit\n\n",
+            text=True,
+            capture_output=True,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "2",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "AI_THINKING": "low",
+                "PATH": os.environ["PATH"],
+            },
+            timeout=10,
+            check=True,
+        )
+        self.assertIn("thinking: high", process.stdout)
+        self.assertEqual(endpoint.requests[0]["reasoning_effort"], "high")
+
+    def test_think_flag_rejects_invalid_values(self):
+        invalid = (
+            ["--think", "medium", "-e", "x"],
+            ["--think", "none", "-e", "x"],
+            ["--think", "sideways", "-e", "x"],
+            ["--think", "", "-e", "x"],
+            # A trailing --think has no value to read at all.
+            ["-e", "x", "--think"],
+        )
+        for args in invalid:
+            with self.subTest(args=args):
+                process = subprocess.run(
+                    [EXECUTABLE, *args],
+                    input="",
+                    text=True,
+                    capture_output=True,
+                    env={"PATH": os.environ["PATH"]},
+                    timeout=5,
+                )
+                self.assertEqual(process.returncode, 2)
+
+    def test_thinking_effort_environment_is_case_insensitive(self):
+        result, endpoint = self.run_agent(
+            [text_response("done")],
+            "diagnose\n\n/exit\n\n",
+            extra_env={"AI_THINKING": "HIGH"},
+        )
+        self.assertIn("thinking: high", result.stdout)
+        self.assertEqual(endpoint.requests[0]["reasoning_effort"], "high")
+
+    def test_invalid_wrapup_rounds_is_rejected(self):
+        process = subprocess.run(
+            [EXECUTABLE],
+            input="diagnose\n\n/exit\n\n",
+            text=True,
+            capture_output=True,
+            env={
+                "AI_API_URL": "http://127.0.0.1:1/v1",
+                "AI_WRAPUP_ROUNDS": "-2",
+            },
+            timeout=5,
+        )
+        self.assertEqual(process.returncode, 2)
+        self.assertIn("AI_WRAPUP_ROUNDS is invalid", process.stdout + process.stderr)
+
+    # Every response keeps the round loop alive, so the notices land at
+    # the configured rounds: soft at 2, final at max-1 = 3, stop at 4.
+    def test_wrapup_notice_lands_between_soft_and_final_rounds(self):
+        result, endpoint = self.run_agent(
+            [named_tool_response("list_dir", {"path": "."}) for _ in range(4)],
+            "diagnose\n\n/exit\n\n",
+            tool_rounds="4",
+            extra_env={"AI_WRAPUP_ROUNDS": "2"},
+        )
+        self.assertIn("[wrap-up notice sent after 2 tool rounds]", result.stdout)
+        self.assertIn("[final-round notice sent]", result.stdout)
+        self.assertIn("Stopped after 4 tool rounds", result.stdout)
+        self.assertEqual(len(endpoint.requests), 4)
+        # The notice rides as the newest user message of the window; the
+        # pinned read ledger block (this session listed ".") trails the
+        # window, so the last message is that block, not the notice.
+        messages = endpoint.requests[2]["messages"]
+        self.assertEqual(messages[-1]["role"], "system")
+        self.assertIn("[read this session] . (dir)", messages[-1]["content"])
+        users = [message for message in messages if message["role"] == "user"]
+        self.assertIn("you have already used 2 tool rounds", users[-1]["content"])
+        messages = endpoint.requests[3]["messages"]
+        self.assertEqual(messages[-1]["role"], "system")
+        users = [message for message in messages if message["role"] == "user"]
+        self.assertIn("last response before the 4-round limit", users[-1]["content"])
+        # Earlier requests carry no notice.
+        for request in endpoint.requests[:2]:
+            for message in request["messages"]:
+                self.assertNotIn("SYSTEM NOTICE", message.get("content") or "")
+
+    def test_wrapup_notice_names_a_reading_stall(self):
+        # Endless reading is the drift the wrap-up guard exists for, so
+        # the soft notice names it when no patch has landed: the screen
+        # suffix marks it and the notice carries the stall clause.
+        result, endpoint = self.run_agent(
+            [named_tool_response("list_dir", {"path": "."}) for _ in range(4)],
+            "diagnose\n\n/exit\n\n",
+            tool_rounds="4",
+            extra_env={"AI_WRAPUP_ROUNDS": "2"},
+        )
+        self.assertIn(
+            "[wrap-up notice sent after 2 tool rounds] (no patch applied yet)",
+            result.stdout,
+        )
+        messages = endpoint.requests[2]["messages"]
+        users = [message for message in messages if message["role"] == "user"]
+        self.assertIn("you have already used 2 tool rounds", users[-1]["content"])
+        self.assertIn(
+            "You have not applied a patch yet: if this task calls for "
+            "changes, land the first one now.",
+            users[-1]["content"],
+        )
+
+    # The final-round notice follows the round limit, not the wrapup
+    # threshold: any turn that reaches its last allowed round is warned,
+    # because the model would otherwise be cut off mid-stride. So silence
+    # needs a turn that simply finishes far below both marks.
+    def test_wrapup_notices_stay_silent_below_threshold(self):
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("list_dir", {"path": "."}),
+                named_tool_response("list_dir", {"path": "."}),
+                text_response("done"),
+            ],
+            "diagnose\n\n/exit\n\n",
+        )
+        self.assertNotIn("wrap-up notice", result.stdout)
+        self.assertNotIn("final-round notice", result.stdout)
+        self.assertIn("done", result.stdout)
+        self.assertEqual(len(endpoint.requests), 3)
+        for request in endpoint.requests:
+            for message in request["messages"]:
+                self.assertNotIn("SYSTEM NOTICE", message.get("content") or "")
+
+    def test_wrapup_notices_can_be_disabled(self):
+        result, endpoint = self.run_agent(
+            [named_tool_response("list_dir", {"path": "."}) for _ in range(4)],
+            "diagnose\n\n/exit\n\n",
+            tool_rounds="4",
+            extra_env={"AI_WRAPUP_ROUNDS": "0"},
+        )
+        self.assertNotIn("wrap-up notice", result.stdout)
+        self.assertNotIn("final-round notice", result.stdout)
+        self.assertIn("Stopped after 4 tool rounds", result.stdout)
+        for request in endpoint.requests:
+            for message in request["messages"]:
+                self.assertNotIn("SYSTEM NOTICE", message.get("content") or "")
+
+    def run_config_agent(self, home, text="diagnose\n\n/exit\n\n"):
+        return self.run_agent(
+            [text_response("done")],
+            text,
+            extra_env={"HOME": home},
+        )
+
+    def test_config_file_supplies_settings(self):
+        home = self.make_home('# comment\n\nAI_MODEL = "quoted model"\nAI_TOOL_ROUNDS = 7\n')
+        result, _ = self.run_config_agent(home)
+        self.assertIn("Model: quoted model", result.stdout)
+        self.assertIn("tool rounds: 7", result.stdout)
+
+    def test_config_file_supplies_thinking_effort(self):
+        home = self.make_home("AI_THINKING=high\n")
+        result, endpoint = self.run_config_agent(home)
+        self.assertIn("thinking: high", result.stdout)
+        self.assertEqual(endpoint.requests[0]["reasoning_effort"], "high")
+
+    def test_think_flag_wins_over_config_file(self):
+        home = self.make_home("AI_THINKING=low\n")
+        endpoint = Endpoint([text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        process = subprocess.run(
+            [EXECUTABLE, "--think", "high"],
+            input="diagnose\n\n/exit\n\n",
+            text=True,
+            capture_output=True,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "2",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "HOME": home,
+                "PATH": os.environ["PATH"],
+            },
+            timeout=10,
+            check=True,
+        )
+        self.assertIn("thinking: high", process.stdout)
+        self.assertEqual(endpoint.requests[0]["reasoning_effort"], "high")
+
+    def test_think_flag_off_maps_to_none(self):
+        # off is the one value that changes on the wire: the endpoint
+        # expects reasoning_effort "none", whatever case the user typed.
+        for level in ("off", "OFF", "Off"):
+            with self.subTest(level=level):
+                process, endpoint = self.run_agent_raw(
+                    [text_response("done")],
+                    ["--think", level],
+                    input=b"diagnose\n\n/exit\n\n",
+                )
+                self.assertEqual(process.returncode, 0)
+                self.assertIn(b"thinking: none", process.stdout)
+                self.assertEqual(endpoint.requests[0]["reasoning_effort"], "none")
+
+    def test_config_file_duplicate_key_last_wins(self):
+        home = self.make_home("AI_MODEL=first\nAI_MODEL=second\n")
+        result, _ = self.run_config_agent(home)
+        self.assertIn("Model: second", result.stdout)
+
+    def test_config_file_environment_wins(self):
+        home = self.make_home("AI_MODEL=file-model\n")
+        result, _ = self.run_config_agent(home)
+        self.assertIn("Model: file-model", result.stdout)
+        result, _ = self.run_agent(
+            [text_response("done")],
+            "diagnose\n\n/exit\n\n",
+            extra_env={"HOME": home, "AI_MODEL": "env-model"},
+        )
+        self.assertIn("Model: env-model", result.stdout)
+        self.assertNotIn("file-model", result.stdout)
+
+    def test_config_file_flag_wins_over_file_and_environment(self):
+        home = self.make_home("AI_MODEL=file-model\n")
+        result, _ = self.run_agent(
+            [text_response("done")],
+            "diagnose\n\n/exit\n\n",
+            model="flag-model",
+            extra_env={"HOME": home, "AI_MODEL": "env-model"},
+        )
+        self.assertIn("Model: flag-model", result.stdout)
+
+    def test_config_file_missing_is_silent(self):
+        home = self.make_home()
+        result, _ = self.run_config_agent(home)
+        self.assertIn("tool rounds: 128", result.stdout)
+        self.assertNotIn(".ai/config", result.stdout + result.stderr)
+
+    def test_config_file_unknown_key_is_rejected(self):
+        home = self.make_home("AI_MODELL=x\n")
+        process = subprocess.run(
+            [EXECUTABLE],
+            input="diagnose\n\n/exit\n\n",
+            text=True,
+            capture_output=True,
+            env={
+                "AI_API_URL": "http://127.0.0.1:1/v1",
+                "PATH": os.environ["PATH"],
+                "HOME": home,
+            },
+            timeout=5,
+        )
+        self.assertEqual(process.returncode, 2)
+        self.assertIn("unknown key AI_MODELL", process.stderr)
+
+    def test_config_file_malformed_line_is_rejected(self):
+        home = self.make_home("AI_MODEL=ok\njust a line\n")
+        process = subprocess.run(
+            [EXECUTABLE],
+            input="diagnose\n\n/exit\n\n",
+            text=True,
+            capture_output=True,
+            env={
+                "AI_API_URL": "http://127.0.0.1:1/v1",
+                "PATH": os.environ["PATH"],
+                "HOME": home,
+            },
+            timeout=5,
+        )
+        self.assertEqual(process.returncode, 2)
+        self.assertIn("malformed line", process.stderr)
+
+    def test_config_file_values_pass_through_validation(self):
+        home = self.make_home("AI_TOOL_ROUNDS=1025\n")
+        process = subprocess.run(
+            [EXECUTABLE],
+            input="diagnose\n\n/exit\n\n",
+            text=True,
+            capture_output=True,
+            env={
+                "AI_API_URL": "http://127.0.0.1:1/v1",
+                "PATH": os.environ["PATH"],
+                "HOME": home,
+            },
+            timeout=5,
+        )
+        self.assertEqual(process.returncode, 2)
+        self.assertIn("AI_TOOL_ROUNDS is invalid", process.stdout + process.stderr)
+
+    def test_config_file_api_key_permission_warning(self):
+        home = self.make_home("AI_API_KEY=secret\n", mode=0o644)
+        result, _ = self.run_config_agent(home)
+        self.assertIn("world-readable", result.stderr)
+        os.chmod(os.path.join(home, ".ai", "config"), 0o600)
+        result, _ = self.run_config_agent(home)
+        self.assertNotIn("world-readable", result.stderr)
+
+    def test_init_config_writes_private_template(self):
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        process = subprocess.run(
+            [EXECUTABLE, "--init-config"],
+            text=True,
+            capture_output=True,
+            env={"PATH": os.environ["PATH"], "HOME": home},
+            timeout=5,
+        )
+        self.assertEqual(process.returncode, 0)
+        self.assertIn("wrote", process.stdout)
+        path = os.path.join(home, ".ai", "config")
+        with open(path, encoding="utf-8") as handle:
+            content = handle.read()
+        self.assertIn("#AI_MODEL=glm-5.3", content)
+        self.assertTrue(content.startswith("#"))
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(os.path.join(home, ".ai")).st_mode & 0o777, 0o700)
+        # Every template line is commented, so running against the fresh
+        # file leaves every default in place.
+        result, _ = self.run_agent(
+            [text_response("done")],
+            "diagnose\n\n/exit\n\n",
+            extra_env={"HOME": home},
+        )
+        self.assertIn("tool rounds: 128", result.stdout)
+
+    def test_init_config_refuses_overwrite(self):
+        home = self.make_home("AI_MODEL=keep\n")
+        process = subprocess.run(
+            [EXECUTABLE, "--init-config"],
+            text=True,
+            capture_output=True,
+            env={"PATH": os.environ["PATH"], "HOME": home},
+            timeout=5,
+        )
+        self.assertEqual(process.returncode, 1)
+        self.assertIn("already exists", process.stderr)
+        with open(os.path.join(home, ".ai", "config"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "AI_MODEL=keep\n")
+
+    def test_init_config_requires_home(self):
+        process = subprocess.run(
+            [EXECUTABLE, "--init-config"],
+            text=True,
+            capture_output=True,
+            env={"PATH": os.environ["PATH"]},
+            timeout=5,
+        )
+        self.assertEqual(process.returncode, 1)
+        self.assertIn("HOME is not set", process.stderr)
+
+    def test_default_run_is_ephemeral(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            result, endpoint = self.run_agent(
+                [text_response("ok")],
+                "hello\n\n/exit\n\n",
+                cwd=workspace,
+            )
+            self.assertFalse(os.path.exists(os.path.join(workspace, ".ai")))
+        self.assertIn("Session: ephemeral", result.stdout)
+        self.assertIn("(-S <name> saves it)", result.stdout)
+
+    def test_streamed_text_prints_once_with_header(self):
+        result, endpoint = self.run_agent(
+            [sse_response(deltas=["Hello", " streamed", " world"])],
+            "go\n\n/exit\n\n",
+        )
+        self.assertEqual(result.stdout.count("[AI Response]:"), 1)
+        self.assertIn("Hello streamed world", result.stdout)
+        self.assertIs(endpoint.requests[0].get("stream"), True)
+
+    def test_streamed_control_bytes_print_visible_not_raw(self):
+        # A "ESC ( 0" in streamed text used to leave the terminal in the
+        # DEC graphics charset, garbling every later line. The screen copy
+        # must show the bytes escaped; the model keeps the raw text.
+        result, endpoint = self.run_agent(
+            [sse_response(deltas=["before\u001b(0after", "\u000e tail"])],
+            "go\n\n/exit\n\n",
+        )
+        self.assertIn("before\\x1b(0after\\x0e tail", result.stdout)
+        self.assertNotIn("\u001b", result.stdout)
+        self.assertNotIn("\u000e", result.stdout)
+
+    def test_command_output_control_bytes_print_visible(self):
+        arguments = json.dumps({"command": "printf 'x\\033(0y\\n'"})
+        result, endpoint = self.run_agent(
+            [
+                sse_response(
+                    tool_call_deltas=[
+                        {
+                            "index": 0,
+                            "id": "call-1",
+                            "type": "function",
+                            "function": {
+                                "name": "run_terminal_command",
+                                "arguments": arguments,
+                            },
+                        }
+                    ]
+                ),
+                text_response("done"),
+            ],
+            "diagnose\n\na\n\n\n/exit\n\n",
+        )
+        self.assertIn("x\\x1b(0y", result.stdout)
+        self.assertNotIn("\x1b(", result.stdout)
+        replies = self.tool_replies(endpoint)
+        self.assertIn("\x1b(0y", replies[0]["content"])
+
+    def test_endpoint_error_message_control_bytes_print_visible(self):
+        body = json.dumps({"error": {"message": "boom\u001b(0now"}}).encode()
+        response = (
+            b"HTTP/1.1 400 Bad Request\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: "
+            + str(len(body)).encode()
+            + b"\r\n"
+            b"Connection: close\r\n\r\n"
+            + body
+        )
+        result, endpoint = self.run_agent([response], "go\n\n/exit\n\n")
+        self.assertIn("boom\\x1b(0now", result.stdout)
+        self.assertNotIn("\x1b(", result.stdout)
+
+    def test_refresh_command_without_tty_reports_instead_of_writing_bytes(self):
+        # /refresh re-applies the startup charset heal; with stdout piped
+        # (as here, and under the TUI) it must say so instead of writing
+        # the ESC ( B / SI control bytes into the pipe.
+        result, endpoint = self.run_agent(
+            [text_response("unused")],
+            "/refresh\n\n/exit\n\n",
+        )
+        self.assertIn("[refresh] nothing to restore: stdout is not a terminal", result.stdout)
+        self.assertNotIn("\x1b(", result.stdout)
+        self.assertEqual(endpoint.requests, [])
+
+    def test_streamed_tool_call_arguments_assemble_across_deltas(self):
+        result, endpoint = self.run_agent(
+            [
+                sse_response(
+                    tool_call_deltas=[
+                        {
+                            "index": 0,
+                            "id": "call-1",
+                            "type": "function",
+                            "function": {
+                                "name": "run_terminal_command",
+                                "arguments": '{"comm',
+                            },
+                        },
+                        {"index": 0, "function": {"arguments": 'and": "echo hi"}'}},
+                    ]
+                ),
+                text_response("done"),
+            ],
+            "diagnose\n\na\n\n\n/exit\n\n",
+        )
+        self.assertIn("[AI requests command]: echo hi", result.stdout)
+        self.assertIn("hi", result.stdout)
+        replies = self.tool_replies(endpoint)
+        self.assertIn("hi", replies[0]["content"])
+
+    def test_streamed_tool_arguments_overflow_is_reported_per_call(self):
+        # A patch whose streamed arguments outrun the delivery bound is one
+        # broken call, not a broken stream: the sibling call in the same
+        # round still runs, the oversize call answers with the tool, the
+        # bound, and the recovery, and the model sees that error in the
+        # next request so it can retry with smaller patches.
+        oversized = json.dumps({"patch": "b" * 90000})
+        result, endpoint = self.run_agent(
+            [
+                sse_response(
+                    tool_call_deltas=[
+                        {
+                            "index": 0,
+                            "id": "call-oversize",
+                            "type": "function",
+                            "function": {
+                                "name": "apply_patch",
+                                "arguments": oversized[0:30000],
+                            },
+                        },
+                        {"index": 0, "function": {"arguments": oversized[30000:60000]}},
+                        {"index": 0, "function": {"arguments": oversized[60000:]}},
+                        {
+                            "index": 1,
+                            "id": "call-healthy",
+                            "type": "function",
+                            "function": {
+                                "name": "run_terminal_command",
+                                "arguments": '{"command": "echo hi"}',
+                            },
+                        },
+                    ]
+                ),
+                text_response("done"),
+            ],
+            "diagnose\n\na\n\n\n/exit\n\n",
+        )
+        self.assertIn("[AI requests command]: echo hi", result.stdout)
+        self.assertIn("hi", result.stdout)
+        self.assertIn(
+            "Error: the apply_patch call exceeded the 82944 byte "
+            "streamed-argument limit and its arguments were discarded, "
+            "so nothing ran. Land the change as smaller patches, one file "
+            "per apply_patch call, and read only the range you need.",
+            result.stdout,
+        )
+        self.assertIn("done", result.stdout)
+        replies = self.tool_replies(endpoint)
+        self.assertIn(
+            "exceeded the 82944 byte streamed-argument limit", replies[0]["content"]
+        )
+        self.assertIn("hi", replies[1]["content"])
+
+    def test_streamed_argument_bound_is_derived_from_the_patch_limit(self):
+        # The delivery bound must stay derived arithmetic, not a magic
+        # number that drifts from the tool layer: a full patch arrives
+        # JSON-escaped, worst case roughly doubling it, so the stream limit
+        # is 2 * MAX_PATCH plus the command buffer and headroom, and the
+        # dispatcher reports that same number in its recovery message.
+        with open(os.path.join(ROOT, "tool.h"), encoding="utf-8") as header:
+            defines = header.read()
+        self.assertIn("#define MAX_PATCH (36 * 1024)", defines)
+        self.assertIn(
+            "#define MAX_STREAM_ARGUMENTS (2 * MAX_PATCH + MAX_COMMAND + 1024)",
+            defines,
+        )
+        self.assertNotIn("#define MAX_PATCH (64 * 1024)", defines)
+
+    def test_stream_falls_back_to_buffered_json(self):
+        result, endpoint = self.run_agent(
+            [text_response("buffered")],
+            "go\n\n/exit\n\n",
+        )
+        self.assertEqual(result.stdout.count("[AI Response]:"), 1)
+        self.assertIn("buffered", result.stdout)
+        self.assertIs(endpoint.requests[0].get("stream"), True)
+
+    def test_stream_ignores_comments_and_metadata_fields(self):
+        result, _ = self.run_agent(
+            [
+                sse_response(
+                    deltas=["alpha", "beta"],
+                    extra_lines=[": keep-alive", "event: delta", "id: 42", "retry: 100"],
+                )
+            ],
+            "go\n\n/exit\n\n",
+        )
+        self.assertIn("alphabeta", result.stdout)
+        self.assertNotIn("keep-alive", result.stdout)
+        self.assertNotIn("retry", result.stdout)
+        self.assertNotIn("event", result.stdout)
+
+    def test_stream_reports_midstream_error(self):
+        result, _ = self.run_agent(
+            [
+                sse_response(
+                    deltas=["partial"],
+                    extra_lines=[
+                        "data: " + json.dumps({"error": {"message": "boom"}})
+                    ],
+                )
+            ],
+            "go\n\n/exit\n\n",
+        )
+        self.assertIn("error: AI endpoint: boom", result.stdout)
+        # An explicit error event is definitive: no retry notice, no
+        # generic protocol-error companion line.
+        self.assertNotIn("retrying", result.stdout)
+        self.assertNotIn("Protocol error", result.stdout)
+        self.assertNotIn("Hello", result.stdout)
+
+    def test_stream_completes_without_done_marker(self):
+        result, _ = self.run_agent(
+            [sse_response(deltas=["tail-less"], done=False)],
+            "go\n\n/exit\n\n",
+        )
+        self.assertIn("tail-less", result.stdout)
+        self.assertEqual(result.stdout.count("[AI Response]:"), 1)
+
+    def test_streamed_usage_feeds_exit_summary(self):
+        result, _ = self.run_agent(
+            [
+                sse_response(
+                    deltas=["ok"],
+                    usage={
+                        "prompt_tokens": 12400,
+                        "completion_tokens": 3100,
+                        "total_tokens": 15500,
+                    },
+                )
+            ],
+            "go\n\n/exit\n\n",
+        )
+        self.assertIn(
+            "[usage] tokens: 12.4k in / 3.1k out, 1 rounds, context 12.4k",
+            result.stdout,
+        )
+
+    def test_stream_discards_reasoning_deltas_beyond_buffer(self):
+        # The raw stream is scanned and discarded, never retained: a stream
+        # larger than the response buffer (256 KiB) whose reasoning deltas
+        # carry no answer must still deliver the answer, on the first
+        # attempt, with no retry storm.
+        response = sse_response(deltas=["answer"], extra_lines=reasoning_storm(2600))
+        self.assertGreater(len(response), 262144)
+        result, endpoint = self.run_agent([response], "go\n\n/exit\n\n")
+        self.assertIn("answer", result.stdout)
+        self.assertNotIn("retrying", result.stdout)
+        self.assertNotIn("AI stream ended without content", result.stdout)
+        self.assertEqual(len(endpoint.requests), 1)
+
+    def test_stream_discards_reasoning_before_tool_call(self):
+        # The tool-call round is the same story: reasoning first, then the
+        # call, and the call must survive a reasoning storm that dwarfs the
+        # response buffer.
+        response = sse_response(
+            tool_call_deltas=[
+                {
+                    "index": 0,
+                    "id": "call-1",
+                    "type": "function",
+                    "function": {"name": "run_terminal_command", "arguments": '{"command": "echo hi"}'},
+                }
+            ],
+            extra_lines=reasoning_storm(2600),
+        )
+        self.assertGreater(len(response), 262144)
+        result, endpoint = self.run_agent(
+            [response, text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+        )
+        self.assertIn("[AI requests command]: echo hi", result.stdout)
+        self.assertIn("hi", result.stdout)
+        self.assertNotIn("retrying", result.stdout)
+        self.assertNotIn("AI stream ended without content", result.stdout)
+        self.assertEqual(len(endpoint.requests), 2)
+
+    def test_ai_stream_zero_sends_no_stream_flag(self):
+        result, endpoint = self.run_agent(
+            [text_response("plain")],
+            "go\n\n/exit\n\n",
+            extra_env={"AI_STREAM": "0"},
+        )
+        self.assertNotIn("stream", endpoint.requests[0])
+        self.assertEqual(result.stdout.count("[AI Response]:"), 1)
+        self.assertIn("plain", result.stdout)
+
+
+class BinaryTests(unittest.TestCase):
+    def test_version_includes_build_metadata(self):
+        version = subprocess.run(
+            [EXECUTABLE, "--version"], text=True, capture_output=True, check=True
+        ).stdout
+        # The first line carries the build provenance; the lines after it
+        # are the GNU-recommended license banner, pinned so the license
+        # statement cannot drift from the GPL-3.0-or-later file tags.
+        self.assertRegex(
+            version,
+            r"^ai 1\.0 \d{4}-\d{2}-\d{2} git-\S+\n"
+            r"Copyright \(C\) \d{4} .+\n"
+            r"License GPLv3\+: GNU GPL version 3 or later "
+            r"<https://gnu\.org/licenses/gpl\.html>\n"
+            r"This is free software: you are free to change and redistribute it\.\n"
+            r"There is NO WARRANTY, to the extent permitted by law\.\n$",
+        )
+        tui_version = subprocess.run(
+            [TUI_EXECUTABLE, "tui", "--version"], text=True, capture_output=True, check=True
+        ).stdout
+        self.assertRegex(tui_version, r"^ai tui 1\.0 \d{4}-\d{2}-\d{2} git-\S+\nCopyright")
+
+    def test_static_nx_and_relro(self):
+        executable = subprocess.run(
+            ["file", EXECUTABLE], text=True, capture_output=True, check=True
+        ).stdout
+        program_headers = subprocess.run(
+            ["readelf", "-lW", EXECUTABLE],
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout
+        self.assertIn("statically linked", executable)
+        self.assertRegex(program_headers, r"GNU_STACK\s+.*RW")
+        self.assertIn("GNU_RELRO", program_headers)
+
+
+if __name__ == "__main__":
+    unittest.main(testRunner=ProgressTestRunner)

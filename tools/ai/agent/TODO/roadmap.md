@@ -244,6 +244,31 @@ post-restructure tree (prompt.c:57-59, 61-63, 70-77); ONE_SHOT_PROMPT
 followed into the same shape — a "# One-shot mode" header and four
 bullets preserving every clause of the old run-on notice.
 
+Shipped (2026-12-14) from the agent-implements-its-own-roadmap loop:
+split-agent-tests.md (the 10,415-line `test/test_agent.py` split by
+feature into `test/python/` mirroring
+`tools/MicroEMACS/test/python/` — a harness.py module owning the
+runner, fake endpoint, response builders, and the AgentHarness base,
+and seven feature files: test_agent.py 108, test_session.py 42,
+test_tools.py 95, test_jobs.py 25, test_steering.py 29, test_tui.py
+53, test_memory.py 12 — 364 agent tests plus test_lisp.py's 36 moved
+and test_ai.py's 4, count equality holding exactly; the Makefile
+enumerates each file explicitly — never discovery — so test_ai.py
+stays out of `make test` and inside `test-ai`; lint_pins.py's
+TEST_FILES grew to all eight pin-carrying files, the pins following
+the tests, AGENT_DIR gained a dirname level, resolve_target a
+test/python candidate so bare `test_agent.py:NN` cites keep
+resolving, and the self-test's scratch tree moved with TEST_FILES;
+the five stale TODO anchors repathed — add-pin-lint.md's ledger pin
+re-anchored to test_session.py:277 — and the live lint commands in
+doc/Agent.md and both ai-agent-assign skill copies repathed; the
+supervised run did the split and had the suite green once, then
+degraded through 31 compactions to an empty response with a timeout
+killing its resume, and the maintainer finished the touchpoints by
+hand; all gates green — lint 174 anchors / 119 message pins / 2
+allowlisted, the full suite per-file OK, build.sh -p static with
+relro and noexecstack, test-ai 4/4).
+
 ## Tier 2 — bigger bets
 
 Shipped (2026-11-23), all three, in the proposed build order:

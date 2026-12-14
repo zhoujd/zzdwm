@@ -1,0 +1,2756 @@
+"""TUI tests: the tmux-capture matrix (borders, panes, streamed
+paint, heartbeats). Split from test/test_agent.py."""
+# SPDX-License-Identifier: GPL-3.0-or-later
+import fcntl
+import json
+import os
+import pty
+import select
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+import unittest
+
+from harness import (
+    AgentHarness, EXECUTABLE, TUI_EXECUTABLE, read_until,
+    register_pty_cleanup, quiet_tmux_kill_session,
+    quiet_tmux_kill_server, tool_response, named_tool_response,
+    text_response, sse_response, task_state_response, ProgressTestRunner,
+    Endpoint, SlowResponse
+)
+
+class TuiTests(AgentHarness):
+
+    def test_tui_clean_removes_job_logs(self):
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        home_jobs, tmp_jobs = self.make_job_log_dirs(home)
+        open(os.path.join(home_jobs, "session-a-1.log"), "w").close()
+        open(os.path.join(tmp_jobs, "2.log"), "w").close()
+        result = self.run_clean(["tui", "--clean"], home)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stderr, "")
+        self.assertIn("[2 job logs cleaned]", result.stdout)
+        self.assertEqual(os.listdir(home_jobs), [])
+        self.assertEqual(os.listdir(tmp_jobs), [])
+
+    def test_live_steering_tty_heartbeat_sits_above_the_typed_line(self):
+        # The plain-terminal heartbeat used to print its counter on the very
+        # row the steering input is being typed on: its \r overwrote the
+        # typed text and the next typed characters overwrote the counter.
+        # The counter now owns the row above the input line, refreshed in
+        # place, and the first streamed content reclaims that row so the
+        # answer starts below the intact input line.
+        endpoint = Endpoint([SlowResponse([("late\n", 8)])])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "30",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "NO_COLOR": "1",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        os.close(slave)
+
+        register_pty_cleanup(self, process, master)
+
+        output = b""
+        output += read_until(master, b"[You]: ", 10)
+        os.write(master, b"redirect the plan\r")
+        output += read_until(master, b"[live steering active]", 10)
+        # The 3s heartbeat reserves its row; the typed line echoes onto the
+        # row below it instead of sharing the counter's.
+        output += read_until(master, b"[waiting for the model... 3s]", 10)
+        os.write(master, b"use smaller functions")
+        # The 6s repaint must put the counter back on its own row and
+        # re-echo the input line below it, not overwrite the typed text.
+        output += read_until(master, b"[waiting for the model... 6s]", 10)
+        # Content arrives when the 8s hold ends; it must reclaim the
+        # heartbeat row before the response prints.
+        output += read_until(master, b"[live steering queued]: use smaller functions", 15)
+        os.write(master, b"/exit\r")
+        output += read_until(master, b"[bye]", 5)
+        self.assertIn(
+            b"\r\33[K[waiting for the model... 3s] \r\r\nuse smaller functions", output
+        )
+        self.assertIn(
+            b"[waiting for the model... 6s] \r\33[1B\33[Kuse smaller functions", output
+        )
+        self.assertIn(b"\33[1A\33[Muse smaller functions", output)
+        self.assertIn(b"[AI Response]", output)
+        self.assertIn(b"late", output)
+
+    def test_live_steering_tty_enter_reclaims_the_heartbeat_row(self):
+        # Committing the steering line with Enter deletes the heartbeat row
+        # above it first, so the counter does not stay stranded above the
+        # transcript line that just committed.
+        endpoint = Endpoint([text_response("done")], delay=4.5)
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "10",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "NO_COLOR": "1",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        os.close(slave)
+
+        register_pty_cleanup(self, process, master)
+
+        output = b""
+        output += read_until(master, b"[You]: ", 10)
+        os.write(master, b"redirect the plan\r")
+        output += read_until(master, b"[live steering active]", 10)
+        # The line is typed first, so the 3s heartbeat's first show must
+        # re-echo it on the input row below the counter it reserves.
+        os.write(master, b"use smaller functions")
+        output += read_until(master, b"[waiting for the model... 3s]", 10)
+        os.write(master, b"\r")
+        output += read_until(master, b"[live steering queued]: use smaller functions", 10)
+        os.write(master, b"/exit\r")
+        output += read_until(master, b"[bye]", 5)
+        self.assertIn(
+            b"\r\33[K[waiting for the model... 3s] \r\r\nuse smaller functions", output
+        )
+        self.assertIn(b"\33[1A\33[Muse smaller functions\r\r\n", output)
+        self.assertIn(b"[AI Response]", output)
+        self.assertIn(b"done", output)
+
+    def test_tty_retry_notice_shares_the_heartbeat_row(self):
+        # A retry notice printed straight from the request thread moved the
+        # cursor underneath the heartbeat's row dance: the next repaint
+        # climbed onto the wrong row, stacked extra counter rows, and ate
+        # the notice itself. The notice now later-shows on the same status
+        # row as the heartbeat, and later heartbeats repaint over it.
+        class EmptyStreamAfter5s(SlowResponse):
+            # SSE headers, five seconds of silence, then a close with no
+            # events at all: an empty stream, which the retry loop treats
+            # as transient and retries.
+            def send(self, client):
+                client.sendall(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: text/event-stream\r\n"
+                    b"Transfer-Encoding: chunked\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                time.sleep(5)
+
+        endpoint = Endpoint([EmptyStreamAfter5s([("late\n", 0)]), SlowResponse([("late\n", 4)])])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "30",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "NO_COLOR": "1",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        os.close(slave)
+
+        register_pty_cleanup(self, process, master)
+
+        output = b""
+        output += read_until(master, b"[You]: ", 10)
+        os.write(master, b"hello\r")
+        output += read_until(master, b"[waiting for the model... 3s]", 10)
+        # The empty stream closes at 5s; the notice must appear as a
+        # later-show repaint of that same row, not a new line.
+        output += read_until(master, b"[retrying in 1s (attempt 2/5)]", 10)
+        output += read_until(master, b"[AI request inactive]", 25)
+        os.write(master, b"/exit\r")
+        output += read_until(master, b"[bye]", 5)
+        # The notice joined the status row: the later-show sequence, and a
+        # heartbeat repaint after it on the same row.
+        self.assertIn(b"\r\33[1A\33[K[retrying in 1s (attempt 2/5)]", output)
+        notice = output.find(b"[retrying in 1s (attempt 2/5)]")
+        beat = output.find(b"[waiting for the model... 6s]")
+        self.assertGreater(beat, notice)
+        self.assertIn(b"\r\33[1A\33[K[waiting for the model... 6s]", output)
+        # No row stacking: between the first heartbeat and the response
+        # header, the only newlines are the first show's row reserve and
+        # the header's own break, and the row is deleted exactly once.
+        start = output.find(b"[waiting for the model... 3s]")
+        end = output.find(b"[AI Response]")
+        window = output[start:end]
+        self.assertGreater(end, 0)
+        self.assertEqual(window.count(b"\r\n"), 2)
+        self.assertEqual(window.count(b"\33[M"), 1)
+        self.assertIn(b"late", output)
+        self.assertIn(b"[AI Response]", output)
+
+    def test_tty_error_line_survives_the_heartbeat_row_retries(self):
+        # When every retry is exhausted, the final error line used to be
+        # printed from the request thread straight into the heartbeat's
+        # row dance: a later repaint erased it, or the exit's row delete
+        # removed its row. The deferral keeps every refresh on the one
+        # status row and lands the error line intact below the row delete.
+        class EmptyStreamAfter5s(SlowResponse):
+            def send(self, client):
+                client.sendall(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: text/event-stream\r\n"
+                    b"Transfer-Encoding: chunked\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                time.sleep(5)
+
+        endpoint = Endpoint([EmptyStreamAfter5s([("late\n", 0)])])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "60",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "NO_COLOR": "1",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        os.close(slave)
+
+        register_pty_cleanup(self, process, master)
+
+        output = b""
+        output += read_until(master, b"[You]: ", 10)
+        os.write(master, b"hello\r")
+        output += read_until(master, b"[AI request inactive]", 45)
+        os.write(master, b"/exit\r")
+        output += read_until(master, b"[bye]", 5)
+        # One status row for the whole wait: the only newlines in the window
+        # are the first show's row reserve and the exit's line break below
+        # the row delete, and that delete is the only one. Every heartbeat
+        # and retry notice between them repaints the same row.
+        start = output.find(b"[waiting for the model... 3s]")
+        end = output.find(b"error: receive response")
+        self.assertGreater(start, 0)
+        self.assertGreater(end, start)
+        window = output[start:end]
+        self.assertEqual(window.count(b"\r\n"), 2)
+        self.assertEqual(window.count(b"\33[M"), 1)
+        self.assertGreaterEqual(window.count(b"[waiting for the model"), 3)
+        self.assertGreaterEqual(window.count(b"[retrying"), 2)
+        # The exit's single row delete sits right before the intact error
+        # line, and the closing marker follows it with nothing interleaved.
+        self.assertIn(b"\r\33[1A\33[M\r\nerror: receive response: Protocol error\r\n", output)
+        self.assertIn(b"Protocol error\r\n[AI request inactive]", output)
+
+    def test_tty_reconnect_heartbeat_names_a_down_network(self):
+        # A refused endpoint is the network being down, not the model
+        # thinking: the heartbeat names the wait a reconnect for as long
+        # as the backoff runs, and so does every retry notice.
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{port}/v1",
+                "AI_TIMEOUT_SECONDS": "30",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "NO_COLOR": "1",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        os.close(slave)
+
+        register_pty_cleanup(self, process, master)
+
+        output = b""
+        output += read_until(master, b"[You]: ", 10)
+        os.write(master, b"hello\r")
+        output += read_until(master, b"[reconnecting... 3s]", 10)
+        output += read_until(master, b"[AI request inactive]", 30)
+        os.write(master, b"/exit\r")
+        output += read_until(master, b"[bye]", 5)
+        self.assertIn(b"[reconnecting... 3s]", output)
+        self.assertNotIn(b"[waiting for the model", output)
+        self.assertGreaterEqual(output.count(b"[reconnecting in"), 2)
+        self.assertIn(b"error: connect", output)
+
+    def test_reset_connection_reconnects_and_reports_reconnected(self):
+        # A connection reset mid-request retries as a network reconnect,
+        # and once a connection lands again the backend tells the TUI so:
+        # [AI reconnected] is the marker its border keys the wait wording
+        # back on. Run under --ui to observe the marker the plain modes
+        # do not print.
+        class ResetFirstRequest(Endpoint):
+            def __init__(self, responses):
+                super().__init__(responses)
+                self.resets = 1
+
+            def handle(self, client):
+                if self.resets > 0:
+                    self.resets -= 1
+                    # A zero-second linger closes with RST, so the client
+                    # meets ECONNRESET mid-request instead of a clean
+                    # end-of-stream.
+                    client.setsockopt(
+                        socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                    )
+                    client.close()
+                    return
+                super().handle(client)
+
+        endpoint = ResetFirstRequest([text_response("recovered")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        result = subprocess.run(
+            [EXECUTABLE, "--ui"],
+            input="go\n\n/exit\n\n",
+            text=True,
+            capture_output=True,
+            timeout=30,
+            cwd=scratch.name,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "10",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+                "HOME": self.scratch_home(),
+            },
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("[reconnecting in 1s (attempt 2/5)]", result.stdout)
+        self.assertIn("[AI reconnected]", result.stdout)
+        self.assertNotIn("[retrying", result.stdout)
+        self.assertIn("recovered", result.stdout)
+        self.assertEqual(len(endpoint.requests), 1)
+
+    def test_tui_model_and_attachment_are_forwarded(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI option forwarding")
+        with tempfile.TemporaryDirectory() as workspace:
+            source = os.path.join(workspace, "source.txt")
+            with open(source, "w", encoding="utf-8") as handle:
+                handle.write("attached <value>")
+            endpoint = Endpoint([text_response("done")])
+            self.addCleanup(endpoint.thread.join, timeout=2)
+            self.addCleanup(endpoint.close)
+            server = f"ai-tui-options-{os.getpid()}"
+            quiet_tmux_kill_server()
+            self.addCleanup(quiet_tmux_kill_server)
+            environment = os.environ.copy()
+            environment["AI_API_URL"] = f"http://127.0.0.1:{endpoint.port}/v1"
+            environment["AI_TIMEOUT_SECONDS"] = "2"
+            environment["AI_COMMAND_TIMEOUT_SECONDS"] = "2"
+            environment["AI_MODEL"] = "environment-model"
+            subprocess.run(
+                [
+                    "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "120", "-y", "30",
+                    "-n", server, TUI_EXECUTABLE, "tui", "-C", workspace,
+                    "-f", "source.txt", "-m", "tui-model",
+                ],
+                env=environment,
+                check=True,
+                timeout=5,
+            )
+            self.addCleanup(
+                quiet_tmux_kill_session, server
+            )
+            time.sleep(0.5)
+            subprocess.run(["tmux", "send-keys", "-t", server, "explain"], check=True)
+            subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                if endpoint.requests:
+                    break
+                time.sleep(0.1)
+            self.assertTrue(endpoint.requests, "TUI did not reach the endpoint")
+            request = endpoint.requests[0]
+            self.assertEqual(request["model"], "tui-model")
+            content = request["messages"][-1]["content"]
+            self.assertIn('<file path="source.txt">\nattached &lt;value&gt;\n</file>', content)
+            self.assertTrue(content.endswith("explain"))
+            # C-Q is the one-press exit; F1 needs a pair now.
+            subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
+
+    def test_tui_workspace_scope_is_forwarded(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI workspace forwarding")
+        with tempfile.TemporaryDirectory() as workspace:
+            endpoint = Endpoint([tool_response("pwd"), text_response("done")])
+            self.addCleanup(endpoint.thread.join, timeout=2)
+            self.addCleanup(endpoint.close)
+            server = f"ai-tui-workspace-{os.getpid()}"
+            quiet_tmux_kill_server()
+            self.addCleanup(quiet_tmux_kill_server)
+            environment = os.environ.copy()
+            environment.update(
+                {
+                    "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                    "AI_TIMEOUT_SECONDS": "2",
+                    "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                    "PATH": os.environ["PATH"],
+                }
+            )
+            subprocess.run(
+                [
+                    "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                    "-n", server, TUI_EXECUTABLE, "tui", "-C", workspace,
+                    "--full-access",
+                ],
+                env=environment,
+                check=True,
+                timeout=5,
+            )
+            self.addCleanup(
+                quiet_tmux_kill_session, server
+            )
+            time.sleep(0.5)
+            subprocess.run(["tmux", "send-keys", "-t", server, "where"], check=True)
+            subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+            time.sleep(0.5)
+            deadline = time.monotonic() + 5
+            found = False
+            while time.monotonic() < deadline:
+                output = subprocess.run(
+                    ["tmux", "capture-pane", "-p", "-t", server],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                ).stdout
+                if workspace in output:
+                    found = True
+                    break
+                time.sleep(0.2)
+            self.assertTrue(found, f"workspace path not shown in TUI:\n{output}")
+
+    def test_tui_timeout_flag_is_forwarded(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI timeout forwarding")
+        endpoint = Endpoint([text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-timeout-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "2",
+                "AI_COMMAND_TIMEOUT_SECONDS": "600",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-n", server, TUI_EXECUTABLE, "tui", "-t", "17",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(
+            quiet_tmux_kill_session, server
+        )
+        found = False
+        output = ""
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            output = subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout
+            if "command timeout: 17s" in output:
+                found = True
+                break
+            time.sleep(0.2)
+        self.assertTrue(found, f"timeout banner not shown in TUI:\n{output}")
+
+    def test_tui_exec_path_overflow_refused_cleanly(self):
+        # /proc/self/exe reports the path of the running file, so a
+        # binary whose path is 4095 bytes long is the shallowest one
+        # that fills the 4096-byte executable_path buffer. The boundary
+        # matrix runs in test/test_execpath.c against synthetic link
+        # targets; this is the end-to-end check on the real binary.
+        with tempfile.TemporaryDirectory() as scratch:
+
+            def deep_copy(exec_len):
+                deep = os.path.join(scratch, "L%d" % exec_len, "deep")
+                os.makedirs(deep)
+                budget = exec_len - len("/tui")
+                while len(deep) + 1 + 200 <= budget:
+                    deep = os.path.join(deep, "d" * 200)
+                    os.makedirs(deep)
+                rest = budget - len(deep) - 1
+                if rest > 0:
+                    deep = os.path.join(deep, "d" * rest)
+                    os.makedirs(deep)
+                self.assertEqual(len(deep), budget)
+                tui = os.path.join(deep, "tui")
+                shutil.copy2(TUI_EXECUTABLE, tui)
+                os.chmod(tui, 0o755)
+                return tui
+
+            environment = {
+                "PATH": "/usr/bin:/bin",
+                "AI_API_URL": "http://127.0.0.1:1",
+            }
+            # One byte short of the boundary the resolver still
+            # succeeds and the run dies later in ncurses, so the
+            # refusal message must not appear: the message tracks the
+            # path length, not the missing terminal.
+            completed = subprocess.run(
+                [deep_copy(4094), "tui"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env=environment,
+            )
+            self.assertNotIn(
+                "unable to locate the ai executable", completed.stderr
+            )
+            # At the boundary the resolver refuses before ncurses ever
+            # starts.
+            completed = subprocess.run(
+                [deep_copy(4095), "tui"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env=environment,
+            )
+            self.assertEqual(completed.returncode, 1)
+            self.assertIn(
+                "unable to locate the ai executable", completed.stderr
+            )
+
+    def test_tui_think_flag_is_forwarded(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI --think forwarding")
+        endpoint = Endpoint([text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-think-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "2",
+                "AI_COMMAND_TIMEOUT_SECONDS": "600",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "120", "-y", "30",
+                "-n", server, TUI_EXECUTABLE, "tui", "--think", "high",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        found = False
+        output = ""
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            output = subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout
+            if "thinking: high" in output:
+                found = True
+                break
+            time.sleep(0.2)
+        self.assertTrue(found, f"thinking banner not shown in TUI:\n{output}")
+
+    def test_tui_load_flag_is_forwarded(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI --load forwarding")
+        with tempfile.TemporaryDirectory() as workspace:
+            init = os.path.join(workspace, "init.l")
+            with open(init, "w", encoding="utf-8") as handle:
+                handle.write('(ai-send "startup context: from init.l")\n')
+                handle.write(
+                    '(defun greet () (ai-print "greet-ran"))\n'
+                    '(ai-define-command "greet" "banner-counted command" #\'greet)\n'
+                )
+            endpoint = Endpoint([text_response("done")])
+            self.addCleanup(endpoint.thread.join, timeout=2)
+            self.addCleanup(endpoint.close)
+            server = f"ai-tui-load-{os.getpid()}"
+            quiet_tmux_kill_server()
+            self.addCleanup(quiet_tmux_kill_server)
+            environment = os.environ.copy()
+            environment.update(
+                {
+                    "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                    "AI_TIMEOUT_SECONDS": "2",
+                    "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                    "PATH": os.environ["PATH"],
+                }
+            )
+            subprocess.run(
+                [
+                    "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "120", "-y", "30",
+                    "-n", server, TUI_EXECUTABLE, "tui", "-C", workspace,
+                    "--load", "init.l",
+                ],
+                env=environment,
+                check=True,
+                timeout=5,
+            )
+            self.addCleanup(
+                quiet_tmux_kill_session, server
+            )
+            time.sleep(0.5)
+            # The backend banner tail lands in the thoughts pane and names
+            # the loaded Lisp surface, so the flag is visible at a glance.
+            banner = subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout
+            self.assertIn(
+                "Lisp plugins: 1 command(s) loaded; /plugins lists them.", banner
+            )
+            subprocess.run(["tmux", "send-keys", "-t", server, "explain"], check=True)
+            subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                if endpoint.requests:
+                    break
+                time.sleep(0.1)
+            self.assertTrue(endpoint.requests, "TUI did not reach the endpoint")
+            messages = endpoint.requests[0]["messages"]
+            injected = messages[-2]
+            self.assertEqual(injected["role"], "user")
+            self.assertIn("startup context: from init.l", injected["content"])
+            self.assertTrue(messages[-1]["content"].endswith("explain"))
+            # C-Q is the one-press exit; F1 needs a pair now.
+            subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
+
+    def launch_tui(self, server, args=()):
+        # Shared TUI-in-tmux scaffold: one unused response keeps the
+        # endpoint up; every Ctrl+C test drives keys through the pane.
+        endpoint = Endpoint([text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "2",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        # -s names the session (the other TUI tests use -n, a window name,
+        # which has-session cannot match); liveness checks need the session.
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-s", server, TUI_EXECUTABLE, "tui", *args,
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+
+        def pane_text():
+            return subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout
+
+        def session_alive():
+            return (
+                subprocess.run(
+                    ["tmux", "has-session", "-t", server],
+                    capture_output=True,
+                    timeout=5,
+                ).returncode
+                == 0
+            )
+
+        # The banner's last line is the sync point for "the TUI is up and
+        # the agent's output is flowing"; it stays visible at 24 rows.
+        deadline = time.monotonic() + 5
+        output = ""
+        while time.monotonic() < deadline:
+            output = pane_text()
+            if "Every command is shown" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("Every command is shown", output)
+        return pane_text, session_alive
+
+    def test_tui_double_ctrl_c_quits(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the double Ctrl+C quit")
+        server = f"ai-tui-ctrl-c-quit-{os.getpid()}"
+        _, session_alive = self.launch_tui(server)
+        # Back-to-back presses stay well inside the two-second window;
+        # buffered input keeps them from racing the interface.
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-c"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-c"], check=True)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and session_alive():
+            time.sleep(0.2)
+        self.assertFalse(session_alive(), "double Ctrl+C did not quit the TUI")
+
+    def test_tui_ctrl_c_pair_expires(self):
+        # Seconds apart, the presses are two firsts: the hint returns with
+        # the second press and the session lives until C-Q.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the Ctrl+C pair expiry")
+        server = f"ai-tui-ctrl-c-expire-{os.getpid()}"
+        pane_text, session_alive = self.launch_tui(server)
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-c"], check=True)
+        deadline = time.monotonic() + 5
+        output = ""
+        while time.monotonic() < deadline:
+            output = pane_text()
+            if "F1/C-C again" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("F1/C-C again", output)
+        # Three seconds exceeds the window at time() granularity; the
+        # title returns to its key hints on its own, with no key pressed.
+        # "RET submit" names the title; the banner says "Enter submit".
+        time.sleep(3)
+        deadline = time.monotonic() + 5
+        restored = ""
+        while time.monotonic() < deadline:
+            restored = pane_text()
+            if "F1/C-C again" not in restored and "RET submit" in restored:
+                break
+            time.sleep(0.2)
+        self.assertNotIn("F1/C-C again", restored, f"hint did not expire:\n{restored}")
+        self.assertIn("RET submit", restored, f"key hints not restored:\n{restored}")
+        # The next press is a fresh first: it hints again instead of
+        # quitting, and the session lives until C-Q.
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-c"], check=True)
+        deadline = time.monotonic() + 5
+        again = ""
+        while time.monotonic() < deadline:
+            again = pane_text()
+            if "F1/C-C again" in again:
+                break
+            time.sleep(0.2)
+        self.assertIn("F1/C-C again", again, f"second press did not hint again:\n{again}")
+        self.assertTrue(session_alive(), "an expired Ctrl+C pair quit the TUI")
+        # C-Q ends the session in one press, with or without a pair pending.
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and session_alive():
+            time.sleep(0.2)
+        self.assertFalse(session_alive(), "C-Q did not quit the TUI")
+
+    def test_tui_f1_mis_hit_needs_a_pair(self):
+        # F1 sits beside F2/F3 on the keyboard, so one stray press must
+        # cost a hint, not the session; the second press quits.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the F1 pair quit")
+        server = f"ai-tui-f1-pair-{os.getpid()}"
+        pane_text, session_alive = self.launch_tui(server)
+        subprocess.run(["tmux", "send-keys", "-t", server, "F1"], check=True)
+        deadline = time.monotonic() + 5
+        output = ""
+        while time.monotonic() < deadline:
+            output = pane_text()
+            if "F1/C-C again" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("F1/C-C again", output, f"single F1 did not arm the hint:\n{output}")
+        self.assertTrue(session_alive(), "a single F1 quit the TUI")
+        # The hint also names C-C: a Ctrl+C completing an F1's pair quits
+        # just the same, so the pair crosses quit keys.
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-c"], check=True)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and session_alive():
+            time.sleep(0.2)
+        self.assertFalse(session_alive(), "the second press of the pair did not quit the TUI")
+
+    def test_tui_f2_carries_status_while_maximized(self):
+        # F2 hides the commands pane, and with it the border that showed the
+        # working wait; the maximized thoughts border carries the same fact
+        # so the heartbeat survives the maximize, and comes back on restore.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the F2 status carry")
+        server = f"ai-tui-f2-status-{os.getpid()}"
+        endpoint = Endpoint([text_response("done")], delay=12)
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "20",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-s", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+
+        def pane_text():
+            return subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True, capture_output=True, text=True, timeout=5,
+            ).stdout
+
+        deadline = time.monotonic() + 5
+        output = ""
+        while time.monotonic() < deadline:
+            output = pane_text()
+            if "Every command is shown" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("Every command is shown", output)
+        subprocess.run(["tmux", "send-keys", "-t", server, "hello"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 5
+        working = ""
+        while time.monotonic() < deadline:
+            working = pane_text()
+            if "AI is working" in working:
+                break
+            time.sleep(0.2)
+        self.assertIn("AI is working", working, f"working status missing before F2:\n{working}")
+        # F2 maximizes the thoughts pane: the commands pane and its border
+        # disappear, and the working status reappears on the thoughts one.
+        subprocess.run(["tmux", "send-keys", "-t", server, "F2"], check=True)
+        deadline = time.monotonic() + 5
+        maximized = ""
+        while time.monotonic() < deadline:
+            maximized = pane_text()
+            if "AI Command Status" not in maximized:
+                break
+            time.sleep(0.2)
+        self.assertNotIn(
+            "AI Command Status", maximized, f"thoughts pane not maximized:\n{maximized}"
+        )
+        self.assertIn(
+            "AI is working", maximized, f"working status lost on maximize:\n{maximized}"
+        )
+        # A second F2 restores the equal split and the commands border.
+        subprocess.run(["tmux", "send-keys", "-t", server, "F2"], check=True)
+        deadline = time.monotonic() + 5
+        restored = ""
+        while time.monotonic() < deadline:
+            restored = pane_text()
+            if "AI Command Status" in restored:
+                break
+            time.sleep(0.2)
+        self.assertIn("AI Command Status", restored)
+        self.assertIn(
+            "AI is working", restored, f"working status lost on restore:\n{restored}"
+        )
+        # C-Q is the one-press exit; F1 needs a pair now.
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
+
+    def test_tui_prompt_cue_marks_end_of_response(self):
+        # tty mode ends every response with a [You] prompt; the TUI shows
+        # the same cue as the last thoughts row, so the end of a response
+        # is visible without waiting for the next submit. The startup
+        # prompt gets no cue row (the banner's model line stays visible);
+        # the first echo carries its own marker and the cue closes the
+        # response. On later turns the echo under a pending cue adds only
+        # its text, so markers never double up.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the prompt cue")
+        server = f"ai-tui-prompt-cue-{os.getpid()}"
+        endpoint = Endpoint([text_response("done answer"), text_response("second reply")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "5",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-s", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+
+        def pane_text():
+            return subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True, capture_output=True, text=True, timeout=5,
+            ).stdout
+
+        deadline = time.monotonic() + 5
+        startup = ""
+        while time.monotonic() < deadline:
+            startup = pane_text()
+            if "Every command is shown" in startup and "command timeout" in startup:
+                break
+            time.sleep(0.2)
+        self.assertIn(
+            "command timeout", startup, f"startup banner pushed out of the pane:\n{startup}"
+        )
+        self.assertEqual(
+            startup.count("[You]:"), 0, f"startup prompt must not get a cue row:\n{startup}"
+        )
+        subprocess.run(["tmux", "send-keys", "-t", server, "hello"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 8
+        exchanged = ""
+        while time.monotonic() < deadline:
+            exchanged = pane_text()
+            if "done answer" in exchanged and exchanged.count("[You]:") == 2:
+                break
+            time.sleep(0.2)
+        self.assertIn("done answer", exchanged, f"response missing:\n{exchanged}")
+        self.assertEqual(
+            exchanged.count("[You]:"),
+            2,
+            f"expected the echo marker plus the end-of-response cue, no more:\n{exchanged}",
+        )
+        self.assertIn("hello", exchanged)
+        # The end-of-response cue sits below the response it closes.
+        self.assertLess(
+            exchanged.index("done answer"),
+            exchanged.rindex("[You]:"),
+            f"cue not after the response:\n{exchanged}",
+        )
+        # A second turn: the pending cue row is the marker for this submit's
+        # echo, which adds only its text — never a stacked duplicate marker.
+        # The first exchange's marker may have scrolled off the pane's top,
+        # so assert on row structure, not on the visible count.
+        subprocess.run(["tmux", "send-keys", "-t", server, "again"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 8
+        reexchanged = ""
+        while time.monotonic() < deadline:
+            reexchanged = pane_text()
+            if (
+                "second reply" in reexchanged
+                and reexchanged.rindex("[You]:") > reexchanged.index("second reply")
+            ):
+                break
+            time.sleep(0.2)
+        self.assertIn("second reply", reexchanged, f"second response missing:\n{reexchanged}")
+        # Each pane row runs between the left and right border bars.
+        rows = [
+            line[1:].strip().rstrip("│").strip()
+            for line in reexchanged.splitlines()
+            if line.startswith("│")
+        ]
+        again_row = next((i for i, row in enumerate(rows) if row == "again"), -1)
+        self.assertGreater(again_row, 0, f"second echo row missing:\n{reexchanged}")
+        self.assertEqual(rows[again_row - 1], "[You]:", f"echo not under the cue:\n{reexchanged}")
+        for i in range(1, len(rows)):
+            self.assertFalse(
+                rows[i] == "[You]:" and rows[i - 1] == "[You]:",
+                f"stacked [You]: rows mean a duplicate marker:\n{reexchanged}",
+            )
+        # C-Q is the one-press exit; F1 needs a pair now.
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
+
+    def test_tui_quiet_toggles_command_output_folding(self):
+        # /quiet means the same thing in the TUI as in the plain terminal:
+        # the backend folds command output, and the reply lands in the
+        # thoughts pane like the force-mode notices.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the TUI /quiet reply")
+        server = f"ai-tui-quiet-{os.getpid()}"
+        pane_text, _ = self.launch_tui(server)
+        subprocess.run(["tmux", "send-keys", "-t", server, "/quiet"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 5
+        output = ""
+        while time.monotonic() < deadline:
+            output = pane_text()
+            if "quiet mode is now ON" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("quiet mode is now ON", output, f"TUI /quiet reply missing:\n{output}")
+        self.assertNotIn("plain-terminal feature", output, "the TUI still declines /quiet")
+
+    def test_tui_quiet_flag_starts_folded(self):
+        # ai tui --quiet forwards to the backend: the banner line is the
+        # visible proof the fold is on before the first command runs.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the TUI --quiet flag")
+        server = f"ai-tui-quiet-flag-{os.getpid()}"
+        pane_text, _ = self.launch_tui(server, args=["--quiet"])
+        deadline = time.monotonic() + 5
+        output = ""
+        while time.monotonic() < deadline:
+            output = pane_text()
+            if "Command output folds on screen" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("Command output folds on screen", output, f"TUI --quiet banner missing:\n{output}")
+
+    def test_tui_quiet_folds_command_output_in_command_pane(self):
+        # The point of --quiet in the TUI: the command pane keeps the
+        # command line and the fold marker with the exit status, and the
+        # output bytes themselves never reach the screen.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the TUI quiet fold")
+        endpoint = Endpoint([tool_response("seq 1 200"), text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-quiet-fold-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "2",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-n", server, TUI_EXECUTABLE, "tui", "--quiet",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        time.sleep(0.5)
+        subprocess.run(["tmux", "send-keys", "-t", server, "run command"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 5
+        output = ""
+        while time.monotonic() < deadline:
+            output = subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout
+            if "Decision (RET submit)" in output:
+                break
+            time.sleep(0.2)
+        subprocess.run(["tmux", "send-keys", "-t", server, "a"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            output = subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout
+            if "[output folded: 692 bytes" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("[AI requests command]: seq 1 200", output, f"command line missing:\n{output}")
+        self.assertIn("[output folded: 692 bytes, exit status 0", output, f"fold marker missing:\n{output}")
+        self.assertNotIn("\n7\n8\n9\n", output, "command output reached the TUI screen")
+        self.assertNotIn("199\n200", output, "the fold peeked at the output tail")
+
+    def test_tui_wrapped_command_colors_marker_only(self):
+        # A long command wraps onto a second pane row; the [AI requests
+        # command] label keeps its color while the payload after it — and
+        # the row it wraps onto — stay plain, so command text reads as
+        # data rather than extending the marker highlight across the wrap.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI command rendering")
+        endpoint = Endpoint([tool_response("echo " + "a" * 90), text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-wrap-color-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "2",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        # 62 columns: the pane holds 60, so "[AI requests command]: echo "
+        # plus 90 a's wraps onto a second row.
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "62", "-y", "24",
+                "-n", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        time.sleep(0.5)
+        subprocess.run(["tmux", "send-keys", "-t", server, "run it"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 5
+        output = ""
+        while time.monotonic() < deadline:
+            output = subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True, capture_output=True, text=True, timeout=5,
+            ).stdout
+            if "[AI requests command]" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("[AI requests command]: echo ", output, f"command line missing:\n{output}")
+        # capture-pane -e keeps the SGR escapes: the marker label carries
+        # the bold-cyan pair and resets before the payload, and the
+        # wrapped continuation row carries no marker color.
+        raw = subprocess.run(
+            ["tmux", "capture-pane", "-p", "-e", "-t", server],
+            check=True, capture_output=True, text=True, timeout=5,
+        ).stdout
+        rows = raw.split("\n")
+        marker = next((row for row in rows if "[AI requests command]" in row), None)
+        self.assertIsNotNone(marker, f"command row missing from escape capture:\n{raw}")
+        index = rows.index(marker)
+        self.assertIn("\x1b[36m", marker, f"marker label lost its color:\n{marker}")
+        self.assertIn("\x1b[0m", marker, f"payload after the label never resets to plain:\n{marker}")
+        continuation = rows[index + 1]
+        self.assertTrue(continuation.strip("a "), "expected the wrapped command tail")
+        self.assertNotIn("\x1b[36m", continuation, f"wrapped continuation should stay plain:\n{continuation}")
+
+    def test_tui_capped_pane_keeps_wrapped_rows_and_prompt_clean(self):
+        # While the commands pane holds MAX_PANE_LINES lines, two failure
+        # modes surface together. A wrapped command whose first segment fills
+        # a pad row exactly would wrap the cursor past the pad's bottom-right
+        # corner and implicitly scroll the pad, leaving a blank row between
+        # the wrapped segments. And a read boundary that lands inside the
+        # decision prompt paints its fragment into the commands pane, where
+        # the cap bookkeeping made the erase a no-op and "[a]llow, [e]dit,"
+        # stayed as the last pane row. Round 1 (seq 1 2600) pushes the pane
+        # past its cap; round 2 streams 2734 bytes of text plus the wrapped
+        # command. Both replies are held 2.5 seconds before they are sent, so
+        # the pipe is empty when each lands and the 1024-byte read boundaries
+        # that follow stay pinned to the reply's first byte. With 2734 text
+        # bytes the third boundary lands 36 bytes into the approval prompt:
+        # the pre-fix TUI painted that fragment into the commands pane, whose
+        # output mode the completed command line had just claimed. The prompt
+        # stays unanswered: that live state is where both defects were
+        # visible.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI pane cap rendering")
+        command = (
+            'cd tools/ai/agent && rg -n "run_task|AI_SUBAGENT|session_subagent'
+            '|session_target|parse_resume_flag|session_name|session_path|session_store" '
+            "run.c session.c session.h tasks.c tasks.h cli.c main.c tool.c | head -120"
+        )
+        endpoint = Endpoint(
+            [
+                tool_response("seq 1 2600"),
+                sse_response(
+                    deltas=["x" * 2734],
+                    tool_call_deltas=[
+                        {
+                            "index": 0,
+                            "id": "call-2",
+                            "type": "function",
+                            "function": {
+                                "name": "run_terminal_command",
+                                "arguments": json.dumps({"command": command}),
+                            },
+                        }
+                    ],
+                ),
+            ],
+            delay=2.5,
+        )
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-cap-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "10",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        # 130 columns: the pane holds 128, so the wrapped command's first
+        # segment fills its pad row exactly. The session runs from a
+        # fixed-length scratch directory so the banner stays byte-stable run
+        # to run.
+        workspace = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "130", "-y", "40",
+                "-s", server, "-c", workspace, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        time.sleep(0.5)
+        subprocess.run(["tmux", "send-keys", "-t", server, "go"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            output = subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True, capture_output=True, text=True, timeout=5,
+            ).stdout
+            if "seq 1 2600" in output:
+                break
+            time.sleep(0.2)
+        subprocess.run(["tmux", "send-keys", "-t", server, "a"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        # Poll for round 2 specifically: "head -120" only appears in the
+        # round-2 command, so round 1's completion must not end the wait.
+        # The seq output drains at the TUI read cadence during the second
+        # hold, so the burst lands on an empty pipe.
+        deadline = time.monotonic() + 20
+        output = ""
+        while time.monotonic() < deadline:
+            output = subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True, capture_output=True, text=True, timeout=5,
+            ).stdout
+            if "head -120" in output:
+                break
+            time.sleep(0.3)
+        time.sleep(0.5)
+        output = subprocess.run(
+            ["tmux", "capture-pane", "-p", "-t", server],
+            check=True, capture_output=True, text=True, timeout=5,
+        ).stdout
+        self.assertIn("head -120", output, f"round-2 command line missing:\n{output}")
+        rows = output.split("\n")
+        index = max(
+            (i for i, row in enumerate(rows) if "[AI requests command]" in row),
+            default=-1,
+        )
+        self.assertGreaterEqual(index, 0, f"command row missing:\n{output}")
+        continuation = rows[index + 1] if index + 1 < len(rows) else ""
+        self.assertTrue(
+            continuation.strip().strip("│").strip(),
+            f"blank row between wrapped command segments:\n{output}",
+        )
+        command_pane = next(
+            (i for i, row in enumerate(rows) if "AI Command Status" in row), -1
+        )
+        decision_pane = next(
+            (i for i, row in enumerate(rows) if "Decision (" in row), len(rows)
+        )
+        self.assertGreaterEqual(command_pane, 0, f"commands pane missing:\n{output}")
+        pane_rows = "\n".join(rows[command_pane + 1 : decision_pane])
+        self.assertNotIn(
+            "[a]llow",
+            pane_rows,
+            f"raw decision prompt leaked into the commands pane:\n{output}",
+        )
+
+    def test_tui_task_state_updates_replace_previous_block(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI task-state rendering")
+
+        first = {"replace": [{"id": 1, "title": "echo alpha"}, {"id": 2, "title": "echo beta"}]}
+        second = {
+            "replace": [
+                {"id": 1, "title": "echo alpha", "status": "done"},
+                {"id": 2, "title": "echo beta"},
+            ]
+        }
+        endpoint = Endpoint(
+            [task_state_response(first), task_state_response(second), text_response("done")]
+        )
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-tasks-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "3",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-n", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        time.sleep(0.5)
+        subprocess.run(["tmux", "send-keys", "-t", server, "run it"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        # Poll for the final response instead of a fixed sleep: the two task
+        # state updates must both land before the single-block assertions read.
+        deadline = time.monotonic() + 10
+        output = ""
+        while time.monotonic() < deadline:
+            output = subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout
+            if "Next actionable: 2 (2 tasks: 1 done, 0 failed, 0 blocked)" in output:
+                break
+            time.sleep(0.2)
+        thoughts = output.split("AI Command Status")[0]
+        self.assertEqual(thoughts.count("[Task state updated]:"), 1)
+        self.assertIn("1. done        echo alpha", thoughts)  # the latest state is shown
+        self.assertIn("Next actionable: 2 (2 tasks: 1 done, 0 failed, 0 blocked)", thoughts)
+
+    def test_tui_task_state_cleared_removes_block(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI task-state rendering")
+
+        tasks = {"replace": [{"id": 1, "title": "echo alpha"}]}
+        endpoint = Endpoint(
+            [task_state_response(tasks), task_state_response({"replace": []}), text_response("done")]
+        )
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-tasks-clear-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "3",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-n", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        time.sleep(0.5)
+        subprocess.run(["tmux", "send-keys", "-t", server, "run it"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        time.sleep(4)
+        output = subprocess.run(
+            ["tmux", "capture-pane", "-p", "-t", server],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout
+        thoughts = output.split("AI Command Status")[0]
+        self.assertIn("[Task state cleared]", thoughts)
+        self.assertNotIn("[Task state updated]:", thoughts)
+        self.assertNotIn("echo alpha", thoughts)
+
+    def test_tui_task_state_wrapped_tail_is_erased_on_replace(self):
+        # A long task-state summary wraps onto extra pad rows; when the
+        # next state replaces the block those rows must go with it. A
+        # live session kept the wrapped tail of the old summary ("led,
+        # 5 blocked)" - the back half of "failed, 5 blocked)") on the
+        # row below the new one, so the pane showed counts from a state
+        # that no longer existed.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI task-state rendering")
+
+        first = {
+            "replace": [
+                {"id": 1, "title": "hold alpha", "depends": [7]},
+                {"id": 2, "title": "hold beta", "depends": [1]},
+                {"id": 3, "title": "hold gamma", "depends": [1]},
+                {"id": 4, "title": "hold delta", "depends": [1]},
+                {"id": 5, "title": "hold epsilon", "depends": [1]},
+                {"id": 6, "title": "hold zeta", "depends": [1]},
+                {"id": 7, "title": "finished", "status": "failed"},
+            ]
+        }
+        second = {
+            "replace": [
+                {"id": 1, "title": "echo alpha", "status": "done"},
+                {"id": 2, "title": "echo beta"},
+            ]
+        }
+        endpoint = Endpoint(
+            [task_state_response(first), task_state_response(second), text_response("done")]
+        )
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-tasks-wrap-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "3",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+            }
+        )
+        # 62 columns: the pane holds 60, so the first summary ("Next
+        # actionable: none - every open task is blocked (7 tasks: 0 done,
+        # 1 failed, 6 blocked)", 90 columns) wraps to two rows while the
+        # second (57 columns) fits on one. Task 1 depends on a failed
+        # task, so it counts as blocked alongside the five waiting on it.
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "62", "-y", "24",
+                "-n", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        time.sleep(0.5)
+        subprocess.run(["tmux", "send-keys", "-t", server, "run it"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 10
+        output = ""
+        while time.monotonic() < deadline:
+            output = subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout
+            if "Next actionable: 2 (2 tasks: 1 done, 0 failed, 0 blocked)" in output:
+                break
+            time.sleep(0.2)
+        thoughts = output.split("AI Command Status")[0]
+        self.assertEqual(thoughts.count("[Task state updated]:"), 1)
+        self.assertIn("Next actionable: 2 (2 tasks: 1 done, 0 failed, 0 blocked)", thoughts)
+        self.assertNotIn("every open task is blocked", thoughts)
+        self.assertNotIn("6 blocked)", thoughts)
+        self.assertNotIn("(blocked by", thoughts)
+        self.assertNotIn("hold ", thoughts)
+
+    def test_tui_enter_submits_prompt_and_clears_input(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI input rendering")
+
+        endpoint = Endpoint([text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-test-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "3",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-n", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        time.sleep(0.5)
+        subprocess.run(["tmux", "send-keys", "-t", server, "time?"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        time.sleep(2)
+        output = subprocess.run(
+            ["tmux", "capture-pane", "-p", "-t", server],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout
+        self.assertIn("time?", output)
+        self.assertIn("done", output)
+        self.assertNotIn("time?", output[output.rfind("3. Prompt"):])
+
+    def test_tui_control_w_kills_the_previous_word(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI input editing")
+
+        endpoint = Endpoint([text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-kill-word-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "3",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-n", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        time.sleep(0.5)
+        subprocess.run(["tmux", "send-keys", "-t", server, "one two three"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-w"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-w"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if endpoint.requests:
+                break
+            time.sleep(0.1)
+        self.assertTrue(endpoint.requests, "TUI did not reach the endpoint")
+        content = endpoint.requests[0]["messages"][-1]["content"]
+        self.assertEqual(content, "one ")
+
+    def test_tui_control_p_n_move_the_visible_cursor(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI input editing")
+
+        def cursor_position(server):
+            result = subprocess.run(
+                ["tmux", "display-message", "-p", "-t", server, "#{cursor_y} #{cursor_x}"],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout
+            row, column = result.split()
+            return int(row), int(column)
+
+        endpoint = Endpoint([text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-cursor-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "3",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-n", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        time.sleep(0.5)
+        subprocess.run(["tmux", "send-keys", "-t", server, "one two"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-j"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "three four"], check=True)
+        time.sleep(0.3)
+        # Bottom window: row 19 is the border, the input lines follow.
+        self.assertEqual(cursor_position(server), (21, 11))
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-p"], check=True)
+        time.sleep(0.3)
+        self.assertEqual(cursor_position(server), (20, 8))
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-p"], check=True)
+        time.sleep(0.3)
+        self.assertEqual(cursor_position(server), (20, 8))
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-n"], check=True)
+        time.sleep(0.3)
+        self.assertEqual(cursor_position(server), (21, 8))
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if endpoint.requests:
+                break
+            time.sleep(0.1)
+        self.assertTrue(endpoint.requests, "TUI did not reach the endpoint")
+        content = endpoint.requests[0]["messages"][-1]["content"]
+        self.assertEqual(content, "one two\nthree four")
+
+    def test_tui_control_p_lands_on_rune_boundaries(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI input editing")
+
+        def cursor_position(server):
+            result = subprocess.run(
+                ["tmux", "display-message", "-p", "-t", server, "#{cursor_y} #{cursor_x}"],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout
+            row, column = result.split()
+            return int(row), int(column)
+
+        endpoint = Endpoint([text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-rune-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "3",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-n", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        time.sleep(0.5)
+        subprocess.run(["tmux", "send-keys", "-t", server, "你好"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-j"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "abcdef"], check=True)
+        time.sleep(0.3)
+        self.assertEqual(cursor_position(server), (21, 7))
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-p"], check=True)
+        time.sleep(0.3)
+        # Byte column 6 of "你好" is display column 4: the cursor sits at
+        # the end of the second rune, not past it or inside it.
+        self.assertEqual(cursor_position(server), (20, 5))
+        subprocess.run(["tmux", "send-keys", "-t", server, "z"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if endpoint.requests:
+                break
+            time.sleep(0.1)
+        self.assertTrue(endpoint.requests, "TUI did not reach the endpoint")
+        content = endpoint.requests[0]["messages"][-1]["content"]
+        self.assertEqual(content, "你好z\nabcdef")
+
+    def test_tui_command_execution_switches_input_to_prompt(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI input rendering")
+
+        endpoint = Endpoint([tool_response("sleep 1"), text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-command-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "2",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-n", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        time.sleep(0.5)
+        subprocess.run(["tmux", "send-keys", "-t", server, "run command"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        time.sleep(2)
+        output = subprocess.run(
+            ["tmux", "capture-pane", "-p", "-t", server],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout
+        self.assertIn("Decision (RET submit)", output)
+        subprocess.run(["tmux", "send-keys", "-t", server, "a"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        time.sleep(0.2)
+        output = subprocess.run(
+            ["tmux", "capture-pane", "-p", "-t", server],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout
+        self.assertIn("Prompt (C-J newline, RET submit)", output)
+
+    def test_tui_patch_approval_routes_and_applies(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI patch forwarding")
+        with tempfile.TemporaryDirectory() as workspace:
+            target = os.path.join(workspace, "app.txt")
+            with open(target, "w") as handle:
+                handle.write("before\n")
+            patch = (
+                "app.txt\n"
+                "<<<<<<< SEARCH\n"
+                "before\n"
+                "=======\n"
+                "after\n"
+                ">>>>>>> REPLACE\n"
+            )
+            endpoint = Endpoint(
+                [
+                    named_tool_response("apply_patch", {"patch": patch}),
+                    text_response("done"),
+                ]
+            )
+            self.addCleanup(endpoint.thread.join, timeout=2)
+            self.addCleanup(endpoint.close)
+            server = f"ai-tui-patch-{os.getpid()}"
+            quiet_tmux_kill_server()
+            self.addCleanup(quiet_tmux_kill_server)
+            environment = os.environ.copy()
+            environment.update(
+                {
+                    "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                    "AI_TIMEOUT_SECONDS": "2",
+                    "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                    "PATH": os.environ["PATH"],
+                }
+            )
+            subprocess.run(
+                [
+                    "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                    "-n", server, TUI_EXECUTABLE, "tui", "-C", workspace,
+                ],
+                env=environment,
+                check=True,
+                timeout=5,
+            )
+            self.addCleanup(
+                quiet_tmux_kill_session, server
+            )
+            time.sleep(0.5)
+            subprocess.run(["tmux", "send-keys", "-t", server, "patch it"], check=True)
+            subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+            deadline = time.monotonic() + 8
+            decision = ""
+            output = ""
+            while time.monotonic() < deadline:
+                output = subprocess.run(
+                    ["tmux", "capture-pane", "-p", "-t", server],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                ).stdout
+                if "Decision (RET submit)" in output:
+                    decision = output
+                    break
+                time.sleep(0.2)
+            self.assertTrue(decision, f"patch decision prompt not shown in TUI:\n{output}")
+            self.assertIn("Patch decision: a allow", decision)
+            subprocess.run(["tmux", "send-keys", "-t", server, "a"], check=True)
+            subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+            deadline = time.monotonic() + 8
+            applied = ""
+            while time.monotonic() < deadline:
+                output = subprocess.run(
+                    ["tmux", "capture-pane", "-p", "-t", server],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                ).stdout
+                if "patch applied" in output:
+                    applied = output
+                    break
+                time.sleep(0.2)
+            self.assertTrue(applied, f"patch result not shown in TUI:\n{output}")
+            with open(target) as handle:
+                self.assertEqual(handle.read(), "after\n")
+            # The follow-up request carrying the tool result races the
+            # "patch applied" rendering under load, so poll for it.
+            deadline = time.monotonic() + 8
+            count = 0
+            while time.monotonic() < deadline:
+                with endpoint.lock:
+                    count = len(endpoint.requests)
+                if count >= 2:
+                    break
+                time.sleep(0.2)
+            self.assertEqual(count, 2)
+
+    def test_tui_multiline_banner_matches_input_keys(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI input rendering")
+
+        server = f"ai-tui-banner-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment["AI_API_URL"] = "http://127.0.0.1:1/v1"
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-n", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        time.sleep(0.5)
+        output = subprocess.run(
+            ["tmux", "capture-pane", "-p", "-t", server],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout
+        self.assertIn("Multiline: C-J newline, Enter submit", output)
+        self.assertNotIn("Multiline input ends with an empty line", output)
+
+    # The TUI parses --init-config before initscr, so it must write the
+    # template and exit instead of starting the interface; the timeout
+    # fails the test if the process ever enters the TUI loop.
+    def test_tui_init_config_writes_private_template(self):
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        process = subprocess.run(
+            [EXECUTABLE, "tui", "--init-config"],
+            text=True,
+            capture_output=True,
+            env={"PATH": os.environ["PATH"], "HOME": home},
+            timeout=5,
+        )
+        self.assertEqual(process.returncode, 0)
+        self.assertIn("wrote", process.stdout)
+        path = os.path.join(home, ".ai", "config")
+        with open(path, encoding="utf-8") as handle:
+            content = handle.read()
+        self.assertIn("#AI_MODEL=glm-5.3", content)
+        self.assertTrue(content.startswith("#"))
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(os.path.join(home, ".ai")).st_mode & 0o777, 0o700)
+
+    def test_tui_init_config_refuses_overwrite(self):
+        home = self.make_home("AI_MODEL=keep\n")
+        process = subprocess.run(
+            [EXECUTABLE, "tui", "--init-config"],
+            text=True,
+            capture_output=True,
+            env={"PATH": os.environ["PATH"], "HOME": home},
+            timeout=5,
+        )
+        self.assertEqual(process.returncode, 1)
+        self.assertIn("already exists", process.stderr)
+        with open(os.path.join(home, ".ai", "config"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "AI_MODEL=keep\n")
+
+    def run_tui_session_verb(self, args, workspace):
+        # The TUI parses its own flag set, so the verbs settle there too
+        # -- before any screen exists, which is why no TERM or tty is
+        # needed to drive them.
+        return subprocess.run(
+            [EXECUTABLE, "tui", "-C", workspace, *args],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            env={"PATH": os.environ["PATH"], "HOME": self.scratch_home()},
+            timeout=10,
+        )
+
+    def test_tui_list_sessions_matches_backend_verb(self):
+        # The TUI entry point runs the same listing, before any screen
+        # exists: same rows, same order, same exit status as `ai --list`.
+        workspace = self.make_session_workspace({
+            "alpha.jsonl": ("one\n", 1),
+            "session.jsonl": ("legacy\nlegacy2\n", 2000),
+            "beta.jsonl": ("b1\nb2\nb3\n", None),
+        })
+        backend = self.run_session_verb(["--list"], workspace)
+        tui = self.run_tui_session_verb(["--list"], workspace)
+        self.assertEqual(tui.returncode, 0)
+        self.assertEqual(tui.stderr, "")
+        self.assertEqual(tui.stdout, backend.stdout)
+
+    def test_tui_prune_accepts_on_pty(self):
+        # Driving --prune through `ai tui` still confirms on the
+        # terminal and deletes exactly the stale sessions; the screen
+        # never starts, so the prompt and report are plain lines.
+        workspace = self.make_session_workspace({
+            "older-a.jsonl": ("a\n", 1),
+            "current.jsonl": ("c\n", None),
+        })
+        output = self.prune_on_pty(workspace, b"y\r", prefix=("tui",))
+        self.assertIn(b"prune 1 session older than 30 days? [y/N]", output)
+        self.assertIn(
+            f"[session] pruned {self.session_store(workspace)}/older-a.jsonl".encode(),
+            output,
+        )
+        self.assertEqual(os.listdir(self.session_store(workspace)), ["current.jsonl"])
+
+    def test_tui_prune_without_candidates_is_silent_success(self):
+        # Nothing past the cutoff means the TUI verb exits 0 with no
+        # output and no screen, and a workspace with no store is the
+        # same quiet success.
+        workspace = self.make_session_workspace({"current.jsonl": ("c\n", None)})
+        result = self.run_tui_session_verb(["--prune", "30d"], workspace)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr, "")
+        missing = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, missing, ignore_errors=True)
+        result = self.run_tui_session_verb(["--prune", "30d"], missing)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+
+    def test_tui_session_verbs_reject_conflicting_flags(self):
+        # The TUI parser rejects the same mixes the backend rejects,
+        # whatever the argument order, as usage errors on stderr with
+        # exit 2.
+        stands_alone = "error: --list stands alone; it excludes -S, --continue, and --resume"
+        prune_alone = "error: --prune stands alone; it excludes -S, --continue, and --resume"
+        duplicate = "error: --prune may only be supplied once and excludes --list"
+        needs_days = "error: --prune requires a number of days, e.g. --prune 30d"
+        cases = [
+            (["--list", "-S", "w"], stands_alone),
+            (["-S", "w", "--list"], stands_alone),
+            (["--continue", "--prune", "30d"], prune_alone),
+            (["--prune", "30d", "--resume", "f.jsonl"], prune_alone),
+            (["--list", "--prune", "7d"], duplicate),
+            (["--prune", "abc"], needs_days),
+            (["--prune", "0"], needs_days),
+        ]
+        workspace = self.make_session_workspace({})
+        for args, message in cases:
+            with self.subTest(args=args):
+                result = self.run_tui_session_verb(args, workspace)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(message, result.stderr)
+
+    def test_tui_continue_flag_is_forwarded(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI resume forwarding")
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        os.makedirs(self.session_store(workspace.name))
+        with open(
+            os.path.join(self.session_store(workspace.name), "session.jsonl"), "w", encoding="utf-8"
+        ) as handle:
+            handle.write('{"role":"user","content":"saved question"}\n')
+        endpoint = Endpoint([text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-continue-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "5",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+                "HOME": self.scratch_home(),
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-c", workspace.name, "-n", server, TUI_EXECUTABLE, "tui", "--continue",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(
+            quiet_tmux_kill_session, server
+        )
+        deadline = time.monotonic() + 8
+        output = ""
+        while time.monotonic() < deadline:
+            output = subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout
+            if "resumed 1 messages" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn(
+            f"resumed 1 messages from {self.session_store(workspace.name)}/session.jsonl",
+            output,
+        )
+
+    def test_tui_session_flag_is_forwarded(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI session forwarding")
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        os.makedirs(self.session_store(workspace.name))
+        with open(
+            os.path.join(self.session_store(workspace.name), "work.jsonl"), "w", encoding="utf-8"
+        ) as handle:
+            handle.write('{"role":"user","content":"saved question"}\n')
+        endpoint = Endpoint([text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-session-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "5",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+                "HOME": self.scratch_home(),
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-c", workspace.name, "-n", server, TUI_EXECUTABLE, "tui",
+                "-S", "work", "--continue",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        deadline = time.monotonic() + 8
+        output = ""
+        while time.monotonic() < deadline:
+            output = subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout
+            if "resumed 1 messages" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn(
+            f"resumed 1 messages from {self.session_store(workspace.name)}/work.jsonl",
+            output,
+        )
+
+    def test_waiting_heartbeat_shows_then_yields_to_content(self):
+        # The reasoning phase emits deltas the scanner discards, so the
+        # wait before the first content byte can run tens of seconds; the
+        # heartbeat names it. A delayed first response exercises the
+        # window between the request notice and the stream header.
+        result, endpoint = self.run_agent(
+            [SlowResponse(["late\n"], interval=4.5), text_response("done")],
+            "go\n\n/exit\n\n",
+            extra_env={"AI_TIMEOUT_SECONDS": "10"},
+            timeout=30,
+        )
+        self.assertRegex(result.stdout, r"\[waiting for the model\.\.\. \d+s\]")
+        self.assertIn("late", result.stdout)
+        self.assertEqual(len(endpoint.requests), 1)
+
+    def test_waiting_heartbeat_erased_after_content(self):
+        # Once content streams, the heartbeat must be gone: no stale
+        # counter line survives next to the response text.
+        result, endpoint = self.run_agent(
+            [SlowResponse(["quick\n"], interval=4.5), text_response("done")],
+            "go\n\n/exit\n\n",
+            extra_env={"AI_TIMEOUT_SECONDS": "10"},
+            timeout=30,
+        )
+        self.assertIn("quick", result.stdout)
+        self.assertEqual(len(endpoint.requests), 1)
+
+    def test_waiting_heartbeat_is_silent_under_ui_mode(self):
+        # The TUI draws its own working counter in the pane border; the
+        # backend must not interleave plain-terminal heartbeat lines into
+        # the pipe the TUI renders from.
+        result, endpoint = self.run_agent(
+            [SlowResponse(["late\n"], interval=4.5), text_response("done")],
+            "go\n\n/exit\n\n",
+            flags=["--ui"],
+            extra_env={"AI_TIMEOUT_SECONDS": "10"},
+            timeout=30,
+        )
+        self.assertNotIn("waiting for the model", result.stdout)
+        self.assertIn("late", result.stdout)
+        self.assertEqual(len(endpoint.requests), 1)
+
+    def test_tui_working_border_counts_the_wait(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI streaming output")
+        endpoint = Endpoint([SlowResponse(["late\n"], interval=3.0), text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-wait-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "10",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-n", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(
+            quiet_tmux_kill_session, server
+        )
+        time.sleep(0.3)
+        subprocess.run(
+            ["tmux", "send-keys", "-t", server, "wait", "Enter"], check=True, timeout=5
+        )
+        # The border flips to the working status right away, then counts
+        # the silent reasoning wait without any keypress.
+        deadline = time.monotonic() + 8
+        output = ""
+        while time.monotonic() < deadline:
+            output = self.capture_tui(server)
+            if "AI is working (2s)" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("AI is working (2s)", output)
+
+    def test_tui_reconnect_border_names_a_down_network(self):
+        # While the endpoint is down the border's wait is a reconnect, not
+        # the model working, and the wording returns once the retries
+        # exhaust and the request ends.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI reconnect status")
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        server = f"ai-tui-reconnect-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{port}/v1",
+                "AI_TIMEOUT_SECONDS": "10",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-s", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        time.sleep(0.3)
+        subprocess.run(
+            ["tmux", "send-keys", "-t", server, "hello", "Enter"], check=True, timeout=5
+        )
+        deadline = time.monotonic() + 8
+        output = ""
+        while time.monotonic() < deadline:
+            output = self.capture_tui(server)
+            if "[reconnecting in 1s (attempt 2/5)]" in output:
+                break
+            time.sleep(0.2)
+        # The notice drives the border: once the pane shows the reconnect
+        # notice, the border names the wait a reconnect, not the model.
+        self.assertIn("[reconnecting in 1s (attempt 2/5)]", output)
+        self.assertIn("AI is reconnecting", output)
+        self.assertNotIn("AI is working", output)
+        # The retries exhaust, [AI request inactive] lands, and the border
+        # drops the reconnect naming with it.
+        deadline = time.monotonic() + 30
+        cleared = ""
+        while time.monotonic() < deadline:
+            cleared = self.capture_tui(server)
+            if "AI is reconnecting" not in cleared:
+                break
+            time.sleep(0.2)
+        self.assertNotIn("AI is reconnecting", cleared)
+        self.assertIn("error: connect", cleared)
+
+    def test_tui_jobs_border_counts_while_idle(self):
+        # The [jobs] line names the elapsed only as of its printing, and
+        # the backend prints it on events alone; the border keeps counting
+        # on its own so "longest 0s" does not sit frozen while a job runs.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the TUI jobs border")
+        endpoint = Endpoint([tool_response("sleep 6", name="start_job"), text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-jobs-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "5",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-n", server, TUI_EXECUTABLE, "tui", "--full-access",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        time.sleep(0.3)
+        subprocess.run(["tmux", "send-keys", "-t", server, "go", "Enter"], check=True, timeout=5)
+        deadline = time.monotonic() + 10
+        output = ""
+        while time.monotonic() < deadline:
+            output = self.capture_tui(server)
+            if "longest 3s" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("1 running", output, f"jobs border never showed the job:\n{output}")
+        self.assertIn("longest 3s", output, f"jobs border did not count up:\n{output}")
+        self.assertNotIn("ss)", output, f"jobs border double-prints the seconds:\n{output}")
+        # The job ends and the border drops the status again.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            output = self.capture_tui(server)
+            if "1 running" not in output and "[job 1 exited]" in output:
+                break
+            time.sleep(0.2)
+        self.assertNotIn("1 running", output, f"jobs border did not clear:\n{output}")
+        subprocess.run(["tmux", "send-keys", "-t", server, "F1"], check=True, timeout=5)
+
+    def test_tui_esc_interrupts_request_and_keeps_session(self):
+        # ESC is the interrupt gesture while the agent is busy: the TUI
+        # forwards the byte to the backend, the request unwinds with
+        # [request interrupted], and the session survives — the next
+        # submit gets its answer.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the TUI ESC interrupt")
+        endpoint = Endpoint([text_response("done"), text_response("after")], delay=3)
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-esc-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "8",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-n", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        time.sleep(0.3)
+        subprocess.run(["tmux", "send-keys", "-t", server, "hi", "Enter"], check=True, timeout=5)
+        time.sleep(1)  # the request is in flight against the 3s delay
+        subprocess.run(["tmux", "send-keys", "-t", server, "Escape"], check=True, timeout=5)
+        deadline = time.monotonic() + 10
+        output = ""
+        while time.monotonic() < deadline:
+            output = self.capture_tui(server)
+            if "[request interrupted]" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("[request interrupted]", output, f"ESC did not interrupt the request:\n{output}")
+        subprocess.run(["tmux", "send-keys", "-t", server, "again", "Enter"], check=True, timeout=5)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            output = self.capture_tui(server)
+            if "after" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("after", output, f"session did not survive the interrupt:\n{output}")
+        subprocess.run(["tmux", "send-keys", "-t", server, "F1"], check=True, timeout=5)
+
+    def test_tui_renders_streamed_text(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI streaming output")
+        endpoint = Endpoint([sse_response(deltas=["counting", " to ", "ten"])])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-stream-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "2",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-n", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(
+            quiet_tmux_kill_session, server
+        )
+        # Keys injected before the TUI takes over the tty can be dropped.
+        time.sleep(0.3)
+        subprocess.run(
+            ["tmux", "send-keys", "-t", server, "count", "Enter"], check=True, timeout=5
+        )
+        deadline = time.monotonic() + 8
+        output = ""
+        while time.monotonic() < deadline:
+            output = subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout
+            if "counting to ten" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("counting to ten", output)
+
+    def capture_tui(self, server):
+        return subprocess.run(
+            ["tmux", "capture-pane", "-p", "-t", server],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout
+
+    def test_tui_focus_scrolls_pane_to_bottom(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI pane focus")
+        lines = "\n".join(f"scroll-line-{i}" for i in range(1, 41))
+        endpoint = Endpoint(
+            [sse_response(deltas=[lines]), sse_response(deltas=["pushed-after-scroll"])]
+        )
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-focus-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "2",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-n", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(
+            quiet_tmux_kill_session, server
+        )
+        # Keys injected before the TUI takes over the tty can be dropped.
+        time.sleep(0.3)
+        subprocess.run(
+            ["tmux", "send-keys", "-t", server, "go", "Enter"], check=True, timeout=5
+        )
+        deadline = time.monotonic() + 8
+        output = ""
+        while time.monotonic() < deadline:
+            output = self.capture_tui(server)
+            if "scroll-line-40" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("scroll-line-40", output)
+
+        def wait_for(predicate, timeout=4):
+            end = time.monotonic() + timeout
+            captured = self.capture_tui(server)
+            while time.monotonic() < end:
+                if predicate(captured):
+                    return captured
+                time.sleep(0.2)
+                captured = self.capture_tui(server)
+            return captured
+
+        def press(key):
+            subprocess.run(
+                ["tmux", "send-keys", "-t", server, key], check=True, timeout=5
+            )
+
+        # PageUp leaves the bottom of pane 1 behind.
+        press("PageUp")
+        output = wait_for(lambda text: "scroll-line-40" not in text)
+        self.assertNotIn("scroll-line-40", output)
+
+        # New content pushed to the pane snaps the view back to the bottom
+        # without any pane switch.
+        subprocess.run(
+            ["tmux", "send-keys", "-t", server, "more", "Enter"], check=True, timeout=5
+        )
+        output = wait_for(lambda text: "pushed-after-scroll" in text)
+        self.assertIn("pushed-after-scroll", output)
+
+        # Tab moves the [*] focus to pane 2, and back to pane 1, whose view
+        # must have snapped to the bottom again.
+        press("PageUp")
+        output = wait_for(lambda text: "pushed-after-scroll" not in text)
+        self.assertNotIn("pushed-after-scroll", output)
+        press("Tab")
+        output = wait_for(lambda text: "AI Command Status [*]" in text)
+        self.assertIn("AI Command Status [*]", output)
+        press("Tab")
+        output = wait_for(lambda text: "pushed-after-scroll" in text)
+        self.assertIn("pushed-after-scroll", output)
+
+    def test_tui_streaming_keeps_rendering_after_pane_switch(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI streaming output")
+        endpoint = Endpoint([SlowResponse([f"trickle-line-{i}\n" for i in range(1, 51)])])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-trickle-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "10",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-n", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(
+            quiet_tmux_kill_session, server
+        )
+        # Keys injected before the TUI takes over the tty can be dropped.
+        time.sleep(0.3)
+        subprocess.run(
+            ["tmux", "send-keys", "-t", server, "go", "Enter"], check=True, timeout=5
+        )
+        # Wait until the stream is underway, then switch panes twice; the
+        # input window is recreated by every layout redraw.
+        deadline = time.monotonic() + 8
+        output = ""
+        while time.monotonic() < deadline:
+            output = self.capture_tui(server)
+            if "trickle-line-5" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("trickle-line-5", output)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Tab"], check=True, timeout=5)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Tab"], check=True, timeout=5)
+        # With no further keys the pane must keep following the stream; a
+        # blocking wgetch after the redraw would freeze it partway.
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            output = self.capture_tui(server)
+            if "trickle-line-50" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("trickle-line-50", output)
+
+    def test_tui_paints_streamed_partial_line(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI streaming output")
+        # Deltas trickle in without newlines; only the last one ends the line.
+        endpoint = Endpoint(
+            [
+                SlowResponse(
+                    ["mid-line-alpha ", "mid-line-beta ", "mid-line-gamma", " done\n"],
+                    interval=0.4,
+                )
+            ]
+        )
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-partial-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "10",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-n", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(
+            quiet_tmux_kill_session, server
+        )
+        # Keys injected before the TUI takes over the tty can be dropped.
+        time.sleep(0.3)
+        subprocess.run(
+            ["tmux", "send-keys", "-t", server, "go", "Enter"], check=True, timeout=5
+        )
+        # The growing line must appear before its newline arrives; holding it
+        # back until a quiet second passes would leave the pane empty here.
+        deadline = time.monotonic() + 10
+        output = ""
+        while time.monotonic() < deadline:
+            output = self.capture_tui(server)
+            if "mid-line-alpha mid-line-beta" in output and "done" not in output:
+                break
+            time.sleep(0.1)
+        self.assertIn("mid-line-alpha mid-line-beta", output)
+        self.assertNotIn("done", output)
+        # The finished line replaces its paint instead of duplicating it.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            output = self.capture_tui(server)
+            if "mid-line-gamma done" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("mid-line-alpha mid-line-beta mid-line-gamma done", output)
+        self.assertEqual(output.count("mid-line-alpha"), 1)
+
+    def test_tui_steering_echo_appears_during_stream_silence(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI steering echo")
+        # The reply fills the pane, then the stream holds silent for a
+        # long gap; submitting a steering line inside that lull must echo
+        # [You]: into the thoughts pane at once, because no further agent
+        # output will arrive to repaint it.
+        endpoint = Endpoint(
+            [
+                SlowResponse(
+                    [f"quiet-line-{i}\n" for i in range(1, 31)]
+                    + [("tail-after-silence\n", 8)],
+                    interval=0.05,
+                )
+            ]
+        )
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-steer-silence-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "30",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-n", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        # Keys injected before the TUI takes over the tty can be dropped.
+        time.sleep(0.3)
+        subprocess.run(
+            ["tmux", "send-keys", "-t", server, "go", "Enter"], check=True, timeout=5
+        )
+        deadline = time.monotonic() + 10
+        output = ""
+        while time.monotonic() < deadline:
+            output = self.capture_tui(server)
+            if "quiet-line-30" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("quiet-line-30", output)
+        # The eight-second silence has begun; submit a steering direction
+        # well inside it. The echo window must stay within the gap, so a
+        # regression cannot pass by waiting for the tail to repaint.
+        subprocess.run(
+            ["tmux", "send-keys", "-t", server, "use smaller functions", "Enter"],
+            check=True,
+            timeout=5,
+        )
+        deadline = time.monotonic() + 4
+        output = ""
+        while time.monotonic() < deadline:
+            output = self.capture_tui(server)
+            if "[You]:" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn(
+            "[You]:", output, f"steering echo missing during silent stream:\n{output}"
+        )
+        self.assertIn("use smaller functions", output)
+        self.assertNotIn("tail-after-silence", output)
+        # Once the gap ends the stream continues below the echoed line.
+        deadline = time.monotonic() + 14
+        while time.monotonic() < deadline:
+            output = self.capture_tui(server)
+            if "tail-after-silence" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("tail-after-silence", output)
+        self.assertLess(
+            output.index("use smaller functions"),
+            output.index("tail-after-silence"),
+            f"steering echo below the resumed stream:\n{output}",
+        )
+        # The request ends with the tail: the backend's queue acknowledgment
+        # would have printed by now, and it must not reach either pane — the
+        # [You] echo above is the TUI's record of the same submission.
+        time.sleep(1.0)
+        output = self.capture_tui(server)
+        self.assertNotIn("[live steering queued", output)
+
+
+if __name__ == "__main__":
+    unittest.main(testRunner=ProgressTestRunner)

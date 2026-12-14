@@ -95,7 +95,7 @@ run.
     later anchor in the file.
   - The from-ranges in this brief are deliberately not citations: the
     linter's contract is that red is always a real stale anchor
-    (test/lint_pins.py:9-13), and a range the work itself deletes
+    (test/python/lint_pins.py:9-13), and a range the work itself deletes
     would break that contract forever after. The pre-flight evidence
     check for this brief is reading the current README against the
     table, not a machine pass.
@@ -127,9 +127,9 @@ run.
 - Fix add-ask-user.md's citation and the open briefs' "README:"
   wording.
 - Document the `t`/`/untrust` key set in commands.md.
-- Run `python3 tools/ai/agent/test/lint_pins.py` — green is the gate
-  (test/lint_pins.py:336-341 scans TODO/*.md; test/lint_pins.py:308-313
-  is the resolver).
+- Run `python3 tools/ai/agent/test/python/lint_pins.py` — green is the gate
+  (test/python/lint_pins.py:339-342 scans TODO/*.md;
+  test/python/lint_pins.py:313-319 is the resolver).
 - Commit as a docs-only change — "AI: " subject, no attribution; no
   build.sh, no libexec/ai/ai, none of the publish chain.
 

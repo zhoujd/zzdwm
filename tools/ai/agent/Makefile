@@ -167,11 +167,20 @@ clean:
 # docs-only tree still lints -- and it sits first in "test" so a stale
 # pin stops the build and the suites within seconds.
 test-lint:
-	python3 test/lint_pins.py
+	python3 test/python/lint_pins.py
 
+# Explicit enumeration, never discovery: each feature file runs as its
+# own unittest program, and test_ai.py stays out of "test" (it is the
+# supervisor-owned e2e target below).
 test: test-lint $(TARGET) test-execpath
-	python3 test/test_agent.py
-	python3 test/test_lisp.py
+	python3 test/python/test_agent.py
+	python3 test/python/test_session.py
+	python3 test/python/test_tools.py
+	python3 test/python/test_jobs.py
+	python3 test/python/test_steering.py
+	python3 test/python/test_tui.py
+	python3 test/python/test_memory.py
+	python3 test/python/test_lisp.py
 
 # The resolver's boundary matrix needs a buffer sized to the exact edge
 # of a link target, which /proc/self/exe cannot be aimed at from
@@ -185,7 +194,7 @@ test-execpath: execpath.o test/test_execpath.c
 # Kept out of "test": these cases replay full sessions and compile the
 # patched files with cc, which not every CI runner can do.
 test-ai: $(TARGET)
-	python3 test/test_ai.py
+	python3 test/python/test_ai.py
 
 FORCE:
 

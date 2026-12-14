@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Integration tests for the Tiny Lisp plugin and command embedding.
 
-Driven through the real binary like AgentTests: each test plants plugin
+Driven through the real binary like AgentHarness: each test plants plugin
 files in a temp workspace (and sometimes a temp HOME), pipes slash
 commands through stdin, and asserts on stdout plus the requests the
 stub endpoint saw. The interpreter itself (primitives, macro prelude,
@@ -15,18 +15,18 @@ import subprocess
 import tempfile
 import unittest
 
-import test_agent
-from test_agent import ProgressTestRunner, named_tool_response, text_response
+import harness
+from harness import ProgressTestRunner, named_tool_response, text_response
 
 
 class LispPluginTests(unittest.TestCase):
-    # Borrow the AgentTests harness as plain functions, and keep the class
+    # Borrow the AgentHarness harness as plain functions, and keep the class
     # itself out of this module's namespace: unittest.main() runs every
     # TestCase subclass it finds here, imported or not, and subclassing
-    # AgentTests would re-run all of its test methods a second time too.
-    run_agent = test_agent.AgentTests.run_agent
-    make_workspace = test_agent.AgentTests.make_workspace
-    scratch_home = test_agent.AgentTests.scratch_home
+    # AgentHarness would re-run all of its test methods a second time too.
+    run_agent = harness.AgentHarness.run_agent
+    make_workspace = harness.AgentHarness.make_workspace
+    scratch_home = harness.AgentHarness.scratch_home
 
     def write_lisp_plugin(self, root, name, body):
         os.makedirs(root, exist_ok=True)
@@ -306,7 +306,7 @@ class LispPluginTests(unittest.TestCase):
 
     def test_load_flag_missing_file_is_a_startup_error(self):
         process = subprocess.run(
-            [test_agent.EXECUTABLE, "--load", "missing.l", "-e", "x"],
+            [harness.EXECUTABLE, "--load", "missing.l", "-e", "x"],
             input="",
             text=True,
             capture_output=True,

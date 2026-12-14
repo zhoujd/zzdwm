@@ -85,7 +85,7 @@ judgment.
   itself mid-flight has no human at a [You] prompt to ask.
 - The command's own marker family "[undo" joins the lint MARKERS list
   the day it lands, per the pin-lint growth rule the worklog's "[patch"
-  family already exercised (test/lint_pins.py:44,
+  family already exercised (test/python/lint_pins.py:45-47,
   TODO/roadmap.md:192-200).
 
 ## The snapshot alternative, costed and rejected

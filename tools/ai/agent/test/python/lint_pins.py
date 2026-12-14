@@ -38,7 +38,8 @@ import shutil
 import sys
 import tempfile
 
-AGENT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+AGENT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))))
 
 # Agent-output markers: a test literal carrying one is a message pin.
 MARKERS = ("Error: ", "error: ", "usage: ", "Usage: ", "[AI ",
@@ -47,7 +48,10 @@ MARKERS = ("Error: ", "error: ", "usage: ", "Usage: ", "[AI ",
 
 ASSERT_METHODS = ("assertIn", "assertNotIn", "assertEqual")
 
-TEST_FILES = ("test/test_agent.py", "test/test_lisp.py")
+TEST_FILES = ("test/python/test_agent.py", "test/python/test_session.py",
+              "test/python/test_tools.py", "test/python/test_jobs.py",
+              "test/python/test_steering.py", "test/python/test_tui.py",
+              "test/python/test_memory.py", "test/python/test_lisp.py")
 
 CITE_RE = re.compile(r"\b([A-Za-z0-9_./-]+\.(?:c|h|py|md|sh|l)):(\d+)(?:-(\d+))?\b")
 
@@ -307,7 +311,8 @@ def collect_pins(root):
 
 
 def resolve_target(root, base):
-    for cand in (base, os.path.join("test", base)):
+    for cand in (base, os.path.join("test", base),
+                 os.path.join("test", "python", base)):
         path = os.path.join(root, cand)
         if os.path.isfile(path):
             return path
@@ -438,12 +443,12 @@ def self_test():
     ALLOWED_CITES.clear()
     try:
         os.makedirs(os.path.join(root, "TODO"))
-        os.makedirs(os.path.join(root, "test"))
+        os.makedirs(os.path.join(root, "test", "python"))
         with open(os.path.join(root, "x.c"), "w") as fh:
             fh.write('static const char *msg = "[AI request active]";\n\n\n\n\n')
         with open(os.path.join(root, "TODO", "scratch.md"), "w") as fh:
             fh.write("Stale anchor: x.c:99. Fresh anchor: x.c:2.\n")
-        with open(os.path.join(root, "test", "test_agent.py"), "w") as fh:
+        with open(os.path.join(root, "test", "python", "test_agent.py"), "w") as fh:
             fh.write("class T:\n"
                      "    def test_pins(self):\n"
                      "        self.assertIn('[AI request bogus]', out)\n")

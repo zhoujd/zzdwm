@@ -121,8 +121,8 @@ unreachable, the linuxcontainers base and Tsinghua mirrors work), suite
 clean. Operational notes: (1) host `make test` cannot run after a publish
 build — the container's pkg-config flags differ from the host's, so make
 rebuilds and tries the host static link, which binutils ld 2.38 rejects
-(`-Wl,-w`); run the suites as `python3 test/test_agent.py` and
-`python3 test/test_ai.py` against the publish binary instead. (2) `setsid`
+(`-Wl,-w`); run the suites as `python3 test/python/test_agent.py` and
+`python3 test/python/test_ai.py` against the publish binary instead. (2) `setsid`
 in a foreground call forks and the parent exits 0 at once — the shell
 reports the parent's status, not the suite's, and the run keeps going
 detached (two overlapping suites did exactly that and had to be killed);

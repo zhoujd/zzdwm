@@ -1,0 +1,2287 @@
+"""Tool tests: read_file/list_dir/apply_patch, patch format and
+atomicity, workspace confinement (landlock), tool-args recovery.
+Split from test/test_agent.py."""
+# SPDX-License-Identifier: GPL-3.0-or-later
+import fcntl
+import json
+import os
+import pty
+import select
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+import unittest
+
+from harness import (
+    AgentHarness, EXECUTABLE, tool_response, named_tool_response,
+    text_response, task_state_response, ProgressTestRunner, Endpoint
+)
+
+
+def multi_task_response(pairs):
+    """One assistant response issuing several task tool calls at once."""
+    return {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "type": "function",
+                            "id": call_id,
+                            "function": {
+                                "name": "task",
+                                "arguments": json.dumps({"prompt": prompt}),
+                            },
+                        }
+                        for call_id, prompt in pairs
+                    ],
+                }
+            }
+        ]
+    }
+
+
+def reads_response(indices):
+    # One assistant message carrying several read_file calls: the agent
+    # bounds a response at MAX_TOOL_CALLS calls, so a long run of scripted
+    # reads arrives in batches of eight.
+    return {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "type": "function",
+                            "id": f"call-{index}",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": json.dumps(
+                                    {"path": f"file-{index:02d}.txt"}
+                                ),
+                            },
+                        }
+                        for index in indices
+                    ],
+                }
+            }
+        ]
+    }
+
+class ToolTests(AgentHarness):
+
+    def test_shell_mode_runs_command_and_records_context(self):
+        result, endpoint = self.run_agent(
+            [text_response("noted")],
+            "!echo shell-ok\n\n!exit 3\n\nwhat happened\n\n/exit\n\n",
+        )
+        self.assertIn("[shell command]: echo shell-ok", result.stdout)
+        self.assertIn("shell-ok", result.stdout)
+        self.assertIn("[shell command completed] exit status 0", result.stdout)
+        self.assertIn("[shell command completed] exit status 3", result.stdout)
+        self.assertEqual(len(endpoint.requests), 1)
+        shell_messages = [
+            message
+            for message in endpoint.requests[0]["messages"]
+            if message["role"] == "user" and "<bash-input>" in message["content"]
+        ]
+        self.assertEqual(len(shell_messages), 2)
+        first = shell_messages[0]["content"]
+        self.assertIn("HUMAN SHELL COMMAND", first)
+        self.assertIn("<bash-input>echo shell-ok</bash-input>", first)
+        self.assertIn("shell-ok", first)
+        self.assertIn("[exit status: 0]", first)
+        self.assertEqual(
+            endpoint.requests[0]["messages"][-1]["content"],
+            "what happened",
+        )
+
+    def test_one_shot_rejects_oversized_context(self):
+        process = subprocess.run(
+            [EXECUTABLE, "-exec", "diagnose"],
+            input=b"x" * (64 * 1024 + 1),
+            capture_output=True,
+            timeout=5,
+            env={
+                "AI_API_URL": "http://127.0.0.1:1/v1",
+                "PATH": os.environ["PATH"],
+            },
+        )
+        self.assertEqual(process.returncode, 1)
+        self.assertIn(
+            b"one-shot context exceeds 65536 bytes", process.stdout + process.stderr
+        )
+
+    def test_workspace_scope_changes_working_directory(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            marker = os.path.join(workspace, "marker")
+            result, endpoint = self.run_agent(
+                [tool_response("pwd"), text_response("done")],
+                full_access=True,
+                exec_prompt="where am I",
+                workspace=workspace,
+            )
+            self.assertIn(workspace, result.stdout)
+            self.assertIn(workspace, endpoint.requests[1]["messages"][-1]["content"])
+            self.assertFalse(os.path.exists(marker))
+
+    def test_workspace_scope_blocks_outside_absolute_path(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            result, endpoint = self.run_agent(
+                [
+                    tool_response(f"touch {workspace}/outside"),
+                    text_response("done"),
+                ],
+                full_access=True,
+                exec_prompt="write outside",
+                workspace=".",
+            )
+            self.assertIn("references a path outside the workspace scope", result.stdout)
+            self.assertFalse(os.path.exists(os.path.join(workspace, "outside")))
+            self.assertIn(
+                "outside the workspace scope",
+                endpoint.requests[1]["messages"][-1]["content"],
+            )
+
+    def test_startup_banner_reports_scoped_workspace(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            resolved = os.path.realpath(workspace)
+            result, endpoint = self.run_agent(
+                [text_response("done")],
+                "diagnose\n\n/exit\n\n",
+                workspace=workspace,
+            )
+        self.assertIn(f"Workspace: {resolved} (scoped)", result.stdout)
+        self.assertIn(
+            f"Working directory: {resolved}", self.system_content(endpoint)
+        )
+        self.assertIn("scoped", self.system_content(endpoint))
+
+    def test_startup_banner_reports_unrestricted_workspace(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            resolved = os.path.realpath(workspace)
+            result, endpoint = self.run_agent(
+                [text_response("done")],
+                "diagnose\n\n/exit\n\n",
+                cwd=workspace,
+            )
+        self.assertIn(f"Workspace: {resolved} (unrestricted)", result.stdout)
+        self.assertIn(
+            f"Working directory: {resolved}", self.system_content(endpoint)
+        )
+
+    def test_attachment_command_lines_are_not_carriers(self):
+        # /exit after /file (and after -f) must exit, not ship the command
+        # line itself to the model with the file glued on.
+        with tempfile.TemporaryDirectory() as workspace:
+            source = os.path.join(workspace, "source.txt")
+            with open(source, "w", encoding="utf-8") as handle:
+                handle.write("attached <value>")
+            result, endpoint = self.run_agent(
+                [],
+                "/file source.txt\n\n/exit\n\n",
+                cwd=workspace,
+            )
+            self.assertEqual(len(endpoint.requests), 0)
+            result, endpoint = self.run_agent(
+                [],
+                "/exit\n\n",
+                cwd=workspace,
+                files=("source.txt",),
+            )
+        self.assertEqual(len(endpoint.requests), 0)
+
+    def test_one_shot_full_access_executes_without_prompt(self):
+        result, endpoint = self.run_agent(
+            [tool_response("printf 'automatic\\n'"), text_response("done")],
+            full_access=True,
+            exec_prompt="diagnose",
+        )
+        self.assertIn("automatic", result.stdout)
+        self.assertIn("done", result.stdout)
+        self.assertEqual(len(endpoint.requests), 2)
+
+    def test_model_command_switches_model_for_next_request(self):
+        result, endpoint = self.run_agent(
+            [text_response("hi reply")],
+            "/model other-model\n\nsay hi\n\n/exit\n\n",
+            model="starting-model",
+        )
+        self.assertIn("[model is now other-model]", result.stdout)
+        self.assertEqual(endpoint.requests[0]["model"], "other-model")
+
+    def test_bare_model_command_reports_current_model(self):
+        result, endpoint = self.run_agent(
+            [text_response("unused")],
+            "/model\n\n/exit\n\n",
+            model="starting-model",
+        )
+        self.assertIn("[model: starting-model]", result.stdout)
+        self.assertEqual(endpoint.requests, [])
+
+    def test_model_command_rejects_over_long_name(self):
+        result, endpoint = self.run_agent(
+            [text_response("hi reply")],
+            "/model " + "x" * 200 + "\n\nsay hi\n\n/exit\n\n",
+            model="starting-model",
+        )
+        self.assertIn("model name must be shorter than", result.stdout)
+        self.assertEqual(endpoint.requests[0]["model"], "starting-model")
+
+    def test_help_lists_export_command(self):
+        result, endpoint = self.run_agent(
+            [text_response("unused")],
+            "/help\n\n/exit\n\n",
+        )
+        self.assertIn(
+            "/export [file]  write the conversation as Markdown", result.stdout
+        )
+        self.assertEqual(endpoint.requests, [])
+
+    def test_export_command_writes_markdown_conversation(self):
+        export_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, export_dir, ignore_errors=True)
+        export_path = os.path.join(export_dir, "notes.md")
+        result, endpoint = self.run_agent(
+            [tool_response("printf 'tool-out\\n'"), text_response("done")],
+            "list files\n\n/export " + export_path + "\n\n/exit\n\n",
+            full_access=True,
+        )
+        self.assertIn("[export] wrote 4 messages to " + export_path, result.stdout)
+        with open(export_path) as handle:
+            content = handle.read()
+        self.assertIn("## User", content)
+        self.assertIn("list files", content)
+        self.assertIn("## Assistant", content)
+        self.assertIn("done", content)
+        self.assertIn("### run_terminal_command", content)
+        self.assertIn("tool-out", content)
+        self.assertEqual(content.count("```"), 2)
+
+    def test_export_without_conversation_writes_no_file(self):
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir, ignore_errors=True)
+        result, endpoint = self.run_agent_raw(
+            [],
+            [],
+            cwd=workdir,
+            input=b"/export\n\n/exit\n\n",
+        )
+        self.assertIn(b"[export] nothing to export yet", result.stdout)
+        self.assertFalse(os.path.exists(os.path.join(workdir, "conversation.md")))
+
+    def test_malformed_tool_arguments_are_reported(self):
+        response = {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "bad",
+                                "type": "function",
+                                "function": {
+                                    "name": "run_terminal_command",
+                                    "arguments": "{bad",
+                                },
+                            }
+                        ],
+                    }
+                }
+            ]
+        }
+        result, endpoint = self.run_agent(
+            [response, text_response("done")],
+            "diagnose\n\n\n/exit\n\n",
+        )
+        self.assertIn("malformed or missing tool arguments", result.stdout)
+        self.assertIn(
+            "malformed", endpoint.requests[1]["messages"][-1]["content"]
+        )
+
+    def test_task_state_records_and_pins_list(self):
+        tasks = [
+            {"id": 1, "title": "Reproduce the failure", "status": "done"},
+            {"id": 2, "title": "Patch the parser"},
+            {"id": 3, "title": "Run the suite", "depends": [2]},
+        ]
+        result, endpoint = self.run_agent(
+            [task_state_response({"replace": tasks}), text_response("done")],
+            "diagnose\n\n\n/exit\n\n",
+        )
+        self.assertIn("[Task state updated]:", result.stdout)
+        self.assertIn("Patch the parser", result.stdout)
+        self.assertNotIn("[AI requests command]", result.stdout)  # no approval boundary
+        tool_names = {tool["function"]["name"] for tool in endpoint.requests[0]["tools"]}
+        self.assertEqual(
+            tool_names,
+            {
+                "run_terminal_command",
+                "read_file",
+                "list_dir",
+                "apply_patch",
+                "task_state",
+                "task",
+                "start_job",
+                "job_status",
+                "stop_job",
+                "memory",
+            },
+        )
+        messages = endpoint.requests[1]["messages"]
+        pinned = [
+            message for message in messages
+            if message["role"] == "system" and message["content"].startswith("TASK STATE")
+        ]
+        self.assertEqual(len(pinned), 1)
+        # The pinned block rides last, after the window and every other
+        # pinned block, so it stays the most current truth.
+        self.assertIs(messages[-1], pinned[0])
+        self.assertIn("2. pending     Patch the parser", pinned[0]["content"])
+        self.assertIn("3. pending     Run the suite (blocked by: 2)", pinned[0]["content"])
+        self.assertIn("Next actionable: 2", pinned[0]["content"])
+        self.assertIn("(3 tasks: 1 done, 0 failed, 1 blocked)", pinned[0]["content"])
+        calls = [
+            call
+            for message in messages
+            if message.get("tool_calls")
+            for call in message["tool_calls"]
+        ]
+        self.assertEqual(calls[0]["function"]["name"], "task_state")
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"replace": tasks})
+        replies = [
+            message for message in messages
+            if message["role"] == "tool"
+        ]
+        self.assertIn("Task state updated; the pinned list now reads:", replies[0]["content"])
+        self.assertIn("Run the suite", replies[0]["content"])
+
+    def test_task_state_replaces_the_pinned_render_without_stale_tail(self):
+        # tasks_render_body and tasks_state_json render into static
+        # buffers, and a shorter re-render used to read past its own
+        # end into the previous render's bytes: a long-then-short update
+        # printed the old body's tail after the new one and logged the
+        # old JSON tail into the _tasks record. A live session caught it
+        # as "led, 5 blocked)" - the back half of "failed, 5 blocked)" -
+        # below the new summary, so a shorter state must fully replace
+        # the longer one everywhere it is rendered or recorded.
+        long_state = {
+            "replace": [
+                {"id": 1, "title": "hold alpha", "depends": [7]},
+                {"id": 2, "title": "hold beta", "depends": [1]},
+                {"id": 3, "title": "hold gamma", "depends": [1]},
+                {"id": 4, "title": "hold delta", "depends": [1]},
+                {"id": 5, "title": "hold epsilon", "depends": [1]},
+                {"id": 6, "title": "hold zeta", "depends": [1]},
+                {"id": 7, "title": "finished", "status": "failed"},
+            ]
+        }
+        short_state = {
+            "replace": [
+                {"id": 1, "title": "echo alpha", "status": "done"},
+                {"id": 2, "title": "echo beta"},
+            ]
+        }
+        workspace = self.make_workspace({})
+        result, endpoint = self.run_agent(
+            [task_state_response(long_state), task_state_response(short_state), text_response("done")],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+            flags=("-S", "session"),
+            timeout=30,
+        )
+        self.assertIn("Next actionable: 2 (2 tasks: 1 done, 0 failed, 0 blocked)", result.stdout)
+        # The first state prints its own body once; a stale tail would
+        # print the old summary a second time after the new one.
+        self.assertEqual(result.stdout.count("every open task is blocked"), 1)
+        self.assertEqual(result.stdout.count("(blocked by: 1)"), 5)
+        records = [line for line in self.read_session(workspace) if line.get("role") == "_tasks"]
+        self.assertEqual(len(records), 2)
+        for record in records:
+            parsed = json.loads(record["content"])
+            self.assertIsInstance(parsed["tasks"], list)
+        self.assertEqual(len(parsed["tasks"]), 2)
+        self.assertEqual(parsed["tasks"][1]["title"], "echo beta")
+
+    def test_task_state_clears_with_empty_replace(self):
+        result, endpoint = self.run_agent(
+            [
+                task_state_response({"replace": [{"id": 1, "title": "Only step"}]}),
+                task_state_response({"replace": []}),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+        )
+        self.assertIn("[Task state updated]:", result.stdout)
+        self.assertIn("[Task state cleared]", result.stdout)
+        self.assertNotIn(
+            "TASK STATE",
+            json.dumps(endpoint.requests[2]["messages"]),
+        )
+        replies = self.tool_replies(endpoint, 2)
+        self.assertIn("Task state cleared.", replies[-1]["content"])
+
+    def test_task_state_updates_mark_progress_and_add_tasks(self):
+        initial = [
+            {"id": 1, "title": "Reproduce the failure"},
+            {"id": 2, "title": "Patch the parser", "depends": [1]},
+        ]
+        updates = [
+            {"id": 1, "status": "done"},
+            {"id": 3, "title": "Run the suite", "depends": [2]},
+        ]
+        result, endpoint = self.run_agent(
+            [
+                task_state_response({"replace": initial}),
+                task_state_response({"updates": updates}),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+        )
+        self.assertIn("[Task state updated]:", result.stdout)
+        pinned = [
+            message for message in endpoint.requests[2]["messages"]
+            if message["role"] == "system" and message["content"].startswith("TASK STATE")
+        ]
+        self.assertEqual(len(pinned), 1)
+        body = pinned[0]["content"]
+        self.assertIn("1. done        Reproduce the failure", body)
+        self.assertIn("2. pending     Patch the parser", body)
+        self.assertIn("3. pending     Run the suite (blocked by: 2)", body)
+        self.assertIn("Next actionable: 2", body)
+        self.assertIn("(3 tasks: 1 done, 0 failed, 1 blocked)", body)
+
+    def test_task_state_rejects_dependency_cycle(self):
+        tasks = [
+            {"id": 1, "title": "First", "depends": [2]},
+            {"id": 2, "title": "Second", "depends": [1]},
+        ]
+        result, endpoint = self.run_agent(
+            [task_state_response({"replace": tasks}), text_response("done")],
+            "diagnose\n\n\n/exit\n\n",
+        )
+        self.assertIn("Error: task_state: dependency cycle through task 1", result.stdout)
+        self.assertNotIn("TASK STATE", json.dumps(endpoint.requests[1]["messages"]))
+        replies = self.tool_replies(endpoint)
+        self.assertIn("dependency cycle through task 1", replies[0]["content"])
+
+    def test_task_state_rejects_unknown_dependency(self):
+        tasks = [{"id": 1, "title": "First", "depends": [9]}]
+        result, endpoint = self.run_agent(
+            [task_state_response({"replace": tasks}), text_response("done")],
+            "diagnose\n\n\n/exit\n\n",
+        )
+        self.assertIn(
+            "Error: task_state: task 1: dependency 9 does not exist; "
+            "add that task first or use replace",
+            result.stdout,
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn("dependency 9 does not exist", replies[0]["content"])
+
+    def test_task_state_rejects_unknown_status(self):
+        tasks = [{"id": 1, "title": "First", "status": "cancelled"}]
+        result, endpoint = self.run_agent(
+            [task_state_response({"replace": tasks}), text_response("done")],
+            "diagnose\n\n\n/exit\n\n",
+        )
+        self.assertIn(
+            "Error: task_state: task 1: status must be pending, in_progress, done, or failed",
+            result.stdout,
+        )
+        self.assertNotIn("TASK STATE", json.dumps(endpoint.requests[1]["messages"]))
+
+    def test_task_state_notes_round_trip(self):
+        tasks = [
+            {"id": 1, "title": "Patch the parser", "notes": "parse_notes in tasks.c after parse_title"},
+            {"id": 2, "title": "Run the suite", "depends": [1]},
+        ]
+        with tempfile.TemporaryDirectory() as workspace:
+            result, endpoint = self.run_agent(
+                [task_state_response({"replace": tasks}), text_response("done")],
+                "diagnose\n\n/exit\n\n",
+                cwd=workspace,
+                flags=("-S", "notes"),
+            )
+            with open(
+                os.path.join(self.session_store(workspace), "notes.jsonl"),
+                encoding="utf-8",
+            ) as handle:
+                saved = handle.read()
+        self.assertIn("[Task state updated]:", result.stdout)
+        replies = self.tool_replies(endpoint)
+        self.assertIn("Task state updated; the pinned list now reads:", replies[0]["content"])
+        self.assertIn("notes: parse_notes in tasks.c after parse_title", replies[0]["content"])
+        pinned = [
+            message
+            for message in endpoint.requests[1]["messages"]
+            if message["role"] == "system" and message["content"].startswith("TASK STATE")
+        ]
+        self.assertEqual(len(pinned), 1)
+        body = pinned[0]["content"]
+        self.assertIn("1. pending     Patch the parser", body)
+        self.assertIn("      notes: parse_notes in tasks.c after parse_title", body)
+        # Only the task that carries notes renders a notes line.
+        self.assertEqual(body.count("notes: "), 1)
+        records = [json.loads(line) for line in saved.splitlines()]
+        tasks_records = [record for record in records if record.get("role") == "_tasks"]
+        self.assertEqual(len(tasks_records), 1)
+        saved_tasks = json.loads(tasks_records[0]["content"])["tasks"]
+        self.assertEqual(saved_tasks[0]["notes"], "parse_notes in tasks.c after parse_title")
+        self.assertEqual(saved_tasks[1]["notes"], "")
+
+    def test_task_state_updates_replace_and_clear_notes(self):
+        result, endpoint = self.run_agent(
+            [
+                task_state_response(
+                    {"replace": [{"id": 1, "title": "Patch the parser", "status": "done"}]}
+                ),
+                task_state_response(
+                    {"updates": [{"id": 1, "notes": "fix the parse_notes call in tasks.c"}]}
+                ),
+                task_state_response({"updates": [{"id": 1, "notes": ""}]}),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n\n/exit\n\n",
+        )
+        self.assertIn("[Task state updated]:", result.stdout)
+        pinned = [
+            message
+            for message in endpoint.requests[2]["messages"]
+            if message["role"] == "system" and message["content"].startswith("TASK STATE")
+        ]
+        self.assertEqual(len(pinned), 1)
+        self.assertIn("notes: fix the parse_notes call in tasks.c", pinned[0]["content"])
+        final = [
+            message
+            for message in endpoint.requests[3]["messages"]
+            if message["role"] == "system" and message["content"].startswith("TASK STATE")
+        ]
+        self.assertEqual(len(final), 1)
+        # A notes-only update counts as a change and leaves other fields alone.
+        self.assertIn("1. done        Patch the parser", final[0]["content"])
+        self.assertNotIn("notes:", final[0]["content"])
+
+    def test_task_state_whitespace_only_notes_clear(self):
+        result, endpoint = self.run_agent(
+            [
+                task_state_response(
+                    {"replace": [{"id": 1, "title": "Patch the parser", "status": "done"}]}
+                ),
+                task_state_response({"updates": [{"id": 1, "notes": "   "}]}),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n\n/exit\n\n",
+        )
+        self.assertIn("[Task state updated]:", result.stdout)
+        final = [
+            message
+            for message in endpoint.requests[2]["messages"]
+            if message["role"] == "system" and message["content"].startswith("TASK STATE")
+        ]
+        self.assertEqual(len(final), 1)
+        # Whitespace-only notes clear the field exactly like an empty
+        # string, and the rest of the task rides along untouched.
+        self.assertIn("1. done        Patch the parser", final[0]["content"])
+        self.assertNotIn("notes:", final[0]["content"])
+
+    def test_task_state_pin_holds_a_max_size_task_list(self):
+        # MAX_TASKS entries with near-limit titles and notes push the
+        # render toward its ceiling; the pin must ride the next request
+        # whole rather than fail. The notes arrive in update batches so
+        # each call stays under the tool argument cap.
+        tasks = [
+            {
+                "id": i,
+                "title": "T%02d %s" % (i, "x" * 118),
+                "status": "pending",
+            }
+            for i in range(1, 65)
+        ]
+        responses = [task_state_response({"replace": tasks})]
+        for start in range(0, 64, 16):
+            responses.append(
+                task_state_response(
+                    {
+                        "updates": [
+                            {"id": i, "notes": "n%02d %s" % (i, "y" * 480)}
+                            for i in range(start + 1, start + 17)
+                        ]
+                    }
+                )
+            )
+        responses.append(text_response("done"))
+        result, endpoint = self.run_agent(responses, "diagnose\n\n\n\n/exit\n\n")
+        self.assertIn("[Task state updated]:", result.stdout)
+        self.assertNotIn("Error: task_state", result.stdout)
+        pinned = [
+            message
+            for message in endpoint.requests[-1]["messages"]
+            if message["role"] == "system" and message["content"].startswith("TASK STATE")
+        ]
+        self.assertEqual(len(pinned), 1)
+        content = pinned[0]["content"]
+        for probe in (1, 32, 64):
+            self.assertIn("T%02d %s" % (probe, "x" * 118), content)
+            self.assertIn("notes: n%02d" % probe, content)
+        # Every entry rode along: the whole list, not a capped head.
+        self.assertEqual(content.count("notes: n"), 64)
+
+    def test_task_state_rejects_oversize_notes(self):
+        tasks = [{"id": 1, "title": "Only step", "notes": "x" * 512}]
+        result, endpoint = self.run_agent(
+            [task_state_response({"replace": tasks}), text_response("done")],
+            "diagnose\n\n/exit\n\n",
+        )
+        self.assertIn(
+            "Error: task_state: task 1: the notes are longer than 511 bytes",
+            result.stdout,
+        )
+        self.assertNotIn("TASK STATE", json.dumps(endpoint.requests[1]["messages"]))
+        replies = self.tool_replies(endpoint)
+        self.assertIn("the notes are longer than 511 bytes", replies[0]["content"])
+
+    def test_task_state_rejects_non_string_notes(self):
+        tasks = [{"id": 1, "title": "Only step", "notes": 7}]
+        result, endpoint = self.run_agent(
+            [task_state_response({"replace": tasks}), text_response("done")],
+            "diagnose\n\n/exit\n\n",
+        )
+        self.assertIn("Error: task_state: task 1: notes must be a string", result.stdout)
+        self.assertNotIn("TASK STATE", json.dumps(endpoint.requests[1]["messages"]))
+        replies = self.tool_replies(endpoint)
+        self.assertIn("notes must be a string", replies[0]["content"])
+
+    def test_read_file_returns_numbered_lines_without_approval(self):
+        workspace = self.make_workspace({"notes.txt": "alpha\nbeta\ngamma\n"})
+        result, endpoint = self.run_agent(
+            [named_tool_response("read_file", {"path": "notes.txt"}), text_response("done")],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        self.assertIn("[AI reads file]: notes.txt", result.stdout)
+        self.assertIn("1\talpha", result.stdout)
+        self.assertIn("3\tgamma", result.stdout)
+        self.assertNotIn("[a]llow", result.stdout)
+        replies = self.tool_replies(endpoint)
+        self.assertIn("1\talpha", replies[0]["content"])
+        self.assertIn("[file read: notes.txt, 3 lines]", replies[0]["content"])
+
+    def test_read_file_honors_offset_and_limit(self):
+        workspace = self.make_workspace({"lines.txt": "one\ntwo\nthree\nfour\nfive\n"})
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response(
+                    "read_file", {"path": "lines.txt", "offset": 2, "limit": 2}
+                ),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn("2\ttwo", replies[0]["content"])
+        self.assertIn("3\tthree", replies[0]["content"])
+        self.assertNotIn("1\tone", replies[0]["content"])
+        self.assertNotIn("4\tfour", replies[0]["content"])
+        self.assertIn("[file read: lines.txt, lines 2-3 of 5]", replies[0]["content"])
+
+    def test_read_file_reports_missing_file(self):
+        result, endpoint = self.run_agent(
+            [named_tool_response("read_file", {"path": "absent.txt"}), text_response("done")],
+            "diagnose\n\n\n/exit\n\n",
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn("Error: cannot read absent.txt", replies[0]["content"])
+
+    def test_read_file_refuses_paths_outside_workspace(self):
+        workspace = self.make_workspace({"inside.txt": "data\n"})
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("read_file", {"path": "../../etc/passwd"}),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn(
+            "resolves outside the workspace scope", replies[0]["content"]
+        )
+        self.assertNotIn("root:", replies[0]["content"])
+
+    def test_read_file_quotes_undecodable_bytes_for_the_model(self):
+        # The endpoint decodes the request body as strict UTF-8, so a Latin-1
+        # byte and a cut three-byte sequence in a file must ride in quoted
+        # as \xNN notation, not raw: json.loads in the endpoint raises
+        # exactly the "'utf-8' codec can't decode byte" that produces
+        # HTTP 400, so a raw body never gets a second round to assert on.
+        workspace = self.make_workspace({})
+        with open(os.path.join(workspace, "notes.txt"), "wb") as handle:
+            handle.write(b"caf\xe9\n\xe4\xb8\n")
+        result, endpoint = self.run_agent_raw(
+            [named_tool_response("read_file", {"path": "notes.txt"}), text_response("done")],
+            ["-C", workspace, "-e", "diagnose"],
+        )
+        self.assertIn(b"[AI reads file]: notes.txt", result.stdout)
+        # The terminal echo keeps the raw bytes: the display is not the
+        # request, and nothing is concealed on screen.
+        self.assertIn(b"caf\xe9", result.stdout)
+        self.assertEqual(len(endpoint.requests), 2)
+        # The strict decode is the failure the endpoint reported: it must
+        # succeed on every request body the agent sends.
+        endpoint.raw_requests[1].decode("utf-8")
+        replies = self.tool_replies(endpoint)
+        self.assertIn(r"caf\xe9", replies[0]["content"])
+        self.assertIn(r"\xe4\xb8", replies[0]["content"])
+        self.assertIn("[file read: notes.txt, 2 lines]", replies[0]["content"])
+
+    def test_command_tail_cut_keeps_utf8_characters_whole(self):
+        # The tool-result tail is bounded at a byte offset; a cut inside a
+        # multi-byte character would quote the broken bytes as \xNN noise
+        # even though the output is valid UTF-8.
+        workspace = self.make_workspace({})
+        with open(os.path.join(workspace, "big.txt"), "w") as handle:
+            handle.write("€" * 1024 + "a")
+        result, endpoint = self.run_agent(
+            [tool_response("cat big.txt"), text_response("done")],
+            full_access=True,
+            exec_prompt="diagnose",
+            workspace=workspace,
+        )
+        self.assertIn("€", result.stdout)
+        replies = self.tool_replies(endpoint)
+        content = replies[0]["content"]
+        self.assertIn("[output tail]", content)
+        self.assertTrue(content.endswith("€" * 1023 + "a"))
+        self.assertNotIn("\\x", content)
+
+    def test_list_dir_reports_sorted_entries(self):
+        workspace = self.make_workspace(
+            {"zebra.txt": "0123456789\n", "apple": None, "mango.md": "x\n"}
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("list_dir", {"path": "."}), text_response("done")],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        self.assertIn("[AI lists dir]: .", result.stdout)
+        replies = self.tool_replies(endpoint)
+        # A default run records no transcript, so .ai/ is never created and
+        # the listing holds only the three workspace files.
+        self.assertIn("dir  -  apple/", replies[0]["content"])
+        self.assertIn("file 11 zebra.txt", replies[0]["content"])
+        self.assertIn("file 2 mango.md", replies[0]["content"])
+        self.assertLess(
+            replies[0]["content"].index("apple/"),
+            replies[0]["content"].index("mango.md"),
+        )
+        self.assertLess(
+            replies[0]["content"].index("mango.md"),
+            replies[0]["content"].index("zebra.txt"),
+        )
+        self.assertIn("[dir listing: ., 3 entries]", replies[0]["content"])
+
+    def test_read_ledger_pins_served_reads_into_later_requests(self):
+        # Two scripted reads: the block rides every request after the read
+        # it names, never the one before, and renders the ranges the way
+        # the model asked for them.
+        workspace = self.make_workspace(
+            {"notes.txt": "alpha\nbeta\n", "lines.txt": "one\ntwo\nthree\n"}
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("read_file", {"path": "notes.txt"}),
+                named_tool_response(
+                    "read_file", {"path": "lines.txt", "offset": 2, "limit": 2}
+                ),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        self.assertIsNone(self.pinned_ledger(endpoint.requests[0]))
+        first = self.pinned_ledger(endpoint.requests[1])
+        self.assertIsNotNone(first)
+        self.assertIn("notes.txt (full)", first["content"])
+        self.assertNotIn("lines.txt", first["content"])
+        second = self.pinned_ledger(endpoint.requests[2])
+        self.assertIsNotNone(second)
+        self.assertEqual(
+            second["content"],
+            "[read this session] notes.txt (full), lines.txt (offset 2, limit 2)"
+            ". Do not read these again; earlier reads are folded into the summary.",
+        )
+
+    def test_patch_worklog_pins_applied_patches_into_later_requests(self):
+        # One applied patch: the block rides the request after the tool
+        # result, naming the file, the hunk count, and the first line it
+        # wrote so a later round need not re-read its own edit.
+        workspace = self.make_workspace({"app.txt": "alpha\nbeta\n"})
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "alpha\n"
+            "=======\n"
+            "ALPHA\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("apply_patch", {"patch": patch}),
+                text_response("done"),
+            ],
+            "diagnose\n\n/exit\n\n",
+            full_access=True,
+            workspace=workspace,
+        )
+        self.assertIn("[patch applied: 1 hunk, +1 -1 lines] to app.txt", result.stdout)
+        self.assertIsNone(self.pinned_patches(endpoint.requests[0]))
+        block = self.pinned_patches(endpoint.requests[1])
+        self.assertIsNotNone(block)
+        self.assertIn("[patches applied this session] ", block["content"])
+        self.assertIn("app.txt (1 hunk, first: ALPHA)", block["content"])
+
+    def test_patch_worklog_truncates_a_wide_path_list_instead_of_dropping_it(self):
+        # One apply_patch call touching many files joins a path list wider
+        # than a ledger entry. The entry truncates with an ellipsis the way
+        # `first` does instead of the patch vanishing from the worklog, and
+        # the transcript line stores the same truncated string, so a resume
+        # replays it as one entry rather than none.
+        names = [f"wide-{index:02d}-abcdefghijklmnopqrstuvwxyz.txt" for index in range(12)]
+        joined = ", ".join(names)
+        self.assertGreater(len(joined), 384)
+        truncated = f"{joined[:380]}..."
+        self.assertLess(len(truncated), 384)
+        workspace = self.make_workspace({name: "original\n" for name in names})
+        patch = "".join(
+            f"{name}\n"
+            "<<<<<<< SEARCH\n"
+            "original\n"
+            "=======\n"
+            f"changed {index:02d}\n"
+            ">>>>>>> REPLACE\n"
+            for index, name in enumerate(names)
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("apply_patch", {"patch": patch}),
+                text_response("done"),
+            ],
+            "diagnose\n\n/exit\n\n",
+            full_access=True,
+            cwd=workspace,
+            flags=("-S", "session"),
+            timeout=30,
+        )
+        # The patch itself applied in full, to every file it named.
+        self.assertIn("[patch applied: 12 hunks, +12 -12 lines] to wide-00", result.stdout)
+        with open(os.path.join(workspace, names[0])) as handle:
+            self.assertEqual(handle.read(), "changed 00\n")
+        with open(os.path.join(workspace, names[-1])) as handle:
+            self.assertEqual(handle.read(), "changed 11\n")
+        self.assertIsNone(self.pinned_patches(endpoint.requests[0]))
+        block = self.pinned_patches(endpoint.requests[1])
+        self.assertIsNotNone(block)
+        self.assertIn("[patches applied this session] ", block["content"])
+        self.assertIn(f"{truncated} (12 hunks, first: changed 00)", block["content"])
+        self.assertNotIn(joined, block["content"])
+        # The transcript record stores the same truncated string, so what a
+        # resume replays is the restored ledger's own entry.
+        lines = self.read_session(workspace)
+        patches = [line for line in lines if line.get("role") == "_patch"]
+        self.assertEqual(len(patches), 1)
+        record = patches[0]["content"]
+        if isinstance(record, str):
+            record = json.loads(record)
+        self.assertEqual(record["path"], truncated)
+        self.assertEqual(record["hunks"], 12)
+        self.assertEqual(record["first"], "changed 00")
+        result, endpoint = self.run_agent(
+            [text_response("fresh reply")],
+            "turn-02\n\n/exit\n\n",
+            cwd=workspace,
+            flags=("--continue",),
+        )
+        self.assertIn("[session] restored the patch worklog: 1 entry", result.stdout)
+        block = self.pinned_patches(endpoint.requests[0])
+        self.assertIsNotNone(block)
+        self.assertIn(f"{truncated} (12 hunks, first: changed 00)", block["content"])
+
+    def test_patch_worklog_omits_first_line_for_pure_deletions(self):
+        # A hunk whose replacement is empty has no first line to name, so
+        # the entry records the path and hunk count alone.
+        workspace = self.make_workspace({"gone.txt": "keep\ndrop me\nkeep\n"})
+        patch = (
+            "gone.txt\n"
+            "<<<<<<< SEARCH\n"
+            "drop me\n"
+            "=======\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("apply_patch", {"patch": patch}),
+                text_response("done"),
+            ],
+            "diagnose\n\n/exit\n\n",
+            full_access=True,
+            workspace=workspace,
+        )
+        self.assertIn("[patch applied: 1 hunk, +0 -1 lines] to gone.txt", result.stdout)
+        block = self.pinned_patches(endpoint.requests[1])
+        self.assertIsNotNone(block)
+        self.assertIn("gone.txt (1 hunk)", block["content"])
+        self.assertNotIn(", first:", block["content"])
+        with open(os.path.join(workspace, "gone.txt")) as handle:
+            self.assertEqual(handle.read(), "keep\nkeep\n")
+
+    def test_patch_worklog_caps_entries_at_the_ledger_limit(self):
+        # Fifty applied patches in batches of eight: the block keeps the
+        # newest forty-eight and evicts the two oldest, the same caps the
+        # read ledger uses.
+        files = {f"file-{index:02d}.txt": "original\n" for index in range(50)}
+        workspace = self.make_workspace(files)
+        responses = []
+        for start in range(0, 50, 8):
+            calls = []
+            for index in range(start, min(start + 8, 50)):
+                patch = (
+                    f"file-{index:02d}.txt\n"
+                    "<<<<<<< SEARCH\n"
+                    "original\n"
+                    "=======\n"
+                    f"change {index:02d}\n"
+                    ">>>>>>> REPLACE\n"
+                )
+                calls.append(
+                    {
+                        "type": "function",
+                        "id": f"call-{index}",
+                        "function": {
+                            "name": "apply_patch",
+                            "arguments": json.dumps({"patch": patch}),
+                        },
+                    }
+                )
+            responses.append(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": calls,
+                            }
+                        }
+                    ]
+                }
+            )
+        responses.append(text_response("done"))
+        result, endpoint = self.run_agent(
+            responses,
+            "diagnose\n\n/exit\n\n",
+            full_access=True,
+            workspace=workspace,
+            timeout=60,
+            # Auto-compaction folds mid-run; routing the fold to a fixed
+            # response keeps it from consuming a scripted patch batch.
+            summarize_response=text_response("folded the patch worklog"),
+        )
+        self.assertEqual(
+            result.stdout.count("[patch applied: 1 hunk, +1 -1 lines] to file-"), 50
+        )
+        block = None
+        for request in endpoint.requests:
+            candidate = self.pinned_patches(request)
+            if candidate is not None:
+                block = candidate
+        self.assertIsNotNone(block)
+        content = block["content"]
+        self.assertEqual(content.count("(1 hunk, first: change "), 48)
+        self.assertIn("file-02.txt (1 hunk, first: change 02)", content)
+        self.assertIn("file-49.txt (1 hunk, first: change 49)", content)
+        self.assertNotIn("file-00.txt", content)
+        self.assertNotIn("file-01.txt", content)
+
+    def test_read_ledger_caps_at_the_newest_48_entries(self):
+        # Sixty scripted reads: the oldest twelve fall off. The window
+        # fills mid-script, so compaction folds from a canned reply
+        # instead of eating scripted responses.
+        workspace = self.make_workspace(
+            {f"file-{index:02d}.txt": "x\n" for index in range(60)}
+        )
+        responses = [
+            reads_response(range(start, min(start + 8, 60)))
+            for start in range(0, 60, 8)
+        ]
+        responses.append(text_response("done"))
+        result, endpoint = self.run_agent(
+            responses,
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+            summarize_response=text_response("folded the early reads"),
+            timeout=30,
+        )
+        self.assertIn("done", result.stdout)
+        ledger = self.pinned_ledger(endpoint.requests[-1])
+        self.assertIsNotNone(ledger)
+        self.assertEqual(ledger["content"].count("(full)"), 48)
+        self.assertIn("file-12.txt (full)", ledger["content"])
+        self.assertIn("file-59.txt (full)", ledger["content"])
+        self.assertNotIn("file-11.txt", ledger["content"])
+
+    def test_ledger_cap_evicts_before_appending(self):
+        # A full ledger must make room before it stores the next entry:
+        # appending at read_ledger[MAX_LEDGER] first wrote one entry past
+        # the array, over whatever .bss follows it. A supervised run
+        # caught it as "compacted ×1145128275" - path bytes sitting in
+        # the compaction counter - so the usage line's compaction count
+        # must match the compactions the run itself printed.
+        workspace = self.make_workspace(
+            {f"file-{index:02d}.txt": "x\n" for index in range(60)}
+        )
+        responses = [
+            reads_response(range(start, min(start + 8, 60)))
+            for start in range(0, 60, 8)
+        ]
+        responses.append(text_response("done"))
+        result, endpoint = self.run_agent(
+            responses,
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+            summarize_response=text_response("folded the early reads"),
+            timeout=30,
+        )
+        self.assertIn("done", result.stdout)
+        folded = result.stdout.count("[context] Compacted")
+        self.assertGreaterEqual(folded, 1)
+        usage = [
+            line
+            for line in result.stdout.splitlines()
+            if line.startswith("[usage]")
+        ]
+        self.assertEqual(len(usage), 1)
+        tail = usage[0].split("compacted", 1)[1] if "compacted" in usage[0] else ""
+        digits = "".join(character for character in tail if character.isdigit())
+        self.assertNotEqual(digits, "")
+        self.assertEqual(int(digits), folded)
+
+    def test_read_ledger_stays_absent_without_file_reads(self):
+        # A chat-shaped run pays no ledger overhead: no block in any
+        # request, even after a terminal command and its approval round
+        # ("a" below allows the command).
+        result, endpoint = self.run_agent(
+            [tool_response("true"), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+        )
+        for request in endpoint.requests:
+            self.assertIsNone(self.pinned_ledger(request))
+
+    def test_command_reads_join_the_ledger(self):
+        # Exploration runs through sed/grep/cat at least as readily as
+        # through read_file, so a reader-led command pins the files it
+        # named, with the command segment as the entry's shape.
+        workspace = self.make_workspace({"notes.txt": "alpha\nbeta\n"})
+        result, endpoint = self.run_agent(
+            [tool_response("sed -n '1,1p' notes.txt"), text_response("done")],
+            full_access=True,
+            exec_prompt="diagnose",
+            workspace=workspace,
+        )
+        self.assertIn("alpha", result.stdout)
+        self.assertIsNone(self.pinned_ledger(endpoint.requests[0]))
+        ledger = self.pinned_ledger(endpoint.requests[1])
+        self.assertIsNotNone(ledger)
+        self.assertEqual(
+            ledger["content"],
+            "[read this session] notes.txt (cmd: sed -n '1,1p' notes.txt)"
+            ". Do not read these again; earlier reads are folded into the summary.",
+        )
+
+    def test_command_reads_follow_chained_segments(self):
+        # A &&/;/|-chain scans each segment for its own reader word, so
+        # the cd half contributes nothing and the grep half pins its file.
+        workspace = self.make_workspace({"notes.txt": "intro line\n"})
+        chained = f"cd {workspace} && grep -n intro notes.txt"
+        result, endpoint = self.run_agent(
+            [tool_response(chained), text_response("done")],
+            full_access=True,
+            exec_prompt="diagnose",
+            workspace=workspace,
+        )
+        self.assertIn("intro", result.stdout)
+        ledger = self.pinned_ledger(endpoint.requests[1])
+        self.assertIsNotNone(ledger)
+        self.assertIn("notes.txt (cmd: grep -n intro notes.txt)", ledger["content"])
+
+    def test_command_reads_join_from_rg_and_awk(self):
+        # rg leads exploration now and an awk program reads the files it
+        # names just the same, so both pin those paths while the pattern
+        # and program words fall to the stat() check.
+        workspace = self.make_workspace({"notes.txt": "alpha\nbeta\n", "marks.txt": "gamma\n"})
+        result, endpoint = self.run_agent(
+            [
+                tool_response("rg -n alpha notes.txt"),
+                tool_response("awk '{print $1}' marks.txt"),
+                text_response("done"),
+            ],
+            full_access=True,
+            exec_prompt="diagnose",
+            workspace=workspace,
+        )
+        self.assertIn("alpha", result.stdout)
+        ledger = self.pinned_ledger(endpoint.requests[1])
+        self.assertIsNotNone(ledger)
+        self.assertIn("notes.txt (cmd: rg -n alpha notes.txt)", ledger["content"])
+        ledger = self.pinned_ledger(endpoint.requests[2])
+        self.assertIsNotNone(ledger)
+        self.assertIn("marks.txt (cmd: awk '{print $1}' marks.txt)", ledger["content"])
+        self.assertIn("notes.txt (cmd: rg -n alpha notes.txt)", ledger["content"])
+
+    def test_command_reads_skip_non_reading_commands(self):
+        # Only a reader-led segment notes files: flags, arguments, and
+        # writer-shaped commands never touch the ledger, and a reader
+        # word appearing as an argument of echo pins nothing.
+        workspace = self.make_workspace({"notes.txt": "alpha\n", "out.txt": ""})
+        result, endpoint = self.run_agent(
+            [
+                tool_response("echo cat notes.txt; printf hi > out.txt"),
+                text_response("done"),
+            ],
+            full_access=True,
+            exec_prompt="diagnose",
+            workspace=workspace,
+        )
+        self.assertIn("cat notes.txt", result.stdout)
+        for request in endpoint.requests:
+            self.assertIsNone(self.pinned_ledger(request))
+
+    def test_patch_guidance_leads_with_a_worked_example(self):
+        # The apply_patch description opens with a worked example, real
+        # newlines and all: models imitate a shown form far more reliably
+        # than they reconstruct one from prose.
+        result, endpoint = self.run_agent(
+            [text_response("done")],
+            "diagnose\n\n/exit\n\n",
+        )
+        tools = {
+            tool["function"]["name"]: tool["function"]["description"]
+            for tool in endpoint.requests[0]["tools"]
+        }
+        description = tools["apply_patch"]
+        example = (
+            "notes.txt\n"
+            "<<<<<<< SEARCH\n"
+            "intro line\n"
+            "=======\n"
+            "introduction line\n"
+            ">>>>>>> REPLACE\n"
+        )
+        self.assertIn(example, description)
+        self.assertLess(description.index(example), description.index("Copy the SEARCH lines"))
+
+    def test_apply_patch_creates_file_with_empty_search(self):
+        workspace = self.make_workspace({})
+        patch = (
+            "new.txt\n"
+            "<<<<<<< SEARCH\n"
+            "=======\n"
+            "created line\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        self.assertIn("[patch applied: 1 hunk, +1 -0 lines] to new.txt", result.stdout)
+        with open(os.path.join(workspace, "new.txt")) as handle:
+            self.assertEqual(handle.read(), "created line\n")
+
+    def test_apply_patch_refusal_leaves_file_untouched(self):
+        workspace = self.make_workspace({"app.txt": "original\n"})
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "original\n"
+            "=======\n"
+            "rewritten\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\nn\n/exit\n\n",
+            workspace=workspace,
+        )
+        self.assertIn("Patch refused by the human.", self.tool_replies(endpoint)[0]["content"])
+        with open(os.path.join(workspace, "app.txt")) as handle:
+            self.assertEqual(handle.read(), "original\n")
+
+    def test_apply_patch_rejects_version_control_markers(self):
+        # A REPLACE line that is itself a conflict marker means the model
+        # copied a conflicted working file into its hunk; the rejection
+        # names the hunk, the patch line, and the marker, and the file
+        # keeps its original content.
+        workspace = self.make_workspace({"app.txt": "keep\nold line\nkeep too\n"})
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "old line\n"
+            "=======\n"
+            "fixed line\n"
+            "<<<<<<< HEAD\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        reply = self.tool_replies(endpoint)[0]["content"]
+        self.assertIn("conflict marker", reply)
+        self.assertIn("hunk 1", reply)
+        self.assertIn("patch line 6", reply)
+        self.assertIn("<<<<<<< HEAD", reply)
+        with open(os.path.join(workspace, "app.txt")) as handle:
+            self.assertEqual(handle.read(), "keep\nold line\nkeep too\n")
+
+    def test_apply_patch_marker_lint_allows_patch_format_lines(self):
+        # The block markers stay legal as content — documentation and
+        # fixtures carry them — while a bare divider line is a marker.
+        # (A literal ">>>>>>> REPLACE" line cannot be content at all: the
+        # parser closes the hunk at the first one.)
+        workspace = self.make_workspace({"app.txt": "keep\nold line\nkeep too\n"})
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "old line\n"
+            "=======\n"
+            "<<<<<<< SEARCH\n"
+            "content\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        self.assertIn(
+            "[patch applied: 1 hunk, +2 -1 lines] to app.txt", result.stdout
+        )
+        with open(os.path.join(workspace, "app.txt")) as handle:
+            self.assertEqual(
+                handle.read(),
+                "keep\n<<<<<<< SEARCH\ncontent\nkeep too\n",
+            )
+        divider_patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "content\n"
+            "=======\n"
+            "=======\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": divider_patch}), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        reply = self.tool_replies(endpoint)[0]["content"]
+        self.assertIn("conflict marker", reply)
+        self.assertIn('"======="', reply)
+
+    def test_apply_patch_rejects_codex_envelope(self):
+        # The Codex patch envelope (*** Begin/End Patch, *** Update File:)
+        # is rejected before the path preflight can mask it as an
+        # unresolvable path: the error names the envelope and the
+        # accepted SEARCH/REPLACE form, on screen and in the tool result
+        # the model reads, and the file keeps its content. The rejection
+        # happens before the approval gate, so no `a` answer is needed.
+        workspace = self.make_workspace({"app.txt": "keep\nold line\nkeep too\n"})
+        patch = (
+            "*** Begin Patch\n"
+            "*** Update File: app.txt\n"
+            "@@\n"
+            "-old line\n"
+            "+fixed line\n"
+            "*** End Patch\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        self.assertIn("Patch rejected: the Codex envelope", result.stdout)
+        reply = self.tool_replies(endpoint)[0]["content"]
+        self.assertIn("Codex patch format", reply)
+        self.assertIn('"*** Begin Patch"', reply)
+        self.assertIn("SEARCH/REPLACE", reply)
+        with open(os.path.join(workspace, "app.txt")) as handle:
+            self.assertEqual(handle.read(), "keep\nold line\nkeep too\n")
+
+    def test_apply_patch_codex_lint_allows_quoted_content(self):
+        # Lines inside SEARCH/REPLACE blocks are content: a patch may
+        # quote the Codex markers as data — documentation and the
+        # reference script carry them — and still apply.
+        workspace = self.make_workspace({"doc.md": "before\nquote here\nafter\n"})
+        patch = (
+            "doc.md\n"
+            "<<<<<<< SEARCH\n"
+            "quote here\n"
+            "=======\n"
+            "*** Begin Patch\n"
+            "*** Update File: doc.md\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        self.assertIn("[patch applied: 1 hunk, +2 -1 lines] to doc.md", result.stdout)
+        with open(os.path.join(workspace, "doc.md")) as handle:
+            self.assertEqual(
+                handle.read(),
+                "before\n*** Begin Patch\n*** Update File: doc.md\nafter\n",
+            )
+
+    def test_apply_patch_preflight_error_names_offending_path(self):
+        # When the preflight blocks a path, the tool result the model
+        # reads carries the offending line — an error the model cannot
+        # localize is an error it resends verbatim.
+        workspace = self.make_workspace({"app.txt": "keep\n"})
+        patch = (
+            "../outside.txt\n"
+            "<<<<<<< SEARCH\n"
+            "anything\n"
+            "=======\n"
+            "something\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        self.assertIn("Patch blocked: ../outside.txt resolves outside", result.stdout)
+        reply = self.tool_replies(endpoint)[0]["content"]
+        self.assertIn("Error: ../outside.txt resolves outside", reply)
+        with open(os.path.join(workspace, "app.txt")) as handle:
+            self.assertEqual(handle.read(), "keep\n")
+
+    def test_apply_patch_edits_file_with_multiline_search(self):
+        # A SEARCH block spanning several lines must match the consecutive
+        # file lines byte for byte, not just the first line.
+        workspace = self.make_workspace({"app.txt": "keep\nalpha\nbeta\nkeep too\n"})
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "alpha\n"
+            "beta\n"
+            "=======\n"
+            "ALPHA\n"
+            "BETA\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn(
+            "[patch applied: 1 hunk, +2 -2 lines] to app.txt", replies[0]["content"]
+        )
+        with open(os.path.join(workspace, "app.txt")) as handle:
+            self.assertEqual(handle.read(), "keep\nALPHA\nBETA\nkeep too\n")
+
+    def test_apply_patch_atomic_save_of_shrinking_file(self):
+        # A patch whose result is shorter than the original must still land
+        # whole: the temp-file plus rename path leaves neither partial
+        # content nor a leftover .tmp.<pid> sibling behind.
+        workspace = self.make_workspace(
+            {"app.txt": "keep\nlong line one\nlong line two\nkeep too\n"}
+        )
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "long line one\n"
+            "long line two\n"
+            "=======\n"
+            "short\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn(
+            "[patch applied: 1 hunk, +1 -2 lines] to app.txt", replies[0]["content"]
+        )
+        with open(os.path.join(workspace, "app.txt")) as handle:
+            self.assertEqual(handle.read(), "keep\nshort\nkeep too\n")
+        self.assertEqual(
+            [name for name in os.listdir(workspace) if ".tmp." in name], []
+        )
+
+    def test_apply_patch_atomic_save_failure_keeps_original(self):
+        # When the save cannot even create its temp file (here: a read-only
+        # directory), the original bytes must survive byte for byte.
+        if os.geteuid() == 0:
+            self.skipTest("root bypasses directory permissions")
+        workspace = self.make_workspace({"locked/app.txt": "alpha\nbeta\n"})
+        locked = os.path.join(workspace, "locked")
+        os.chmod(locked, 0o500)
+        self.addCleanup(os.chmod, locked, 0o700)
+        patch = (
+            "locked/app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "alpha\n"
+            "=======\n"
+            "ALPHA\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn("Error: cannot write", replies[0]["content"])
+        with open(os.path.join(locked, "app.txt")) as handle:
+            self.assertEqual(handle.read(), "alpha\nbeta\n")
+        self.assertEqual(os.listdir(locked), ["app.txt"])
+
+    def test_apply_patch_replaces_read_only_file_in_writable_dir(self):
+        # rename() only needs write permission on the directory, so the
+        # atomic save replaces an existing read-only (0444) target in a
+        # writable directory. Intended widening: patch approval is the
+        # real guard, and the original mode must survive the rename.
+        workspace = self.make_workspace({"app.txt": "alpha\nbeta\n"})
+        target = os.path.join(workspace, "app.txt")
+        os.chmod(target, 0o444)
+        self.addCleanup(os.chmod, target, 0o644)
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "alpha\n"
+            "=======\n"
+            "ALPHA\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn(
+            "[patch applied: 1 hunk, +1 -1 lines] to app.txt", replies[0]["content"]
+        )
+        with open(target) as handle:
+            self.assertEqual(handle.read(), "ALPHA\nbeta\n")
+        self.assertEqual(os.stat(target).st_mode & 0o777, 0o444)
+        self.assertEqual(
+            [name for name in os.listdir(workspace) if ".tmp." in name], []
+        )
+
+    def test_apply_patch_reports_missing_search_text(self):
+        workspace = self.make_workspace({"app.txt": "alpha\nbeta\n"})
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "missing line\n"
+            "=======\n"
+            "anything\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn(
+            "SEARCH text of hunk 1 not found in app.txt", replies[0]["content"]
+        )
+        with open(os.path.join(workspace, "app.txt")) as handle:
+            self.assertEqual(handle.read(), "alpha\nbeta\n")
+
+    def test_apply_patch_missing_search_text_hints_at_whitespace(self):
+        # The file indents with a tab while the patch indents with spaces;
+        # the error must name the real line so the model can copy its bytes.
+        workspace = self.make_workspace({"app.txt": "alpha\n\tint flag;\nbeta\n"})
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "       int flag;\n"
+            "=======\n"
+            "      int flag = 0;\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn(
+            "matches line 2 except for whitespace", replies[0]["content"]
+        )
+        self.assertIn('the file has "\\tint flag;"', replies[0]["content"])
+        with open(os.path.join(workspace, "app.txt")) as handle:
+            self.assertEqual(handle.read(), "alpha\n\tint flag;\nbeta\n")
+
+    def test_apply_patch_missing_search_text_hints_at_multiline_block(self):
+        # A multi-line SEARCH that only differs in indentation still points
+        # at where the block sits.
+        workspace = self.make_workspace({"app.txt": "start\n\tif (x)\n\t\tdo ();\nend\n"})
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "  if (x)\n"
+            "          do ();\n"
+            "=======\n"
+            "  if (x)\n"
+            "\t\tdo ();\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn(
+            "matches line 2 except for whitespace", replies[0]["content"]
+        )
+        self.assertIn('the file has "\\tif (x)"', replies[0]["content"])
+        with open(os.path.join(workspace, "app.txt")) as handle:
+            self.assertEqual(handle.read(), "start\n\tif (x)\n\t\tdo ();\nend\n")
+
+    def test_apply_patch_reports_ambiguous_search_text(self):
+        workspace = self.make_workspace({"dup.txt": "same\nsame\n"})
+        patch = (
+            "dup.txt\n"
+            "<<<<<<< SEARCH\n"
+            "same\n"
+            "=======\n"
+            "other\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn(
+            "matches 2 locations in dup.txt", replies[0]["content"]
+        )
+        with open(os.path.join(workspace, "dup.txt")) as handle:
+            self.assertEqual(handle.read(), "same\nsame\n")
+
+    def test_apply_patch_failure_rolls_back_same_file_hunks(self):
+        # An earlier hunk of the same file must not survive a later hunk's
+        # failure, and the error must say the changes were rolled back.
+        workspace = self.make_workspace({"app.txt": "alpha\nbeta\n"})
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "alpha\n"
+            "=======\n"
+            "ALPHA\n"
+            ">>>>>>> REPLACE\n"
+            "<<<<<<< SEARCH\n"
+            "missing line\n"
+            "=======\n"
+            "anything\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn(
+            "SEARCH text of hunk 2 not found in app.txt", replies[0]["content"]
+        )
+        self.assertIn(
+            "Changes to app.txt were rolled back; resend all of its hunks.",
+            replies[0]["content"],
+        )
+        self.assertNotIn("Files already patched", replies[0]["content"])
+        with open(os.path.join(workspace, "app.txt")) as handle:
+            self.assertEqual(handle.read(), "alpha\nbeta\n")
+
+    def test_apply_patch_failure_keeps_earlier_files(self):
+        # Files finished before the failure stay patched on disk; the
+        # failing file's own applied hunk rolls back.
+        workspace = self.make_workspace({"a.txt": "one\n", "b.txt": "two\n"})
+        patch = (
+            "a.txt\n"
+            "<<<<<<< SEARCH\n"
+            "one\n"
+            "=======\n"
+            "ONE\n"
+            ">>>>>>> REPLACE\n"
+            "b.txt\n"
+            "<<<<<<< SEARCH\n"
+            "two\n"
+            "=======\n"
+            "TWO\n"
+            ">>>>>>> REPLACE\n"
+            "<<<<<<< SEARCH\n"
+            "missing line\n"
+            "=======\n"
+            "anything\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn(
+            "SEARCH text of hunk 3 not found in b.txt", replies[0]["content"]
+        )
+        self.assertIn("Files already patched: a.txt.", replies[0]["content"])
+        self.assertIn(
+            "Changes to b.txt were rolled back; resend all of its hunks.",
+            replies[0]["content"],
+        )
+        with open(os.path.join(workspace, "a.txt")) as handle:
+            self.assertEqual(handle.read(), "ONE\n")
+        with open(os.path.join(workspace, "b.txt")) as handle:
+            self.assertEqual(handle.read(), "two\n")
+
+    def test_apply_patch_blocks_outside_workspace_even_with_full_access(self):
+        outer = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, outer, ignore_errors=True)
+        workspace = os.path.join(outer, "ws")
+        os.makedirs(workspace)
+        with open(os.path.join(outer, "outside.txt"), "w") as handle:
+            handle.write("untouched\n")
+        patch = (
+            "../outside.txt\n"
+            "<<<<<<< SEARCH\n"
+            "=======\n"
+            "escaped\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\n/exit\n\n",
+            workspace=workspace,
+            full_access=True,
+        )
+        self.assertIn("Patch blocked:", result.stdout)
+        replies = self.tool_replies(endpoint)
+        self.assertIn(
+            "Error: ../outside.txt resolves outside the workspace scope",
+            replies[0]["content"],
+        )
+        with open(os.path.join(outer, "outside.txt")) as handle:
+            self.assertEqual(handle.read(), "untouched\n")
+
+    def test_apply_patch_auto_applies_with_full_access(self):
+        workspace = self.make_workspace({"app.txt": "before\n"})
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "before\n"
+            "=======\n"
+            "after\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\n/exit\n\n",
+            workspace=workspace,
+            full_access=True,
+        )
+        self.assertEqual(result.stdout.count("[a]llow"), 0)
+        self.assertIn("[patch applied: 1 hunk, +1 -1 lines] to app.txt", result.stdout)
+        with open(os.path.join(workspace, "app.txt")) as handle:
+            self.assertEqual(handle.read(), "after\n")
+
+    def test_file_tools_do_not_follow_symlinks_outside_workspace(self):
+        outer = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, outer, ignore_errors=True)
+        workspace = os.path.join(outer, "ws")
+        os.makedirs(workspace)
+        secret = os.path.join(outer, "secret.txt")
+        with open(secret, "w") as handle:
+            handle.write("classified\n")
+        os.symlink(secret, os.path.join(workspace, "leak.txt"))
+        result, endpoint = self.run_agent(
+            [named_tool_response("read_file", {"path": "leak.txt"}), text_response("done")],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn(
+            "leak.txt resolves outside the workspace scope", replies[0]["content"]
+        )
+        self.assertNotIn("classified", replies[0]["content"])
+        patch = (
+            "leak.txt\n"
+            "<<<<<<< SEARCH\n"
+            "classified\n"
+            "=======\n"
+            "leaked\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\n/exit\n\n",
+            workspace=workspace,
+            full_access=True,
+        )
+        self.assertIn("Patch blocked: leak.txt", result.stdout)
+        with open(secret) as handle:
+            self.assertEqual(handle.read(), "classified\n")
+
+    def test_unsupported_tool_error_lists_available_tools(self):
+        result, endpoint = self.run_agent(
+            [named_tool_response("run_command", {"command": "ls"}), text_response("done")],
+            "diagnose\n\n\n/exit\n\n",
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn(
+            "Error: unsupported tool; use run_terminal_command, read_file, list_dir, "
+            "apply_patch, task_state, task, start_job, job_status, stop_job, "
+            "or a plugin tool.",
+            replies[0]["content"],
+        )
+
+    def test_task_state_without_object_arguments_is_rejected_visibly(self):
+        response = {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "type": "function",
+                                "id": "call-tasks",
+                                "function": {"name": "task_state", "arguments": "[]"},
+                            }
+                        ],
+                    }
+                }
+            ]
+        }
+        result, endpoint = self.run_agent(
+            [response, text_response("done")],
+            "diagnose\n\n\n/exit\n\n",
+        )
+        self.assertIn("malformed or missing tool arguments", result.stdout)
+        self.assertNotIn("TASK STATE", json.dumps(endpoint.requests[1]["messages"]))
+        replies = [
+            message for message in endpoint.requests[1]["messages"]
+            if message["role"] == "tool"
+        ]
+        self.assertEqual(replies[0]["name"], "task_state")
+        self.assertIn("malformed", replies[0]["content"])
+
+    def run_terminal_one_shot(self, no_color=False):
+        endpoint = Endpoint([text_response("done")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        master, slave = pty.openpty()
+        environment = {
+            "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+            "AI_TIMEOUT_SECONDS": "2",
+            "TERM": "xterm",
+            "PATH": os.environ["PATH"],
+        }
+        if no_color:
+            environment["NO_COLOR"] = ""
+        process = subprocess.Popen(
+            [EXECUTABLE, "-e", "diagnose"],
+            stdin=subprocess.DEVNULL,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env=environment,
+        )
+        os.close(slave)
+        self.addCleanup(os.close, master)
+        process.wait(timeout=5)
+        output = b""
+        while True:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            output += chunk
+        return output
+
+    def test_terminal_structural_styling(self):
+        output = self.run_terminal_one_shot()
+        self.assertIn(b"\033[1;36m\r\n[AI Response]", output)
+        self.assertIn(b"\033[0m", output)
+
+    def test_no_color_disables_terminal_styling(self):
+        output = self.run_terminal_one_shot(no_color=True)
+        self.assertNotIn(b"\033[", output)
+
+    def test_command_output_is_tail_truncated(self):
+        result, endpoint = self.run_agent(
+            [
+                tool_response("(echo HEADMARK; seq 2 22000; echo TAILMARK)"),
+                text_response("done"),
+            ],
+            full_access=True,
+            exec_prompt="dump",
+            command_timeout="30",
+        )
+        self.assertIn("HEADMARK", result.stdout)
+        self.assertIn("TAILMARK", result.stdout)
+        content = endpoint.requests[1]["messages"][-1]["content"]
+        self.assertIn("bytes dropped]", content)
+        self.assertIn("[output tail]", content)
+        self.assertIn("TAILMARK", content)
+        self.assertNotIn("HEADMARK", content)
+
+    def test_task_tool_delegates_to_subagent(self):
+        prompt = "Count the lines in notes.txt and report only the number."
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("task", {"prompt": prompt}),
+                text_response("notes.txt has 3 lines"),
+                text_response("delegation complete"),
+            ],
+            full_access=True,
+            exec_prompt="delegate the count",
+            timeout=30,
+        )
+        self.assertIn("[AI delegates task]:", result.stdout)
+        # The child's output streams live to the human...
+        self.assertIn("notes.txt has 3 lines", result.stdout)
+        # ...parent request, child request, parent follow-up.
+        self.assertEqual(len(endpoint.requests), 3)
+        child_users = [
+            message
+            for message in endpoint.requests[1]["messages"]
+            if message["role"] == "user"
+        ]
+        self.assertIn(prompt, child_users[-1]["content"])
+        # The child is a subagent: no task tool, transcripts off.
+        child_tools = {
+            tool["function"]["name"] for tool in endpoint.requests[1]["tools"]
+        }
+        self.assertNotIn("task", child_tools)
+        self.assertIn("run_terminal_command", child_tools)
+        # Memory is workspace-durable, so subagents see it too.
+        self.assertIn("memory", child_tools)
+        tool_reply = self.tool_replies(endpoint, 2)[-1]
+        self.assertIn("notes.txt has 3 lines", tool_reply["content"])
+        self.assertIn("exit status 0", tool_reply["content"])
+
+    def test_task_tool_disabled_inside_subagents(self):
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("task", {"prompt": "nested work"}),
+                text_response("handled it myself"),
+            ],
+            exec_prompt="delegate",
+            extra_env={"AI_SUBAGENT": "1"},
+            timeout=30,
+        )
+        self.assertIn("[AI delegates task]:", result.stdout)
+        tool_names = {tool["function"]["name"] for tool in endpoint.requests[0]["tools"]}
+        self.assertNotIn("task", tool_names)
+        tool_reply = self.tool_replies(endpoint, 1)[-1]
+        self.assertIn("delegation is disabled", tool_reply["content"])
+        self.assertIn("handled it myself", result.stdout)
+
+    def test_task_output_tail_is_bounded(self):
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("task", {"prompt": "print a numbered dump"}),
+                tool_response("(echo HEADMARK; seq 2 30000; echo TAILMARK)"),
+                text_response("dumped"),
+                text_response("wrapped up"),
+            ],
+            full_access=True,
+            exec_prompt="delegate the dump",
+            timeout=60,
+        )
+        self.assertEqual(len(endpoint.requests), 4)
+        tool_reply = self.tool_replies(endpoint, 3)[-1]
+        self.assertIn("exit status 0", tool_reply["content"])
+        self.assertIn("bytes dropped]", tool_reply["content"])
+        self.assertIn("TAILMARK", tool_reply["content"])
+        self.assertNotIn("HEADMARK", tool_reply["content"])
+
+    def test_parallel_task_calls_run_concurrently(self):
+        result, endpoint = self.run_agent(
+            [
+                multi_task_response(
+                    [("call-a", "mark fanout-a"), ("call-b", "mark fanout-b")]
+                ),
+                tool_response(
+                    "touch fanout-a; for i in $(seq 40); do "
+                    "[ -f fanout-b ] && break; sleep 0.05; done; [ -f fanout-b ]"
+                ),
+                tool_response(
+                    "touch fanout-b; for i in $(seq 40); do "
+                    "[ -f fanout-a ] && break; sleep 0.05; done; [ -f fanout-a ]"
+                ),
+                text_response("marker set"),
+                text_response("marker set"),
+                text_response("both markers set"),
+            ],
+            full_access=True,
+            exec_prompt="mark both",
+            command_timeout="4",
+            timeout=60,
+        )
+        self.assertEqual(len(endpoint.requests), 6)
+        replies = self.tool_replies(endpoint, len(endpoint.requests) - 1)
+        self.assertEqual({reply["tool_call_id"] for reply in replies}, {"call-a", "call-b"})
+        for reply in replies:
+            self.assertIn("exit status 0", reply["content"])
+            self.assertNotIn("timed out", reply["content"])
+        self.assertIn("both markers set", result.stdout)
+
+    def test_more_task_calls_than_slots_all_complete(self):
+        pairs = [("call-%d" % index, "subtask %d" % index) for index in range(1, 7)]
+        result, endpoint = self.run_agent(
+            [multi_task_response(pairs)]
+            + [text_response("ok") for _ in pairs]
+            + [text_response("all six done")],
+            full_access=True,
+            exec_prompt="fan out",
+            timeout=60,
+        )
+        self.assertEqual(len(endpoint.requests), 8)
+        replies = self.tool_replies(endpoint, len(endpoint.requests) - 1)
+        self.assertEqual(
+            {reply["tool_call_id"] for reply in replies},
+            {call_id for call_id, _ in pairs},
+        )
+        for reply in replies:
+            self.assertIn("ok", reply["content"])
+        self.assertIn("all six done", result.stdout)
+
+    def test_parallel_task_deadline_marks_each_slot(self):
+        result, endpoint = self.run_agent(
+            [
+                multi_task_response(
+                    [("call-a", "sleep a while"), ("call-b", "sleep a while too")]
+                ),
+                tool_response("sleep 5"),
+                tool_response("sleep 5"),
+                text_response("slept"),
+                text_response("slept"),
+                text_response("both timed out"),
+            ],
+            full_access=True,
+            exec_prompt="sleep in parallel",
+            command_timeout="1",
+            timeout=60,
+        )
+        replies = self.tool_replies(endpoint, len(endpoint.requests) - 1)
+        self.assertEqual({reply["tool_call_id"] for reply in replies}, {"call-a", "call-b"})
+        for reply in replies:
+            self.assertIn("timed out after 1 seconds", reply["content"])
+        # The first slot of a batch keeps the untagged header; later slots
+        # are numbered, so both console timeout lines must appear.
+        self.assertIn("[task timed out after 1 seconds]", result.stdout)
+        self.assertIn("[task 2 timed out after 1 seconds]", result.stdout)
+
+    def test_tool_round_limit_is_configurable(self):
+        result, _ = self.run_agent(
+            [text_response("done")],
+            "diagnose\n\n/exit\n\n",
+            tool_rounds="3",
+        )
+        self.assertIn("tool rounds: 3", result.stdout)
+
+    def test_invalid_tool_round_limit_is_rejected(self):
+        process = subprocess.run(
+            [EXECUTABLE],
+            input="diagnose\n\n/exit\n\n",
+            text=True,
+            capture_output=True,
+            env={
+                "AI_API_URL": "http://127.0.0.1:1/v1",
+                "AI_TOOL_ROUNDS": "1025",
+            },
+            timeout=5,
+        )
+        self.assertEqual(process.returncode, 2)
+        self.assertIn("AI_TOOL_ROUNDS is invalid", process.stdout + process.stderr)
+
+    def test_tool_round_limit_accepts_long_tasks(self):
+        result, _ = self.run_agent(
+            [text_response("done")],
+            "diagnose\n\n/exit\n\n",
+            tool_rounds="512",
+        )
+        self.assertIn("tool rounds: 512", result.stdout)
+
+    def test_wrapup_notice_standard_text_once_a_patch_landed(self):
+        # A landed patch proves the session is not stalled in reading, so
+        # the soft notice stays the generic budget warning.
+        workspace = self.make_workspace({"app.txt": "old\n"})
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "old\n"
+            "=======\n"
+            "new\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("apply_patch", {"patch": patch}),
+                named_tool_response("list_dir", {"path": "."}),
+                named_tool_response("list_dir", {"path": "."}),
+                named_tool_response("list_dir", {"path": "."}),
+            ],
+            full_access=True,
+            exec_prompt="diagnose",
+            tool_rounds="4",
+            extra_env={"AI_WRAPUP_ROUNDS": "2"},
+            workspace=workspace,
+        )
+        self.assertIn("[wrap-up notice sent after 2 tool rounds]", result.stdout)
+        self.assertNotIn("(no patch applied yet)", result.stdout)
+        messages = endpoint.requests[2]["messages"]
+        users = [message for message in messages if message["role"] == "user"]
+        self.assertIn("you have already used 2 tool rounds", users[-1]["content"])
+        self.assertNotIn("You have not applied a patch yet", users[-1]["content"])
+
+    def test_global_skill_loads_and_injects(self):
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        self.write_skill(os.path.join(home, ".ai", "skills"))
+        result, endpoint = self.run_agent(
+            [text_response("done")],
+            "/skill dummy\n\nhello\n\n/exit\n\n",
+            extra_env={"HOME": home},
+        )
+        self.assertIn("[skill] dummy added to the context", result.stdout)
+        system = self.system_content(endpoint)
+        self.assertIn("dummy: Pretend deployment helper", system)
+        self.assertIn(os.path.join(home, ".ai", "skills"), system)
+        self.assertIn("(user)", system)
+        self.assertIn("Follow the dummy plan.", system)
+
+    def test_project_skill_wins_over_global(self):
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        self.write_skill(
+            os.path.join(home, ".ai", "skills"),
+            description="Global deployment helper",
+            body="Follow the global plan.\n",
+        )
+        with tempfile.TemporaryDirectory() as workspace:
+            self.write_dummy_skill(workspace)
+            result, endpoint = self.run_agent(
+                [text_response("done")],
+                "/skill dummy\n\nhello\n\n/exit\n\n",
+                cwd=workspace,
+                extra_env={"HOME": home},
+            )
+        system = self.system_content(endpoint)
+        self.assertIn("Pretend deployment helper", system)
+        self.assertNotIn("Global deployment helper", system)
+        self.assertIn("Follow the dummy plan.", system)
+        self.assertNotIn("Follow the global plan.", system)
+        # The winning skill is a project one, so the message stays
+        # project-only: no user path, no (user) marker.
+        self.assertNotIn(home, system)
+
+    def test_skill_budget_overflow_is_visible(self):
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        skills_root = os.path.join(home, ".ai", "skills")
+        for index in range(65):
+            self.write_skill(skills_root, name=f"s{index:02d}", description="d", body="b\n")
+        result, endpoint = self.run_agent(
+            [text_response("done")],
+            "hello\n\n/exit\n\n",
+            extra_env={"HOME": home},
+        )
+        self.assertIn("1 skill skipped", result.stderr)
+        self.assertIn("the budget is 64", result.stderr)
+        self.assertEqual(self.system_content(endpoint).count("- s"), 64)
+
+    def test_skill_budget_keeps_project_skills_first(self):
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        skills_root = os.path.join(home, ".ai", "skills")
+        for index in range(70):
+            self.write_skill(skills_root, name=f"s{index:02d}", description="d", body="b\n")
+        with tempfile.TemporaryDirectory() as workspace:
+            project_root = os.path.join(workspace, ".agents", "skills")
+            self.write_skill(project_root, name="p1", description="pd", body="pb\n")
+            self.write_skill(project_root, name="p2", description="pd", body="pb\n")
+            result, endpoint = self.run_agent(
+                [text_response("done")],
+                "hello\n\n/exit\n\n",
+                cwd=workspace,
+                extra_env={"HOME": home},
+            )
+        self.assertIn("8 skills skipped", result.stderr)
+        system = self.system_content(endpoint)
+        self.assertIn("p1: pd", system)
+        self.assertIn("p2: pd", system)
+        self.assertEqual(system.count("- s"), 62)
+
+    def write_skill(self, root, name="dummy", description="Pretend deployment helper", body="Follow the dummy plan.\n"):
+        skill_dir = os.path.join(root, name)
+        os.makedirs(skill_dir)
+        with open(os.path.join(skill_dir, "SKILL.md"), "w", encoding="utf-8") as handle:
+            handle.write(
+                "---\n"
+                f"name: {name}\n"
+                f"description: {description}\n"
+                "---\n"
+                f"{body}"
+            )
+
+    def write_dummy_skill(self, workspace):
+        self.write_skill(os.path.join(workspace, ".agents", "skills"))
+
+    def test_skills_listing_reaches_model(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            self.write_dummy_skill(workspace)
+            result, endpoint = self.run_agent(
+                [text_response("done")],
+                "hello\n\n/exit\n\n",
+                cwd=workspace,
+            )
+        system = self.system_content(endpoint)
+        self.assertIn("dummy: Pretend deployment helper", system)
+        self.assertIn("SKILL.md", system)
+
+    def test_skill_command_injects_body(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            self.write_dummy_skill(workspace)
+            result, endpoint = self.run_agent(
+                [text_response("done")],
+                "/skill dummy\n\nhello\n\n/exit\n\n",
+                cwd=workspace,
+            )
+        self.assertIn("[skill] dummy added to the context", result.stdout)
+        system = self.system_content(endpoint)
+        self.assertIn("Follow the dummy plan.", system)
+
+    def test_read_file_control_bytes_print_visible(self):
+        workspace = self.make_workspace({"blob.txt": "x\x1b(0y\n"})
+        result, endpoint = self.run_agent(
+            [named_tool_response("read_file", {"path": "blob.txt"}), text_response("done")],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        self.assertIn("1\tx\\x1b(0y", result.stdout)
+        self.assertNotIn("\x1b(", result.stdout)
+        replies = self.tool_replies(endpoint)
+        self.assertIn("\x1b(0y", replies[0]["content"])
+
+    def landlock_ready(self, result):
+        if "landlock rules + lexical path filter" not in result.stdout:
+            self.skipTest("kernel has no Landlock support")
+        return result
+
+    def scoped_home(self):
+        # A writable directory outside any workspace AND outside /tmp (the
+        # landlock ruleset deliberately keeps /tmp writable as scratch), so
+        # writes there must be denied; $HOME is explicit because run_agent
+        # settings do not carry it by default.
+        home = tempfile.mkdtemp(prefix=".ai-landlock-", dir=os.path.expanduser("~"))
+        self.addCleanup(shutil.rmtree, home, True)
+        return home, {"HOME": home}
+
+    def test_landlock_blocks_writes_outside_workspace(self):
+        workspace = self.make_workspace({"keep.txt": "data\n"})
+        home, env = self.scoped_home()
+        # The path is spelled through $HOME so the lexical filter passes it;
+        # only the OS-level rules can stop the write.
+        result, _ = self.run_agent(
+            [tool_response('echo x > $HOME/probe; printf RC_%s\\n "$?"'),
+             text_response("done")],
+            "go\n\na\n/exit\n\n",
+            workspace=workspace,
+            extra_env=env,
+        )
+        self.landlock_ready(result)
+        self.assertIn("Permission denied", result.stdout)
+        self.assertFalse(os.path.exists(os.path.join(home, "probe")))
+
+    def test_landlock_keeps_workspace_writable(self):
+        workspace = self.make_workspace({"src.txt": "one\n"})
+        home, env = self.scoped_home()
+        result, _ = self.run_agent(
+            [tool_response("printf works > src.txt; cat src.txt"), text_response("done")],
+            "go\n\na\n/exit\n\n",
+            workspace=workspace,
+            extra_env=env,
+        )
+        self.landlock_ready(result)
+        self.assertIn("works", result.stdout)
+        with open(os.path.join(workspace, "src.txt")) as handle:
+            self.assertEqual(handle.read(), "works")
+
+    def test_landlock_allows_tmp_scratch(self):
+        workspace = self.make_workspace({})
+        result, _ = self.run_agent(
+            [tool_response('T=$(mktemp) && printf made > "$T" && rm -f "$T" && echo TMP-OK'),
+             text_response("done")],
+            "go\n\na\n/exit\n\n",
+            workspace=workspace,
+        )
+        self.landlock_ready(result)
+        self.assertIn("TMP-OK", result.stdout)
+
+    def test_ai_landlock_zero_disables_enforcement(self):
+        workspace = self.make_workspace({})
+        home, env = self.scoped_home()
+        env["AI_LANDLOCK"] = "0"
+        result, _ = self.run_agent(
+            [tool_response('printf x > $HOME/probe && echo OPT-OUT-WROTE'),
+             text_response("done")],
+            "go\n\na\n/exit\n\n",
+            workspace=workspace,
+            extra_env=env,
+        )
+        self.assertIn("Sandbox: lexical path filter (landlock disabled)", result.stdout)
+        self.assertIn("OPT-OUT-WROTE", result.stdout)
+        self.assertNotIn("Permission denied", result.stdout)
+        self.assertTrue(os.path.exists(os.path.join(home, "probe")))
+
+    def test_unscoped_runs_have_no_sandbox_banner(self):
+        result, _ = self.run_agent(
+            [tool_response("echo plain"), text_response("done")],
+            "go\n\na\n/exit\n\n",
+        )
+        self.assertIn("unrestricted", result.stdout)
+        self.assertNotIn("Sandbox:", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main(testRunner=ProgressTestRunner)

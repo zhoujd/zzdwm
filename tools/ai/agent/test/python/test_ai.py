@@ -8,8 +8,8 @@ import unittest
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import test_agent
-from test_agent import (
+import harness
+from harness import (
     ProgressTestRunner,
     named_tool_response,
     text_response,
@@ -57,16 +57,16 @@ class SearchEngine:
 
 
 class AITests(unittest.TestCase):
-    # Borrow the AgentTests harness as plain functions, and keep the class
+    # Borrow the AgentHarness harness as plain functions, and keep the class
     # itself out of this module's namespace: unittest.main() runs every
     # TestCase subclass it finds here, imported or not, and subclassing
-    # AgentTests would re-run all of its test methods a second time too.
-    run_agent = test_agent.AgentTests.run_agent
-    scratch_home = test_agent.AgentTests.scratch_home
-    make_workspace = test_agent.AgentTests.make_workspace
-    tool_replies = test_agent.AgentTests.tool_replies
-    pinned_ledger = test_agent.AgentTests.pinned_ledger
-    pinned_summary = test_agent.AgentTests.pinned_summary
+    # AgentHarness would re-run all of its test methods a second time too.
+    run_agent = harness.AgentHarness.run_agent
+    scratch_home = harness.AgentHarness.scratch_home
+    make_workspace = harness.AgentHarness.make_workspace
+    tool_replies = harness.AgentHarness.tool_replies
+    pinned_ledger = harness.AgentHarness.pinned_ledger
+    pinned_summary = harness.AgentHarness.pinned_summary
 
     def test_apply_patch_fixes_broken_c_program(self):
         # Replays a real GLM session end to end: a tab-indented C file with
@@ -425,7 +425,7 @@ class AITests(unittest.TestCase):
         # title/URL lines the Lisp JSON bridge extracted ride back as
         # the tool result - the add-lisp-json-bridge.md composition
         # pinned against the shipped example file.
-        with open(os.path.join(os.path.dirname(__file__), "..",
+        with open(os.path.join(os.path.dirname(__file__), "../..",
                                "examples", "search.l")) as handle:
             plugin = handle.read()
         workspace = self.make_workspace({".agents/lisp/search.l": plugin})

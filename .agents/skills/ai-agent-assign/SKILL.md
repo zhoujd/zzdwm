@@ -78,7 +78,7 @@ Conventions:
 1. Gate the work yourself: `./tools/ai/agent/build.sh -p` (the musl
    -Werror gate catches what local gcc does not), `make -C
    tools/ai/agent test-ai`, and `python3
-   tools/ai/agent/test/lint_pins.py` — the supervisor owns what the
+   tools/ai/agent/test/python/lint_pins.py` — the supervisor owns what the
    agent's `make test` does not cover: the search-plugin e2e suite,
    and the anchor lint on the final tree, since Status and roadmap
    edits land after the agent's own suite ran. Read the suite evidence
@@ -105,7 +105,7 @@ Conventions:
 
 1. Move the brief to the Done paragraph of
    `tools/ai/agent/TODO/roadmap.md`, matching the entry style there,
-   then re-run `python3 tools/ai/agent/test/lint_pins.py` — the Done
+   then re-run `python3 tools/ai/agent/test/python/lint_pins.py` — the Done
    paragraph is the last anchor change — before committing.
 2. Commit the sources with the `AI: ` subject prefix, no attribution
    lines. Then publish following the ai-agent-test skill: rerun
