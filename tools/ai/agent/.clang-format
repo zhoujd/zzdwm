@@ -5,7 +5,7 @@ Language: Cpp
 BasedOnStyle: GNU
 IndentPPDirectives: None
 IndentExternBlock: NoIndent
-ColumnLimit: 120
+ColumnLimit: 79
 IndentWidth: 2
 TabWidth: 4
 UseTab: Never
