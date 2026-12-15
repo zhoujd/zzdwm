@@ -31,8 +31,14 @@ steering, logging outside the repository:
 
 ```sh
 /data/zach/zzdwm/libexec/ai/ai -C /data/zach/zzdwm -S <session> \
-  --full-access -e "<task>" > /tmp/<session>-run.log 2>&1
+  --full-access --no-vcs --no-ask -e "<task>" \
+  > /tmp/<session>-run.log 2>&1
 ```
+
+`--no-vcs` makes git commit, tag, and push fail in the run (the enforced
+form of the no-commit convention, full access included); `--no-ask`
+strips ask_user, which has no timeout by design and would hang forever
+in a backgrounded run nobody answers.
 
 Task prompt shape — the brief carries the design, the conventions block
 carries the guardrails, and nothing mentions pacing (the system prompt
@@ -53,6 +59,26 @@ Conventions:
 - Never print or write the API key or endpoint credentials.
 ```
 
+## Phased assignment
+
+A brief whose implementation sketch spans ~7+ files or 4+ test groups is
+assigned in phases along the sketch's own layers — types/parser first,
+then wiring, then docs+tests+suite — one fresh session per phase, the
+working tree carrying state between phases, and the supervisor gating
+(build + review) between them.
+
+Why: the fold-thrash that stalls big single runs is scope-driven, not
+budget-driven. The ask-user run (2026-12-15, 10-file brief) spent 168
+rounds re-reading anchor regions that every compaction dropped, landing
+only the self-contained half before the handoff; raising
+AI_TOOL_ROUNDS buys rounds, not focus — narrowing each assignment is
+what attacks the root cause. Smaller briefs stay single-run.
+
+Each phase's task prompt names the phase's file list and the brief
+section it implements, repeats the conventions block in full
+(conventions do not survive compaction), and states that earlier-phase
+work is already in the tree to build on, not to re-verify.
+
 ## Monitoring
 
 - Poll passively at long intervals: `tail /tmp/<session>-run.log`,
@@ -70,7 +96,10 @@ Conventions:
   switching from `job_status` polling (one model round per poll) to
   sleep and ps-liveness waits, diagnosing failed SEARCH hunks with od.
   Intervene only for real damage: a git commit (reset it), build.sh, or
-  scope escape.
+  scope escape. One pacing exception: zero patches by round ~30 with a
+  rising fold count means the run is in verify-everything-then-patch
+  pathology — steer early with a `--continue` "land the first coherent
+  hunk now" instead of waiting for the budget.
 - The full suite needs ~25 minutes; the agent's `timeout 1800` jobs fit.
 
 ## Review and steering
@@ -103,10 +132,12 @@ Conventions:
 
 ## Landing
 
-1. Move the brief to the Done paragraph of
-   `tools/ai/agent/TODO/roadmap.md`, matching the entry style there,
-   then re-run `python3 tools/ai/agent/test/python/lint_pins.py` — the Done
-   paragraph is the last anchor change — before committing.
+1. Append a `Shipped (<date>)` paragraph for the brief to
+   `tools/ai/agent/TODO/roadmap.md`'s Done flow, matching the entry
+   style there (the brief file itself stays in TODO/ with its Status
+   line set to done), then re-run `python3
+   tools/ai/agent/test/python/lint_pins.py` — the roadmap edit is the
+   last anchor change — before committing.
 2. Commit the sources with the `AI: ` subject prefix, no attribution
    lines. Then publish following the ai-agent-test skill: rerun
    `build.sh -p` after the source commit so `version.h` stamps it,
