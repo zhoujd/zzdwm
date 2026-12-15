@@ -8,20 +8,19 @@ import pty
 import select
 import shutil
 import signal
-import socket
 import struct
 import subprocess
 import sys
 import tempfile
 import termios
-import threading
 import time
 import unittest
 
 from harness import (
     AgentHarness, EXECUTABLE, read_until, register_pty_cleanup,
     register_reap_cleanup, claim_pty_controlling_terminal, tool_response,
-    named_tool_response, text_response, ProgressTestRunner, Endpoint
+    named_tool_response, text_response, ProgressTestRunner, Endpoint,
+    SlowResponse
 )
 
 
@@ -440,21 +439,15 @@ class JobTests(AgentHarness):
         self.assertEqual(block["content"].count("(12 hunks, first: changed 00)"), 1)
 
     def test_one_shot_api_timeout_exit_code(self):
-        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        listener.bind(("127.0.0.1", 0))
-        listener.listen(1)
-        port = listener.getsockname()[1]
-        client = None
-
-        def accept_client():
-            nonlocal client
-            client, _ = listener.accept()
-
-        thread = threading.Thread(target=accept_client, daemon=True)
-        thread.start()
-        self.addCleanup(lambda: client.close() if client else None)
-        self.addCleanup(listener.close)
-        self.addCleanup(thread.join, timeout=2)
+        # A receive stall — the endpoint takes the request, then never
+        # answers — is a transient flake now, so the run retries the
+        # ladder before dying: exit 124 arrives only once the attempt
+        # budget is spent. Each scripted reply reads the request, then
+        # holds the connection silent past the quiet-period deadline.
+        stall = SlowResponse([("late\n", 5)])
+        endpoint = Endpoint([stall] * 5)
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
         process = subprocess.Popen(
             [EXECUTABLE, "-e", "diagnose"],
             stdin=subprocess.PIPE,
@@ -462,14 +455,13 @@ class JobTests(AgentHarness):
             stderr=subprocess.STDOUT,
             text=True,
             env={
-                "AI_API_URL": f"http://127.0.0.1:{port}/v1",
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
                 "AI_TIMEOUT_SECONDS": "1",
                 "PATH": os.environ["PATH"],
             },
         )
         register_reap_cleanup(self, process)
-        output, _ = process.communicate(timeout=5)
-        thread.join(timeout=2)
+        output, _ = process.communicate(timeout=45)
         # glibc says "Connection timed out", musl "Operation timed out".
         self.assertIn("timed out", output)
         self.assertEqual(process.returncode, 124)

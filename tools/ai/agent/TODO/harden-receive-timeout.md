@@ -1,8 +1,7 @@
 # Harden the receive timeout into a retry
 
-Status: open — design settled 2026-12-14 from two run-killing stalls
-(the add-auto-memory run, and the split-tests resume round), with the
-transport code read and the evidence in hand.
+Status: done (2026-12-15) — the classifier change below landed as
+designed, with the tests pinned in test_agent.py and test_jobs.py.
 
 ## Observation
 
@@ -14,7 +13,7 @@ each resume was supervisor surgery: diagnosing, re-issuing the task
 tail, re-stating conventions, re-walking what was already done.
 add-http-retry.md's 5-attempt backoff covers connection and
 HTTP-level failures; a receive-side stall after the request was
-accepted still aborts the whole run.
+accepted still aborted the whole run.
 
 The split-tests run also settled the evidence question this brief
 originally posed — stalls vs. slow streams are different animals:
@@ -29,30 +28,32 @@ originally posed — stalls vs. slow streams are different animals:
   dead endpoint, and it deserves the retry treatment a refused
   connection already gets.
 
-## Proposal
+## Proposal (as landed)
 
-- At the failure classifier (transport.c:1295-1324): a receive stall
+- At the failure classifier (transport.c:1287-1337): a receive stall
   (`receive_status == -3`) with nothing yet streamed
   (`stream_printed_content == 0`) and not interrupted becomes
   retryable — `*transient = 1`, no `agent_exit_status = EXIT_TIMEOUT`
   on the stall itself — so call_endpoint's existing loop
-  (transport.c:1359-1395) re-issues the request under the same
+  (transport.c:1371-1420) re-issues the request under the same
   MAX_HTTP_ATTEMPTS 5 budget (transport.c:36) with the 1<<(n-1)
   backoff capped at MAX_RETRY_AFTER 60 (transport.c:37).
-- EXIT_TIMEOUT stays the status when the attempt budget exhausts, and
+- EXIT_TIMEOUT stays the status when the attempt budget exhausts
+  (`!retryable || final_attempt`, transport.c:1317-1319), and
   immediately when content already reached the screen — the
-  never-replay-printed-output rule (transport.c:1321-1323) outranks
+  never-replay-printed-output rule (transport.c:1329-1331) outranks
   this retry exactly as it outranks the EPROTO retry.
-- Do NOT add ETIMEDOUT to transient_network_error
+- ETIMEDOUT was NOT added to transient_network_error
   (transport.c:1187-1191): connect and send timeouts stay fatal
   (transport.c:1233-1237, 1259-1263) — a dead endpoint should fail
   fast; only a mid-generation silence with nothing shown is the flake
   this retries.
 - Output discipline keeps the existing contract (the comment at
-  transport.c:1292-1294): a recovered attempt prints only the retry
+  transport.c:1289-1296): a recovered attempt prints only the retry
   notice ("[retrying in Ns (attempt k/5)]"), the `error:` reason line
-  waits for the final failed attempt. The retry notice path already
-  handles both the wait-loop status row and the TUI border wording.
+  waits for the final failed attempt. The stall is a server-side
+  silence, so `network_reconnecting` stays clear and the notice says
+  retrying, not reconnecting — the existing wording split.
 
 ## Residuals, deliberately left
 
@@ -65,20 +66,29 @@ originally posed — stalls vs. slow streams are different animals:
 - The token accounting does not tag retried rounds in [usage]; the
   retry notice in the transcript is the record.
 
-## Tests
+## Tests (as landed)
 
-- One-shot scripted run against a harness endpoint that accepts the
-  request, stays silent past a tiny AI_API_TIMEOUT (1-2s), then
-  answers on the second attempt: the run completes, the retry notice
-  appears, and the exit is 0 — SlowResponse/Endpoint in
-  test/python/harness.py are the pieces to extend for a
-  stall-then-answer shape.
-- Stall on every attempt: exit 124 with the `error: receive
-  response:` line, the reason surfacing only after the final attempt.
-- Stall after partial content streamed: immediate EXIT_TIMEOUT, no
-  replay — pin the never-replay rule against this new retry.
-- Interactive mode: a stall-then-answer round retries the same way
-  and the conversation continues.
+- `SlowResponse`'s timed-gap event form already stages the
+  stall-then-answer shape — headers land, the stream holds silent
+  past a tiny AI_TIMEOUT_SECONDS, then the next scripted response
+  answers — so no new harness reply type was needed. The split-commit
+  duplication of the AgentHarness method block in harness.py (a paste
+  error from a0883af, the second copy shadowing the first) was
+  removed while there.
+- test_agent.py `test_receive_stall_is_retried`: one-shot, stall then
+  answer — the run completes, the retry notice appears, no
+  `[reconnecting`, the re-sent request is byte-identical, exit 0.
+- test_agent.py `test_receive_stall_retries_until_exhausted`: stall
+  on every attempt — exit 124, one `error: receive response:` line,
+  ordered after the final attempt's notice.
+- test_agent.py `test_receive_stall_after_content_is_not_replayed`:
+  stall after partial content streamed — immediate 124, no retry
+  notice, one request.
+- test_agent.py `test_receive_stall_recovery_in_interactive_round`:
+  the REPL retries the same way and the conversation continues.
+- test_jobs.py `test_one_shot_api_timeout_exit_code` moved from its
+  single-accept raw listener to five scripted stalls: the receive
+  stall now spends the retry ladder before the 124.
 
 Refer to: add-http-retry.md for the retry loop being extended,
 keep-one-shot-alive-after-command-timeout.md for the

@@ -24,7 +24,7 @@ from harness import (
     register_pty_cleanup, register_reap_cleanup, quiet_tmux_kill_session,
     quiet_tmux_kill_server, tool_response, named_tool_response,
     text_response, sse_response, task_state_response, ProgressTestRunner,
-    Endpoint
+    Endpoint, SlowResponse
 )
 
 
@@ -1194,6 +1194,140 @@ class AgentTests(AgentHarness):
         self.assertNotIn("attempt 6/5", result.stdout)
         self.assertEqual(len(endpoint.requests), 5)
         self.assertIn("[bye]", result.stdout)
+
+    def test_receive_stall_is_retried(self):
+        # The receive stall that killed the add-auto-memory and
+        # split-tests runs: the endpoint takes the request, then falls
+        # silent past the quiet-period deadline with nothing on screen.
+        # A stall is a flake, not a dead endpoint, so it gets the retry
+        # treatment a refused connection already gets.
+        stall = SlowResponse([("late\n", 5)])
+        result, endpoint = self.run_agent(
+            [stall, text_response("recovered")],
+            "",
+            exec_prompt="diagnose",
+            timeout=30,
+        )
+        # A recovered retry shows only the notice; the reason line never
+        # lands because the run survived.
+        self.assertIn("[retrying in 1s (attempt 2/5)]", result.stdout)
+        # The stall is a server-side silence, not the network being down:
+        # the notice says retrying, not reconnecting.
+        self.assertNotIn("[reconnecting", result.stdout)
+        self.assertIn("recovered", result.stdout)
+        self.assertNotIn("timed out", result.stdout)
+        self.assertEqual(len(endpoint.requests), 2)
+        self.assertEqual(endpoint.requests[0], endpoint.requests[1])
+
+    def test_receive_stall_retries_until_exhausted(self):
+        # Stall on every attempt: the budget spends, the reason surfaces
+        # once after the final attempt, and the one-shot dies at 124.
+        stall = SlowResponse([("late\n", 5)])
+        endpoint = Endpoint([stall] * 5)
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        with tempfile.TemporaryDirectory() as workspace:
+            process = subprocess.Popen(
+                [EXECUTABLE, "-e", "diagnose"],
+                cwd=workspace,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                env={
+                    "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                    "AI_TIMEOUT_SECONDS": "2",
+                    "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                    "HOME": self.scratch_home(),
+                    "PATH": os.environ["PATH"],
+                },
+            )
+            register_reap_cleanup(self, process)
+            output, _ = process.communicate(timeout=45)
+        self.assertEqual(process.returncode, 124)
+        # Silent while retrying; the reason surfaces once, on giving up,
+        # after the final attempt's notice.
+        self.assertEqual(output.count("error: receive response"), 1)
+        # glibc says "Connection timed out", musl "Operation timed out".
+        self.assertIn("timed out", output)
+        self.assertIn("[retrying in 8s (attempt 5/5)]", output)
+        self.assertNotIn("attempt 6/5", output)
+        self.assertGreater(
+            output.find("error: receive response"),
+            output.find("[retrying in 8s (attempt 5/5)]"),
+        )
+        self.assertEqual(len(endpoint.requests), 5)
+
+    def test_receive_stall_after_content_is_not_replayed(self):
+        # A stall with output already on screen outranks the retry: the
+        # never-replay rule holds for this retry exactly as it does for
+        # the EPROTO retry, and the run dies at 124 immediately.
+        class StallAfterContent(SlowResponse):
+            # One content delta prints, then the stream holds silent
+            # past the quiet-period deadline.
+            def send(self, client):
+                client.sendall(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: text/event-stream\r\n"
+                    b"Transfer-Encoding: chunked\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                piece = (
+                    "data: "
+                    + json.dumps(
+                        {"choices": [{"index": 0, "delta": {"content": "partial"}}]},
+                        separators=(",", ":"),
+                    )
+                    + "\n\n"
+                ).encode()
+                client.sendall(f"{len(piece):x}".encode() + b"\r\n" + piece + b"\r\n")
+                time.sleep(5)
+
+        endpoint = Endpoint([StallAfterContent([("late\n", 0)])])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        with tempfile.TemporaryDirectory() as workspace:
+            process = subprocess.Popen(
+                [EXECUTABLE, "-e", "diagnose"],
+                cwd=workspace,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                env={
+                    "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                    "AI_TIMEOUT_SECONDS": "2",
+                    "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                    "HOME": self.scratch_home(),
+                    "PATH": os.environ["PATH"],
+                },
+            )
+            register_reap_cleanup(self, process)
+            output, _ = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 124)
+        # The partial answer printed before the stall, then the reason —
+        # with no retry notice and no second request.
+        self.assertIn("partial", output)
+        self.assertEqual(output.count("error: receive response"), 1)
+        self.assertIn("timed out", output)
+        self.assertNotIn("retrying", output)
+        self.assertEqual(len(endpoint.requests), 1)
+
+    def test_receive_stall_recovery_in_interactive_round(self):
+        # The same stall-then-answer shape in the REPL: the round
+        # retries, the answer lands, and the conversation keeps going.
+        stall = SlowResponse([("late\n", 5)])
+        result, endpoint = self.run_agent(
+            [stall, text_response("recovered"), text_response("second round")],
+            "go\n\nmore\n\n/exit\n\n",
+            timeout=30,
+        )
+        self.assertIn("[retrying in 1s (attempt 2/5)]", result.stdout)
+        self.assertIn("recovered", result.stdout)
+        self.assertIn("second round", result.stdout)
+        self.assertIn("[bye]", result.stdout)
+        self.assertEqual(len(endpoint.requests), 3)
+        self.assertEqual(endpoint.requests[0], endpoint.requests[1])
 
     def test_http_400_is_not_retried(self):
         result, endpoint = self.run_agent(

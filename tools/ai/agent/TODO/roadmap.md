@@ -269,6 +269,27 @@ hand; all gates green — lint 174 anchors / 119 message pins / 2
 allowlisted, the full suite per-file OK, build.sh -p static with
 relro and noexecstack, test-ai 4/4).
 
+Shipped (2026-12-15) from the design settled in the brief:
+harden-receive-timeout.md (a receive stall — the endpoint took the
+request, then fell silent past the quiet-period deadline — is
+retryable like the EPROTO empty stream at the failure classifier:
+ETIMEDOUT with nothing streamed joins the retryable set, so
+call_endpoint re-issues under the same 5-attempt backoff instead of
+killing the run at 124; EXIT_TIMEOUT survives at budget exhaustion
+and whenever content already reached the screen — the never-replay
+rule outranks the new retry — connect and send timeouts stay fatal
+so a dead endpoint still fails fast, and the notice says retrying,
+not reconnecting, because the network never went away; pinned by
+four test_agent.py tests — stall-then-answer one-shot, exhausted
+ladder with the reason line after the final attempt only,
+stall-after-content unreplayed, interactive recovery — plus
+test_jobs.py's exit-code pin re-based from its single-accept raw
+listener to five scripted stalls, SlowResponse's timed-gap event
+staging the stall shape with no new harness reply type; the
+split-commit paste error that had every AgentHarness method in
+harness.py twice — the second copy shadowing the first — removed
+while there).
+
 ## Tier 2 — bigger bets
 
 Shipped (2026-11-23), all three, in the proposed build order:

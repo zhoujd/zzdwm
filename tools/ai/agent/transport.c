@@ -1288,13 +1288,17 @@ transport_post_endpoint_once (const char *request, size_t request_length, const 
     {
       /* EPROTO means the response arrived empty or truncated: an empty
          event stream, cut-off headers, or broken framing (-4 is the
-         empty-stream form). Nothing was shown on screen yet, so
+         empty-stream form). ETIMEDOUT here is a receive stall: the
+         endpoint took the request, then fell silent past the
+         quiet-period deadline. Both leave nothing on screen, so
          replaying the request is safe and a transient flake gets the
-         retry treatment. Recovered attempts print only the retry
+         retry treatment — a stall is as survivable as a refused
+         connection already is. Recovered attempts print only the retry
          notice; the reason line waits for the final failure. */
       int retryable = !interrupted
                       && (transient_network_error (receive_error)
-                          || (receive_error == EPROTO && !stream_printed_content));
+                          || ((receive_error == EPROTO || receive_error == ETIMEDOUT)
+                              && !stream_printed_content));
 
       if (interrupted)
         {
@@ -1308,13 +1312,17 @@ transport_post_endpoint_once (const char *request, size_t request_length, const 
           else
             print_formatted ("error: receive response: %s\n", strerror (receive_error));
         }
-      if (receive_status == -3)
+      /* A stall goes fatal only when the attempt budget is spent or
+         output already reached the screen — the never-replay rule
+         outranks this retry exactly as it outranks the EPROTO retry. */
+      if (receive_status == -3 && (!retryable || final_attempt))
         agent_exit_status = EXIT_TIMEOUT;
       else if (retryable)
         {
           *transient = 1;
-          /* An empty or truncated stream (EPROTO) is a server-side flake:
-             only a transport-level error means the network went away. */
+          /* An empty or truncated stream (EPROTO) and a silent stall are
+             server-side flakes: only a transport-level error means the
+             network went away. */
           if (transient_network_error (receive_error))
             network_reconnecting = 1;
         }
