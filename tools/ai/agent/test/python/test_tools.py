@@ -211,6 +211,109 @@ class ToolTests(AgentHarness):
         self.assertIn("done", result.stdout)
         self.assertEqual(len(endpoint.requests), 2)
 
+    def test_no_vcs_blocks_history_commands(self):
+        commands = (
+            "git commit -m done",
+            "git tag v1",
+            "git push origin master",
+            "git -C . commit -m done",
+            "cd . && git commit -m done",
+        )
+        for command in commands:
+            with self.subTest(command=command):
+                result, endpoint = self.run_agent(
+                    [tool_response(command), text_response("noted")],
+                    full_access=True,
+                    exec_prompt="finish the work",
+                    flags=("--no-vcs",),
+                )
+                tool_reply = self.tool_replies(endpoint, 1)[-1]["content"]
+                self.assertIn(
+                    "Error: git commit, git tag, and git push are disabled by --no-vcs; "
+                    "leave history to the operator.",
+                    tool_reply,
+                )
+                self.assertNotIn("[command completed]", result.stdout)
+                self.assertIn("noted", result.stdout)
+
+    def test_no_vcs_guard_survives_full_access(self):
+        # The pin the guard exists for: force mode answers "the machine
+        # may act" and still cannot answer for the human's history,
+        # while ordinary commands keep running under the same flag.
+        result, endpoint = self.run_agent(
+            [
+                tool_response("git commit -m done"),
+                tool_response("printf 'still-runs\\n'"),
+                text_response("done"),
+            ],
+            full_access=True,
+            exec_prompt="ship it",
+            flags=("--no-vcs",),
+        )
+        refusal = self.tool_replies(endpoint, 1)[-1]["content"]
+        self.assertIn("disabled by --no-vcs", refusal)
+        self.assertNotIn("[command completed]", refusal)
+        execution = self.tool_replies(endpoint, 2)[-1]["content"]
+        self.assertIn("[command completed]", execution)
+        self.assertIn("still-runs", result.stdout)
+
+    def test_no_vcs_allows_read_only_git_and_plain_commands(self):
+        result, endpoint = self.run_agent(
+            [
+                tool_response("git status"),
+                tool_response("printf 'plain-ok\\n'"),
+                text_response("done"),
+            ],
+            full_access=True,
+            exec_prompt="inspect",
+            flags=("--no-vcs",),
+        )
+        first = self.tool_replies(endpoint, 1)[-1]["content"]
+        second = self.tool_replies(endpoint, 2)[-1]["content"]
+        # git status runs to its own exit status (128 in a non-repo) —
+        # the guard refuses mutations only, not the git binary.
+        self.assertIn("[command completed]", first)
+        self.assertNotIn("--no-vcs", first)
+        self.assertIn("[command completed]", second)
+        self.assertIn("plain-ok", result.stdout)
+
+    def test_no_vcs_forwarded_to_subagent(self):
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("task", {"prompt": "commit the work"}),
+                tool_response("git commit -m done"),
+                text_response("the guard refused the commit"),
+                text_response("delegation done"),
+            ],
+            full_access=True,
+            exec_prompt="delegate the finish",
+            flags=("--no-vcs",),
+            timeout=30,
+        )
+        self.assertIn("[AI delegates task]:", result.stdout)
+        # Parent request, child request, child follow-up, parent follow-up.
+        self.assertEqual(len(endpoint.requests), 4)
+        # The child inherited --no-vcs alongside --full-access: its own
+        # terminal round came back guarded, not executed.
+        child_reply = self.tool_replies(endpoint, 2)[-1]["content"]
+        self.assertIn("disabled by --no-vcs", child_reply)
+        self.assertNotIn("[command completed]", child_reply)
+        task_reply = self.tool_replies(endpoint, 3)[-1]["content"]
+        self.assertIn("the guard refused the commit", task_reply)
+        self.assertIn("the guard refused the commit", result.stdout)
+
+    def test_no_vcs_leaves_human_bang_git_alone(self):
+        # The guard encodes "the human still owns history": a `!` line is
+        # the human acting, so it stays outside the guard entirely.
+        result, endpoint = self.run_agent(
+            [text_response("noted")],
+            "! git status\n\nsay hi\n\n/exit\n\n",
+            flags=("--no-vcs",),
+        )
+        self.assertIn("[shell command]: git status", result.stdout)
+        self.assertIn("[shell command completed]", result.stdout)
+        self.assertNotIn("--no-vcs", result.stdout)
+
     def test_model_command_switches_model_for_next_request(self):
         result, endpoint = self.run_agent(
             [text_response("hi reply")],

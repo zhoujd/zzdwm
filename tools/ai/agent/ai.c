@@ -1014,6 +1014,17 @@ handle_start_job (ToolCall *call, const char *scope_root, char *steer)
         return -1;
       return 0;
     }
+  /* Same rule as the terminal tool: a backgrounded commit is still a
+     commit, and full access does not waive the human's history. */
+  if (cli_no_vcs () && run_git_history_command (call->command))
+    {
+      if (toolcall_append_result (call,
+                              "Error: git commit, git tag, and git push are disabled by --no-vcs; "
+                              "leave history to the operator.")
+          < 0)
+        return -1;
+      return 0;
+    }
   if (run_validate_workspace_command (call->command) < 0)
     {
       if (toolcall_append_result (call, "Error: command references a path outside the workspace scope.")
@@ -1431,6 +1442,18 @@ handle_terminal (ToolCall *call, const char *scope_root, char *steer)
       if (toolcall_append_result (call,
                               "Error: the terminal tool is disabled by --no-shell; use read_file, list_dir, "
                               "apply_patch, or task_state.")
+          < 0)
+        return -1;
+      return 0;
+    }
+  /* Ahead of the approval branch on purpose: force mode answers "the
+     machine may act", while this guard encodes "the human still owns
+     history" — full access must not slip a commit through. */
+  if (cli_no_vcs () && run_git_history_command (call->command))
+    {
+      if (toolcall_append_result (call,
+                              "Error: git commit, git tag, and git push are disabled by --no-vcs; "
+                              "leave history to the operator.")
           < 0)
         return -1;
       return 0;
@@ -2208,7 +2231,11 @@ print_startup_banner (void)
 static void
 print_one_shot_info (void)
 {
-  print_formatted ("ai %s %s %s one-shot; Model: %s; Endpoint: http://%s:%d%s\n",
+  /* The guarded history flag rides this line when set: it is the one
+     visible proof a supervised run passed --no-vcs. */
+  print_formatted (cli_no_vcs ()
+                      ? "ai %s %s %s one-shot; Model: %s; Endpoint: http://%s:%d%s; git history guarded (--no-vcs)\n"
+                      : "ai %s %s %s one-shot; Model: %s; Endpoint: http://%s:%d%s\n",
                    VERSION, BUILD_DATE, BUILD_REVISION, model, transport_api_host (),
                    transport_api_port (), transport_api_path ());
 }

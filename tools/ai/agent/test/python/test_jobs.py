@@ -563,6 +563,23 @@ class JobTests(AgentHarness):
         self.assertIn("disabled by --no-shell", tool_reply["content"])
         self.assertIn("done", result.stdout)
 
+    def test_no_vcs_blocks_git_push_job(self):
+        # A backgrounded push is still a push: the job tool gets the same
+        # guard as the terminal tool, full access included.
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("start_job", {"command": "git push origin master"}),
+                text_response("done"),
+            ],
+            exec_prompt="ship it",
+            flags=("--no-vcs", "--full-access"),
+            timeout=30,
+        )
+        tool_reply = self.tool_replies(endpoint, 1)[-1]
+        self.assertIn("disabled by --no-vcs", tool_reply["content"])
+        self.assertNotIn("[job 1 started]", result.stdout)
+        self.assertIn("done", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(testRunner=ProgressTestRunner)

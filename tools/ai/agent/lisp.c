@@ -580,6 +580,11 @@ host_run (int argc, const char *const *argv, char *result, size_t result_size)
       print_formatted ("error: ai-run: shell commands are disabled by --no-shell\n");
       return 0;
     }
+  if (cli_no_vcs () && run_git_history_command (argv[0]))
+    {
+      print_formatted ("error: ai-run: git commit, git tag, and git push are disabled by --no-vcs\n");
+      return 0;
+    }
 
   memset (&call, 0, sizeof (call));
   snprintf (call.id, sizeof (call.id), "lisp");

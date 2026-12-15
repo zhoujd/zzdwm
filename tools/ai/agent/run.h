@@ -68,6 +68,11 @@ void run_task_cancel (void);
    is set), or -1 after printing the block reason. */
 int run_validate_workspace_command (const char *command);
 
+/* Nonzero when `command` is a git-history mutation the --no-vcs guard
+   refuses (a "git" token with commit, tag, or push later in the same
+   command). Pure matcher: the callers own the refusal text. */
+int run_git_history_command (const char *command);
+
 /* The intervention decisions. Each prompts until it has a usable answer:
    on success *run says whether the action proceeds and `steer` holds any
    supplied steering text; -1 means the human chose quit. An 'f'orce

@@ -389,6 +389,11 @@ spawn_task_child (int pipe_fds[2], const char *self, const char *prompt, const c
      plugin auto-load applies to them too. */
   if (cli_no_lisp_tools ())
     arguments[count++] = (char *) "--no-lisp-tools";
+  /* --no-vcs rides along independently of full access: the delegated
+     child inherits the human-owns-history rule the parent promised,
+     force mode included. */
+  if (cli_no_vcs ())
+    arguments[count++] = (char *) "--no-vcs";
   /* The reserved transcript, handed to the child as an explicit
      --resume target: the child appends its own conversation there, one
      record per line. parse_resume_flag accepts it because the child
@@ -1138,4 +1143,53 @@ run_validate_workspace_command (const char *command)
     return 0;
   print_formatted ("Command blocked: it references a path outside the workspace scope %s.\n", workspace_root);
   return -1;
+}
+
+/* The --no-vcs guard's matcher: nonzero when a whitespace token "git"
+   appears with commit, tag, or push as a later token of the same
+   command — ';', '&', '|', and a newline start a fresh command, so a
+   git seen before one cannot speak for what follows it. Lexical by
+   design, the trusted-prefix shape: quoting can hide the verb from it
+   and a literal argument named commit after the word git trips it,
+   because it is a tripwire for a run that forgot the convention, not a
+   sandbox. Landlock and the approval gate remain the boundary; this
+   only keeps git history human. */
+int
+run_git_history_command (const char *command)
+{
+  const char *cursor = command;
+  int seen_git = 0;
+
+  while (*cursor != 0)
+    {
+      const char *word;
+      size_t length;
+
+      if (*cursor == ' ' || *cursor == '\t' || *cursor == '\r')
+        {
+          cursor++;
+          continue;
+        }
+      if (*cursor == ';' || *cursor == '&' || *cursor == '|' || *cursor == '\n')
+        {
+          seen_git = 0;
+          cursor++;
+          continue;
+        }
+      word = cursor;
+      length = 0;
+      while (cursor[length] != 0 && cursor[length] != ' ' && cursor[length] != '\t'
+             && cursor[length] != '\r' && cursor[length] != '\n'
+             && cursor[length] != ';' && cursor[length] != '&' && cursor[length] != '|')
+        length++;
+      if (length == 3 && memcmp (word, "git", 3) == 0)
+        seen_git = 1;
+      else if (seen_git
+               && ((length == 6 && memcmp (word, "commit", 6) == 0)
+                   || (length == 3 && memcmp (word, "tag", 3) == 0)
+                   || (length == 4 && memcmp (word, "push", 4) == 0)))
+        return 1;
+      cursor += length;
+    }
+  return 0;
 }

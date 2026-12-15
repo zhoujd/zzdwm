@@ -159,6 +159,32 @@ class LispPluginTests(unittest.TestCase):
         self.assertNotIn("[command completed]", result.stdout)
         self.assertEqual(len(endpoint.requests), 0)
 
+    def test_lisp_run_vcs_guard_refuses_before_approval(self):
+        workspace = self.make_workspace({
+            ".agents/lisp/commit.l": (
+                "(defun commit-me ()\n"
+                '  (ai-run "git commit -m done"))\n'
+                "\n"
+                '(ai-define-command "commit-me" "commit the tree"'
+                " #'commit-me)\n"
+            ),
+        })
+        result, endpoint = self.run_agent(
+            [],
+            "/commit-me\n\n/exit\n\n",
+            cwd=workspace,
+            flags=("--no-vcs",),
+        )
+        self.assertIn(
+            "error: ai-run: git commit, git tag, and git push are disabled by --no-vcs",
+            result.stdout,
+        )
+        # The guard sits before the approval display, so no command
+        # prompt appears and no round reaches the endpoint.
+        self.assertNotIn("[plugin requests command]", result.stdout)
+        self.assertNotIn("[command completed]", result.stdout)
+        self.assertEqual(len(endpoint.requests), 0)
+
     def test_lisp_plugin_complete_prints_model_answer(self):
         workspace = self.make_workspace({
             ".agents/lisp/ask.l": (

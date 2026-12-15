@@ -290,6 +290,30 @@ split-commit paste error that had every AgentHarness method in
 harness.py twice — the second copy shadowing the first — removed
 while there).
 
+Shipped (2026-12-15) from the design settled in the brief:
+add-commit-guard.md (--no-vcs, a run-scope flag making git commit,
+git tag, and git push fail with the house error naming the flag —
+the observed failure was a --full-access supervised run committing
+on prose instruction alone; the guard is a pre-approval policy
+refusal at every model-command entry point, the exact slot
+--no-shell occupies, so handle_terminal, handle_start_job, and the
+ai-run Lisp host refuse before the approval branch and force mode
+cannot slip a commit through — force answers "the machine may act",
+the guard encodes "the human still owns history"; the matcher is the
+trusted-prefix lexical shape — a "git" token with commit, tag, or
+push later in the same ; & |-separated segment, so `cd sub && git
+commit` trips while `git log` runs, blind to quoting by design
+because it is a tripwire for honest forgetting, not a sandbox, with
+Landlock and the approval gate unchanged as the boundary; the `!`
+human path stays outside the guard, subagents inherit the flag
+alongside --full-access in spawn_task_child, the one-shot info line
+carries the guard state, and doc/Agent.md's launch convention states
+the flag instead of the prose hope; pinned by seven tests — the verb
+list with compound and -C shapes, the full-access non-bypass pin,
+read-only-git-still-runs, subagent forwarding end-to-end, the human
+`!` path untouched, the job tool refusing a push before spawn, and
+ai-run refusing before the approval display).
+
 ## Tier 2 — bigger bets
 
 Shipped (2026-11-23), all three, in the proposed build order:
