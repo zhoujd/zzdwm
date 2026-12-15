@@ -70,6 +70,11 @@ typedef unsigned long ulong;
 #define MESSAGE_SIZE (512 * 1024)
 #define DEFAULT_ENDPOINT "http://127.0.0.1:8090/v1/chat/completions"
 #define VERSION "1.0"
+/* Named exits, kept distinct so a supervisor reading a status knows
+   which failure it is without the transcript: 3 is the one-shot
+   empty-final-response ending (context exhaustion surfacing), 124 the
+   API timeout, 130 the human's interrupt. */
+#define EXIT_EMPTY_RESPONSE 3
 #define EXIT_TIMEOUT 124
 #define EXIT_CANCELLED 130
 

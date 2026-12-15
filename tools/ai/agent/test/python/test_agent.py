@@ -896,6 +896,116 @@ class AgentTests(AgentHarness):
         self.assertEqual(process.returncode, 130)
         self.assertIn("request interrupted", output)
 
+    def test_one_shot_empty_final_response_exits_distinctly(self):
+        # Exit-0-with-nothing is indistinguishable from success without
+        # the transcript tail, so the empty one-shot ending prints the
+        # fold count and exits 3, transcript intact for --continue.
+        endpoint = Endpoint([text_response("")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        workspace = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
+        process = subprocess.Popen(
+            [EXECUTABLE, "-e", "diagnose", "-S", "empty-ending"],
+            cwd=workspace,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+                "HOME": self.scratch_home(),
+            },
+        )
+        register_reap_cleanup(self, process)
+        output, _ = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 3)
+        self.assertIn(
+            "error: empty final response, compacted ×0: the context is likely exhausted",
+            output,
+        )
+        # The session survives the empty ending: --continue picks it up
+        # and the conversation goes on.
+        result, _ = self.run_agent(
+            [text_response("resumed answer")],
+            "follow up\n\n/exit\n\n",
+            cwd=workspace,
+            flags=("--continue",),
+        )
+        self.assertIn("[session] resumed", result.stdout)
+        self.assertIn("resumed answer", result.stdout)
+        self.assertNotIn("error: empty final response", result.stdout)
+
+    def test_one_shot_empty_final_response_after_tool_round(self):
+        # The round-loop return site carries the same status: the run
+        # ends empty after tool work, not only on the first response.
+        endpoint = Endpoint([tool_response("printf 'worked\\n'"), text_response("")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        with tempfile.TemporaryDirectory() as workspace:
+            process = subprocess.Popen(
+                [EXECUTABLE, "--full-access", "-e", "diagnose"],
+                cwd=workspace,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                env={
+                    "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                    "AI_TIMEOUT_SECONDS": "2",
+                    "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                    "PATH": os.environ["PATH"],
+                    "HOME": self.scratch_home(),
+                },
+            )
+            register_reap_cleanup(self, process)
+            output, _ = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 3)
+        self.assertIn("worked", output)
+        self.assertIn(
+            "error: empty final response, compacted ×0: the context is likely exhausted",
+            output,
+        )
+
+    def test_one_shot_nonempty_final_response_exits_zero(self):
+        result, endpoint = self.run_agent(
+            [tool_response("printf 'fine\\n'"), text_response("done")],
+            full_access=True,
+            exec_prompt="diagnose",
+        )
+        self.assertIn("fine", result.stdout)
+        self.assertIn("done", result.stdout)
+        self.assertNotIn("empty final response", result.stdout)
+        self.assertEqual(len(endpoint.requests), 2)
+
+    def test_interactive_empty_response_stays_interactive(self):
+        # A human is watching, so interactive keeps the placeholder and
+        # the re-prompt; only the one-shot exit path changes.
+        result, endpoint = self.run_agent(
+            [text_response("")],
+            "go\n\n/exit\n\n",
+        )
+        self.assertIn("(empty response)", result.stdout)
+        self.assertNotIn("error: empty final response", result.stdout)
+        self.assertEqual(len(endpoint.requests), 1)
+
+    def test_folds_then_a_good_final_response_exit_zero(self):
+        # Folds alone are not failure: only the empty ending exits 3.
+        responses = [tool_response("true") for _ in range(11)]
+        responses.append(text_response("running summary of the diagnosis"))
+        responses.append(text_response("done"))
+        result, _ = self.run_agent(
+            responses,
+            full_access=True,
+            exec_prompt="diagnose",
+            timeout=60,
+        )
+        self.assertIn("done", result.stdout)
+        self.assertIn(", compacted ×1", result.stdout)
+        self.assertNotIn("error: empty final response", result.stdout)
+
     def test_usage_stats_printed_at_interactive_exit(self):
         result, _ = self.run_agent(
             [text_response("ok", prompt_tokens=12400, completion_tokens=3100)],

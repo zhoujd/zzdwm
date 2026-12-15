@@ -1030,3 +1030,9 @@ msg_note_compaction (void)
 {
   compaction_round = response_rounds;
 }
+
+int
+msg_compaction_count (void)
+{
+  return compaction_count;
+}

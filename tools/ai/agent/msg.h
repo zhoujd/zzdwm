@@ -72,6 +72,11 @@ int msg_compact (size_t start, size_t end);
    automatic compaction attempt waits for the usual quiet rounds. */
 void msg_note_compaction (void);
 
+/* The fold count this session ran, the number the [usage] summary
+   prints as "compacted ×N"; the empty-final-response exit names it so
+   the supervisor tail reads degraded at a glance. */
+int msg_compaction_count (void);
+
 /* Record one successful read_file or list_dir in the read ledger: the
    path as the model addressed it, the requested range for a file read,
    and whether the entry is a directory listing. The dispatcher calls

@@ -1834,6 +1834,23 @@ process_response (const char *body)
           print_formatted ("\n[AI Response]:\n");
           if (content[0] != 0)
             print_data_line (content, strlen (content));
+          else if (one_shot)
+            {
+              /* Exit-0-with-nothing is the worst ending a supervisor
+                 can read: without the transcript tail it is
+                 indistinguishable from success. A one-shot that ends
+                 with no text, no tool calls, and nothing streamed is
+                 context exhaustion surfacing, so the run names the fold
+                 count and exits distinctly — the status is the decision
+                 point (take over, or resume narrower), while interactive
+                 keeps (empty response) because a human is watching. */
+              print_formatted ("error: empty final response, compacted ×%d: the context is likely exhausted; "
+                               "the session survives, so resume with --continue and a narrower task, or take over.\n",
+                               msg_compaction_count ());
+              if (agent_exit_status == EXIT_SUCCESS)
+                agent_exit_status = EXIT_EMPTY_RESPONSE;
+              return -agent_exit_status;
+            }
           else
             print_formatted ("(empty response)\n");
         }

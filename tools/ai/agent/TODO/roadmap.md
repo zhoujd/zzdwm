@@ -314,6 +314,27 @@ read-only-git-still-runs, subagent forwarding end-to-end, the human
 `!` path untouched, the job tool refusing a push before spawn, and
 ai-run refusing before the approval display).
 
+Shipped (2026-12-15) from the design settled in the brief:
+surface-context-exhaustion.md (EXIT_EMPTY_RESPONSE, 3 — the
+split-tests run ended its 127-round, ×31-fold one-shot with
+`(empty response)` and exit 0, indistinguishable from success without
+the transcript tail; a one-shot whose final round has no text, no
+tool calls, and nothing streamed now prints an error: line naming the
+fold count — always, ×0 included, because zero folds says compaction
+was not the story — and returns through the -agent_exit_status idiom
+the tool-call leg already uses, so both the first-response site and
+the round-loop site carry the 3; the status is only claimed when the
+run was still succeeding, so an interrupted or timed-out run keeps
+what it earned, interactive mode keeps `(empty response)` and the
+re-prompt because a human is watching, and there is no auto-remedy —
+the distinct exit IS the remedy, handing the supervisor the take-over
+or resume-narrower decision on the status alone; the count rides a
+new msg_compaction_count accessor over the counter the [usage]
+summary already prints; pinned by five test_agent.py tests — the
+first-response 3 with the error line and a --continue leg proving the
+session survives, the after-tool-round 3, the non-empty exit 0, the
+interactive placeholder staying, and folds-then-good-text exiting 0).
+
 ## Tier 2 — bigger bets
 
 Shipped (2026-11-23), all three, in the proposed build order:
