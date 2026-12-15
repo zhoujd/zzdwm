@@ -438,6 +438,7 @@ class ToolTests(AgentHarness):
                 "task",
                 "start_job",
                 "job_status",
+                "ask_user",
                 "stop_job",
                 "memory",
             },
@@ -1870,7 +1871,7 @@ class ToolTests(AgentHarness):
         self.assertIn(
             "Error: unsupported tool; use run_terminal_command, read_file, list_dir, "
             "apply_patch, task_state, task, start_job, job_status, stop_job, "
-            "or a plugin tool.",
+            "ask_user, or a plugin tool.",
             replies[0]["content"],
         )
 
@@ -2017,6 +2018,256 @@ class ToolTests(AgentHarness):
         tool_reply = self.tool_replies(endpoint, 1)[-1]
         self.assertIn("delegation is disabled", tool_reply["content"])
         self.assertIn("handled it myself", result.stdout)
+
+    def ask_system_prompt(self, endpoint, request_index=0):
+        return "\n".join(
+            message["content"]
+            for message in endpoint.requests[request_index]["messages"]
+            if message["role"] == "system"
+        )
+
+    def test_ask_user_is_registered_with_one_shot_guidance(self):
+        result, endpoint = self.run_agent(
+            [text_response("all set")],
+            exec_prompt="pick a database",
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0)
+        tool_names = {tool["function"]["name"] for tool in endpoint.requests[0]["tools"]}
+        self.assertIn("ask_user", tool_names)
+        # One-shot runs reconcile asking with carry-to-completion.
+        self.assertIn(
+            "one sanctioned mid-run question channel",
+            self.ask_system_prompt(endpoint),
+        )
+        self.assertIn("all set", result.stdout)
+
+    def test_ask_user_guidance_is_added_in_interactive_runs(self):
+        result, endpoint = self.run_agent(
+            [text_response("done")],
+            "hello\n\n/exit\n\n",
+            timeout=30,
+        )
+        self.assertIn("done", result.stdout)
+        self.assertIn(
+            "Mid-run questions have one sanctioned channel",
+            self.ask_system_prompt(endpoint),
+        )
+
+    def test_ask_user_refuses_when_no_terminal_is_attached(self):
+        # Piped stdin: the question still prints, but nobody can answer,
+        # so the tool refuses softly and the run carries to completion.
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("ask_user", {"question": "which database?"}),
+                text_response("proceeding with sqlite"),
+            ],
+            exec_prompt="pick a database",
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("[AI asks]: which database?", result.stdout)
+        self.assertNotIn("[answer]", result.stdout)
+        tool_reply = self.tool_replies(endpoint, 1)[-1]
+        self.assertIn("no human is reachable", tool_reply["content"])
+        self.assertIn("no terminal is attached to this run", tool_reply["content"])
+        self.assertIn("proceeding with sqlite", result.stdout)
+
+    def test_ask_user_is_disabled_by_the_no_ask_flag(self):
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("ask_user", {"question": "which database?"}),
+                text_response("carried on regardless"),
+            ],
+            exec_prompt="pick a database",
+            flags=("--no-ask",),
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0)
+        tool_names = {tool["function"]["name"] for tool in endpoint.requests[0]["tools"]}
+        self.assertNotIn("ask_user", tool_names)
+        # The guidance follows the tool: nothing names a question channel
+        # the model cannot call.
+        system = self.ask_system_prompt(endpoint)
+        self.assertNotIn("sanctioned channel", system)
+        # The model may still try the tool; the refusal names the flag.
+        self.assertIn("[AI asks]: which database?", result.stdout)
+        tool_reply = self.tool_replies(endpoint, 1)[-1]
+        self.assertIn("no human is reachable on this channel", tool_reply["content"])
+        self.assertIn("ask_user is disabled for this run", tool_reply["content"])
+        self.assertIn("carried on regardless", result.stdout)
+
+    def test_ask_user_refuses_inside_subagents(self):
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("ask_user", {"question": "which database?"}),
+                text_response("decided myself"),
+            ],
+            exec_prompt="pick a database",
+            extra_env={"AI_SUBAGENT": "1"},
+            timeout=30,
+        )
+        tool_names = {tool["function"]["name"] for tool in endpoint.requests[0]["tools"]}
+        self.assertNotIn("ask_user", tool_names)
+        self.assertNotIn("sanctioned channel", self.ask_system_prompt(endpoint))
+        tool_reply = self.tool_replies(endpoint, 1)[-1]
+        self.assertIn("no human is reachable on this channel", tool_reply["content"])
+        self.assertIn("ask_user is disabled for this run", tool_reply["content"])
+        self.assertIn("decided myself", result.stdout)
+
+    def test_ask_user_rejects_oversized_questions(self):
+        # The 2048-byte question cap holds the line to something a human
+        # can actually read; beyond it the call is malformed.
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("ask_user", {"question": "x" * 3000}),
+                text_response("moved on"),
+            ],
+            exec_prompt="pick a database",
+            timeout=30,
+        )
+        self.assertIn("malformed or missing tool arguments", result.stdout)
+        self.assertIn("malformed", endpoint.requests[1]["messages"][-1]["content"])
+        self.assertIn("moved on", result.stdout)
+
+    def pty_ask_run(self, answer):
+        # Spawns a one-shot run on a real pty so ask_user has a human to
+        # ask; the read loop answers once the [answer] prompt appears.
+        endpoint = Endpoint([
+            named_tool_response("ask_user", {"question": "which database?"}),
+            text_response("proceeding with sqlite"),
+        ])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "2",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir, ignore_errors=True)
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE, "-exec", "pick a database"],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env=environment,
+            cwd=workdir,
+        )
+        os.close(slave)
+        output = b""
+        answered = False
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            readable, _, _ = select.select([master], [], [], 0.3)
+            if readable:
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                output += chunk
+                if not answered and b"[answer]" in output:
+                    # The prompt is up: give the human's line.
+                    time.sleep(0.3)
+                    os.write(master, answer)
+                    answered = True
+            elif process.poll() is not None:
+                # Drain whatever the exiting process left in the pty.
+                while True:
+                    drain, _, _ = select.select([master], [], [], 0.5)
+                    if not drain:
+                        break
+                    try:
+                        chunk = os.read(master, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    output += chunk
+                break
+        if process.poll() is None:
+            process.kill()
+        try:
+            os.close(master)
+        except OSError:
+            pass
+        returncode = process.wait(timeout=10)
+        return returncode, output, answered, endpoint
+
+    def test_ask_user_round_trips_over_a_pty(self):
+        returncode, output, answered, endpoint = self.pty_ask_run(b"sqlite please\r")
+        self.assertEqual(returncode, 0)
+        self.assertTrue(answered, f"no [answer] prompt appeared:\n{output!r}")
+        self.assertIn(b"[AI asks]: which database?", output)
+        tool_reply = self.tool_replies(endpoint, 1)[-1]
+        # The human's answer reaches the model verbatim.
+        self.assertEqual(tool_reply["content"], "sqlite please")
+        self.assertIn(b"proceeding with sqlite", output)
+
+    def test_ask_user_empty_answer_reports_no_information(self):
+        returncode, output, answered, endpoint = self.pty_ask_run(b"\r")
+        self.assertEqual(returncode, 0)
+        self.assertTrue(answered, f"no [answer] prompt appeared:\n{output!r}")
+        tool_reply = self.tool_replies(endpoint, 1)[-1]
+        self.assertEqual(
+            tool_reply["content"],
+            "(The human submitted an empty answer and provided no information.)",
+        )
+        self.assertIn(b"proceeding with sqlite", output)
+
+    def test_ask_user_decline_answer_reaches_the_model(self):
+        # "decline" is the documented refusal: the word itself is the
+        # message, so the model knows no answer is coming.
+        returncode, output, answered, endpoint = self.pty_ask_run(b"decline\r")
+        self.assertEqual(returncode, 0)
+        self.assertTrue(answered, f"no [answer] prompt appeared:\n{output!r}")
+        tool_reply = self.tool_replies(endpoint, 1)[-1]
+        self.assertEqual(tool_reply["content"], "decline")
+        self.assertIn(b"proceeding with sqlite", output)
+
+    def test_ask_toggle_switches_the_tool_off_and_on(self):
+        result, endpoint = self.run_agent(
+            [],
+            "/ask\n\n/ask\n\n/exit\n\n",
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(len(endpoint.requests), 0)
+        stdout = result.stdout
+        # Ask mode starts on, so the first toggle disarms the tool...
+        self.assertIn(
+            "[ask mode is now OFF; the model no longer has the ask_user tool]",
+            stdout,
+        )
+        # ...and the second re-arms it.
+        self.assertIn(
+            "[ask mode is now ON; the model may ask you questions]",
+            stdout,
+        )
+        self.assertLess(
+            stdout.find("[ask mode is now OFF"),
+            stdout.find("[ask mode is now ON"),
+        )
+
+    def test_ask_toggle_is_locked_by_the_no_ask_flag(self):
+        result, endpoint = self.run_agent(
+            [],
+            "/ask\n\n/exit\n\n",
+            flags=("--no-ask",),
+            timeout=30,
+        )
+        self.assertEqual(len(endpoint.requests), 0)
+        self.assertIn(
+            "[ask mode is locked OFF by --no-ask for this run]",
+            result.stdout,
+        )
 
     def test_task_output_tail_is_bounded(self):
         result, endpoint = self.run_agent(

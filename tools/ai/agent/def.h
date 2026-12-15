@@ -41,6 +41,10 @@ typedef unsigned long ulong;
 #define MAX_ATTACHMENTS 8
 #define MAX_LISP_LOADS 8
 #define MAX_COMMAND 8192
+/* The ask_user tool's question text — model prose addressed to the
+   human, so tighter than a command. An oversize question fails with
+   this bound named, never truncation. */
+#define MAX_ASK_QUESTION 2048
 #define MAX_NAME 128
 #define MAX_PATH 384
 /* One ledger entry's stored line — a read command, or the first hunk's

@@ -1,6 +1,6 @@
 # Add an ask_user tool
 
-Status: open — design settled 2026-12-12. One `question` string in, one
+Status: done — implemented 2026-12-16, full suite green. One `question` string in, one
 line of human answer back as the tool result, riding the same reader
 every approval prompt uses (steering.c:553-605), so all three channels —
 interactive stdin, one-shot /dev/tty, the TUI's piped stash — come free.

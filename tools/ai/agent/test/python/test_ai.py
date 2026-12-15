@@ -379,10 +379,13 @@ class AITests(unittest.TestCase):
         # The window filled mid-task: the automatic pass folded the first
         # turn at the second patch and the plain drops started eating the
         # read turns after it - calc.c's is already gone from the final
-        # request while main.c's still rides the window, and only one fold
-        # fits inside the rate limit before the session ends, so
-        # requests[-1] is the final chat request.
-        self.assertEqual(result.stdout.count("[context] Compacted"), 1)
+        # request while main.c's still rides the window. The ask_user
+        # addenda add two boot messages, so the window fills one round
+        # sooner and two folds fit before the session ends; the ledger
+        # carries through both, the second summarize is the session's
+        # last request, and the final chat request is the last entry
+        # that is not a summarize shape.
+        self.assertEqual(result.stdout.count("[context] Compacted"), 2)
         self.assertIn(
             "[context] Compacted 2 message(s) into the running summary.", result.stdout
         )
@@ -390,7 +393,11 @@ class AITests(unittest.TestCase):
             "[context] The read ledger (7 entries) stays pinned across the fold.",
             result.stdout,
         )
-        followup = endpoint.requests[-1]
+        followup = next(
+            request
+            for request in reversed(endpoint.requests)
+            if "running summary" not in (request["messages"][0].get("content") or "")
+        )
         summary = self.pinned_summary(followup)
         self.assertIsNotNone(summary)
         self.assertIn("folded: the first build failed", summary["content"])

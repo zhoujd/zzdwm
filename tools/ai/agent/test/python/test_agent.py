@@ -992,8 +992,10 @@ class AgentTests(AgentHarness):
         self.assertEqual(len(endpoint.requests), 1)
 
     def test_folds_then_a_good_final_response_exit_zero(self):
-        # Folds alone are not failure: only the empty ending exits 3.
-        responses = [tool_response("true") for _ in range(11)]
+        # Folds alone are not failure: only the empty ending exits 3. The
+        # ask_user addenda add two boot messages, so the window fills one
+        # round sooner: ten tool rounds reach the fold.
+        responses = [tool_response("true") for _ in range(10)]
         responses.append(text_response("running summary of the diagnosis"))
         responses.append(text_response("done"))
         result, _ = self.run_agent(
@@ -1482,10 +1484,11 @@ class AgentTests(AgentHarness):
 
     def test_context_compaction_keeps_a_user_message(self):
         # MAX_MESSAGES forces a fold while the single user prompt is still
-        # the only user message; every request must keep one. Two system
-        # messages plus the prompt and eleven tool rounds fill the window,
-        # so the tool reply of round eleven triggers the fold.
-        responses = [tool_response("true") for _ in range(11)]
+        # the only user message; every request must keep one. The ask_user
+        # addenda add two boot messages beside the system prompt, so the
+        # prompt plus ten tool rounds fills the window and the tool reply
+        # of round ten triggers the fold.
+        responses = [tool_response("true") for _ in range(10)]
         responses.append(text_response("running summary of the diagnosis"))
         responses.append(text_response("done"))
         result, endpoint = self.run_agent(
@@ -1497,7 +1500,7 @@ class AgentTests(AgentHarness):
         self.assertIn("done", result.stdout)
         self.assertIn("[context] Compacted 2 message(s)", result.stdout)
         self.assertIn(", compacted ×1", result.stdout)
-        self.assertEqual(len(endpoint.requests), 13)
+        self.assertEqual(len(endpoint.requests), 12)
         for request in endpoint.requests:
             roles = [message["role"] for message in request["messages"]]
             self.assertIn("user", roles)

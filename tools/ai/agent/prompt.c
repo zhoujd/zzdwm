@@ -88,6 +88,41 @@ prompt_one_shot (void)
   return ONE_SHOT_PROMPT;
 }
 
+/* The ask affordance rides strings of its own rather than living in the
+   base prompts above: those stay mechanism-neutral, so no sentence ever
+   names a tool the run does not carry. ai.c appends these as extra
+   system messages only when this run actually registers ask_user, so
+   --no-ask, /ask off, and subagent children never see them. */
+#define ASK_ADDENDUM \
+  "Mid-run questions have one sanctioned channel: the ask_user tool. Call it " \
+  "only when a request has genuine architectural ambiguity or destructive " \
+  "trade-offs; for clear tasks, act immediately. When the tool reports no " \
+  "human is reachable or the human declines to answer, choose the safest " \
+  "reasonable course and state the assumption. Ending the final response " \
+  "with a question stays forbidden: ask_user is for mid-run blockers, not " \
+  "for deferring the conclusion."
+
+/* One-shot runs reconcile the tool with their own carry-to-completion
+   rule instead of overriding it: the question path is a mid-run
+   exception, never a way to park the run. */
+#define ONE_SHOT_ASK_ADDENDUM \
+  "This one-shot run still carries to completion, and ask_user is the one " \
+  "sanctioned mid-run question channel: a genuine blocker may ask the human, " \
+  "and when no human is reachable or the answer is declined, pick the " \
+  "safest reasonable course, state the assumption, and run to the end."
+
+const char *
+prompt_ask_addendum (void)
+{
+  return ASK_ADDENDUM;
+}
+
+const char *
+prompt_one_shot_ask_addendum (void)
+{
+  return ONE_SHOT_ASK_ADDENDUM;
+}
+
 static int
 read_context_chunk (FILE *source, Buffer *buffer, const char *description, size_t *context_length)
 {

@@ -2,8 +2,8 @@
 
 `ai` is a compact, static Linux agent for OpenAI-compatible chat
 completion endpoints. It keeps a multi-turn conversation, exposes a shell
-tool, file tools, and a structured task-state tool to the model, and keeps
-a human at every command boundary.
+tool, file tools, a structured task-state tool, and a question channel
+(`ask_user`) to the model, and keeps a human at every command boundary.
 
 ## Build
 
@@ -132,10 +132,15 @@ The prompt is sent verbatim, the interactive startup banner is replaced by a
 single line naming the build, model, and endpoint (printed before the first
 request, so a silent wait shows what it is waiting on), and command approval
 remains enabled. Add `--full-access` for unattended one-shot execution. A
-system message tells the model the run is one-shot — the prompt is the only
-user input and no follow-up answer will arrive — so it makes the reasonable
-decision itself instead of ending with a question; `task` subagents, which
-are one-shot children, inherit the same notice.
+system message tells the model the run is one-shot so it makes the
+reasonable decision itself instead of ending with a question; `task`
+subagents, which are one-shot children, inherit the same notice. When
+`ask_user` is armed the notice carries one sanctioned exception: a genuine
+blocker may still ask the human mid-run, and when no human is reachable or
+the answer is declined, the model picks the safest reasonable course,
+states the assumption, and runs to the end. `--no-ask` strips that
+exception — the prompt is the only user input and no follow-up answer will
+arrive — for pipes, cron, and anything else that cannot pause on an answer.
 
 Attach up to eight text files and/or pipe context while keeping the instruction
 last:
@@ -151,7 +156,9 @@ mode, attached files are prepended to the first submitted prompt. Combined file
 and piped input is limited to 64 KiB and is rejected if it contains a NUL byte.
 When stdin is piped, interactive command approval is read from `/dev/tty`;
 without an available terminal, approval fails safely unless `--full-access` is
-explicitly supplied.
+explicitly supplied. An `ask_user` question is answered the same way, and
+with no terminal attached the call fails safe too — a soft refusal in the
+tool result, not a hang.
 
 One-shot exit codes are `0` for success, `1` for runtime/API/file errors, `2`
 for usage errors, `124` for API or command timeout, and `130` for Ctrl+C or
@@ -427,10 +434,12 @@ marker's `/quiet` pointer is advice for an interactive reader; a one-shot
 `-e` run has no prompt to type it at, so its markers carry just the bytes
 and exit state.
 `/force` toggles full access while the agent is running; the startup mode
-remains the safer approval-based default. `/model <name>` switches models
-from the next request on — the conversation history stays, only the request
-header changes — and bare `/model` names the current one. Like `-m`, it does
-not persist: a new run starts from `AI_MODEL`/`DEFAULT_MODEL`.
+remains the safer approval-based default. `/ask` toggles the model's
+`ask_user` channel mid-run, unless `--no-ask` locked it off for the whole
+run. `/model <name>` switches models from the next request on — the
+conversation history stays, only the request header changes — and bare
+`/model` names the current one. Like `-m`, it does not persist: a new run
+starts from `AI_MODEL`/`DEFAULT_MODEL`.
 
 The file tools work directly on paths instead of shell strings.
 `read_file path [offset] [limit]` returns tab-numbered lines from one
@@ -502,6 +511,19 @@ re-reading the store, and `/memory` prints the same listing for the human.
 In the TUI the `[AI memory tool]` request line joins the other tool calls
 in the commands pane while the `[memory]` result line lands in the thoughts
 pane.
+
+The `ask_user` tool is the model's question channel: one specific question
+in (2048 bytes at most), one answer line out, offered only when the model
+is blocked on information only the human has. Every mode answers through
+the same prompt — typed at the terminal's `[answer]: ` line, read from
+`/dev/tty` in a piped one-shot, or typed in the TUI, where `[AI asks]`
+joins the thoughts pane and your reply returns through the input pane —
+and the call blocks without a timeout, because a question is worth waiting
+for. An empty answer tells the model exactly that; a missing terminal or a
+disabled channel returns a soft refusal in the tool result, so the run
+continues on best judgment instead of hanging. Subagents never see the
+tool at all (depth is one level). The channel is on by default, `/ask`
+toggles it mid-session, and `--no-ask` locks it off for a whole run.
 
 While an AI request or command is running, input is accepted as live steering.
 Use one line per steering line and a blank line to queue the completed
@@ -578,15 +600,27 @@ parent's window keeps only the answer. On a terminal the child's own approval
 prompts reach the human through `/dev/tty` (output interleaves on screen);
 under the TUI no safe routing exists, so an allowed task runs the child with
 `--no-shell` unless full access was granted with `f`. Depth is limited to one
-level — subagents get no `task` tool — and the child writes no transcript:
-the tool result in the parent's session is the record. A delegation obeys the
-command timeout like a foreground command, but a timeout or crash is reported
-in the tool result rather than failing the parent session.
+level — subagents get no `task` or `ask_user` tool — and the child writes no
+transcript: the tool result in the parent's session is the record. A
+delegation obeys the command timeout like a foreground command, but a timeout
+or crash is reported in the tool result rather than failing the parent
+session.
 
 `--no-shell` is a flag in its own right, not just the TUI fallback: it
-registers no terminal or job tools (file tools and `task_state` only) and refuses
-`!` shell mode, giving a read-only analyst agent that can read, list, and
-patch inside the workspace but never spawn a shell.
+registers no terminal or job tools and refuses
+`!` shell mode, giving an analyst agent that can read, list, and
+patch inside the workspace but never spawn a shell. The question channel
+is untouched — ask_user stays armed — so a shell-free run can still pause
+on a question unless `--no-ask` is given too.
+
+`--no-ask` is the same kind of flag for the question channel: it removes
+`ask_user` from the tool list and from the prompt, so no run can park on a
+question nobody will answer. The channel is on by default — a human at the
+terminal is the point — which makes `--no-ask` the fail-safe for headless
+runs: piped one-shots, cron, and `ai tui --no-ask`, which forwards the flag
+to its backend like `--load`. `/ask` then answers `[ask mode is locked OFF
+by --no-ask for this run]` instead of toggling: the channel stays off for
+the whole run.
 
 At startup the agent reads the frontmatter of `.agents/skills/*/SKILL.md`
 and adds one system message listing each skill's name and description. When

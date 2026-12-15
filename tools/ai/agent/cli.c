@@ -22,6 +22,7 @@ static int timeout_override = -1;
 static int no_shell;
 static int no_lisp_tools;
 static int no_vcs;
+static int no_ask;
 static int quiet_output;
 static int session_continue;
 static const char *session_resume_path;
@@ -50,6 +51,7 @@ usage (FILE *stream)
                    "--no-shell           file tools and task_state only; no terminal or job tools\n"
                    "--no-vcs             git commit, git tag, and git push fail; history stays with the operator\n"
                    "--no-lisp-tools      strip plugin-defined tools from the model's tool list\n"
+                   "--no-ask             remove the ask_user tool; the model never asks questions\n"
                    "--quiet              fold AI command output on screen (same as /quiet)\n"
                    "-S, --session <name> save under ~/.ai/projects/<workspace>/<name>.jsonl\n"
                    "--continue           resume the newest saved session, or -S <name>'s\n"
@@ -422,6 +424,8 @@ cli_parse_arguments (int argc, char **argv)
         no_vcs = 1;
       else if (strcmp (argv[index], "--no-lisp-tools") == 0)
         no_lisp_tools = 1;
+      else if (strcmp (argv[index], "--no-ask") == 0)
+        no_ask = 1;
       else if (strcmp (argv[index], "--quiet") == 0)
         quiet_output = 1;
       else if (strcmp (argv[index], "-S") == 0 || strcmp (argv[index], "--session") == 0)
@@ -581,6 +585,12 @@ int
 cli_no_vcs (void)
 {
   return no_vcs;
+}
+
+int
+cli_no_ask (void)
+{
+  return no_ask;
 }
 
 int

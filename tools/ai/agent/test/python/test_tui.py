@@ -738,6 +738,178 @@ class TuiTests(AgentHarness):
         self.assertIn("Every command is shown", output)
         return pane_text, session_alive
 
+    def test_tui_ask_user_round_trips_through_the_input(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the ask_user round trip")
+        server = f"ai-tui-ask-{os.getpid()}"
+        endpoint = Endpoint([
+            named_tool_response("ask_user", {"question": "which database?"}),
+            text_response("recorded the choice"),
+        ])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "2",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-s", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+
+        def pane():
+            return subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout
+
+        deadline = time.monotonic() + 8
+        output = ""
+        while time.monotonic() < deadline:
+            output = pane()
+            if "Every command is shown" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("Every command is shown", output)
+        subprocess.run(["tmux", "send-keys", "-t", server, "-l", "pick a database"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        # The question surfaces in the TUI's output area...
+        deadline = time.monotonic() + 12
+        asking = ""
+        while time.monotonic() < deadline:
+            asking = pane()
+            if "[AI asks]:" in asking:
+                break
+            time.sleep(0.2)
+        self.assertIn("[AI asks]:", asking, f"question never shown in TUI:\n{asking}")
+        # ...and the input switches to answer mode for the reply.  The TUI
+        # replaces the raw prompt line with its hint text.
+        deadline = time.monotonic() + 8
+        answerable = ""
+        while time.monotonic() < deadline:
+            answerable = pane()
+            if "type your answer for the model" in answerable:
+                break
+            time.sleep(0.2)
+        self.assertIn(
+            "type your answer for the model",
+            answerable,
+            f"answer mode never shown in TUI:\n{answerable}",
+        )
+        subprocess.run(["tmux", "send-keys", "-t", server, "-l", "sqlite please"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 15
+        answered = ""
+        while time.monotonic() < deadline:
+            answered = pane()
+            if "recorded the choice" in answered:
+                break
+            time.sleep(0.2)
+        self.assertIn(
+            "recorded the choice",
+            answered,
+            f"final response never shown in TUI:\n{answered}",
+        )
+        # The typed line was the answer, not a new prompt.
+        tool_messages = [
+            message
+            for request in endpoint.requests
+            for message in request["messages"]
+            if message["role"] == "tool"
+        ]
+        self.assertEqual(tool_messages[-1]["content"], "sqlite please")
+
+    def test_tui_no_ask_flag_disables_the_question_channel(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the --no-ask forwarding")
+        server = f"ai-tui-no-ask-{os.getpid()}"
+        endpoint = Endpoint([
+            named_tool_response("ask_user", {"question": "which database?"}),
+            text_response("carried on regardless"),
+        ])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "2",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-s", server, TUI_EXECUTABLE, "tui", "--no-ask",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+
+        def pane():
+            return subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout
+
+        deadline = time.monotonic() + 8
+        output = ""
+        while time.monotonic() < deadline:
+            output = pane()
+            if "Every command is shown" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("Every command is shown", output)
+        subprocess.run(["tmux", "send-keys", "-t", server, "-l", "pick a database"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        # The disabled channel refuses instead of blocking on an answer,
+        # so the run still completes on its own.
+        deadline = time.monotonic() + 15
+        carried = ""
+        while time.monotonic() < deadline:
+            carried = pane()
+            if "carried on regardless" in carried:
+                break
+            time.sleep(0.2)
+        self.assertIn("carried on regardless", carried, f"run never finished in TUI:\n{carried}")
+        # The toggle cannot re-arm a channel the flag locked off.
+        subprocess.run(["tmux", "send-keys", "-t", server, "-l", "/ask"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 8
+        locked = ""
+        while time.monotonic() < deadline:
+            locked = pane()
+            if "locked OFF by --no-ask" in locked:
+                break
+            time.sleep(0.2)
+        self.assertIn(
+            "[ask mode is locked OFF by --no-ask for this run]",
+            locked,
+            f"toggle not locked in TUI:\n{locked}",
+        )
+
     def test_tui_double_ctrl_c_quits(self):
         if shutil.which("tmux") is None:
             self.skipTest("tmux is required for the double Ctrl+C quit")

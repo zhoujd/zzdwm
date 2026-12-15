@@ -335,6 +335,34 @@ first-response 3 with the error line and a --continue leg proving the
 session survives, the after-tool-round 3, the non-empty exit 0, the
 interactive placeholder staying, and folds-then-good-text exiting 0).
 
+Shipped (2026-12-16) from the design settled in the brief:
+add-ask-user.md (the ask_user tool: one question string in, 2048
+bytes at most, one line of human answer back as the tool result —
+the model's single sanctioned mid-run question channel, whose
+schema description carries the maintainer discipline verbatim
+(genuine architectural ambiguity or destructive trade-offs only;
+clear tasks act immediately; before editing 3+ files, task_state
+first) beside the failure contract: no human reachable, choose
+the safest reasonable course and state the assumption; every mode
+answers through steering_read_interactive_line, so the interactive
+terminal, the piped one-shot's /dev/tty, and the TUI backend share
+one `[answer]: ` prompt, a missing terminal is a soft tool-result
+refusal the run survives — deliberately not the approval loop's -1
+abort — and an empty line comes back as an explicit no-information
+sentinel; subagents and --no-ask runs never see the tool, and the
+schema entry, the two addenda (the general channel notice and the
+one-shot reconciliation), and the /ask toggle all ride that same
+gate, the toggle locked off under --no-ask; the addenda attach as
+extra pinned system messages in conversation_reset, which fills the
+window one round sooner — two fold tests updated to match; pinned
+by thirteen new tests across test_tools.py and test_tui.py:
+registration with both guidance shapes, the no-terminal refusal,
+the --no-ask and subagent refusals naming the gate, the oversize
+question, three real-pty round trips (an answer, an empty line, a
+decline), the /ask toggling both ways, the lock under --no-ask, and
+two tmux TUI legs for the input-pane round trip and the locked
+flag forwarding).
+
 ## Tier 2 — bigger bets
 
 Shipped (2026-11-23), all three, in the proposed build order:

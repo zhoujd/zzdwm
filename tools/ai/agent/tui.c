@@ -127,6 +127,9 @@ static int full_access;
 /* --quiet, forwarded verbatim: the backend owns the fold, and hiding
    command output means the same thing here as in the plain terminal. */
 static int quiet_flag;
+/* --no-ask, forwarded verbatim like --quiet: the backend owns the
+   ask_user tool and the /ask toggle, and this flag locks it off. */
+static int no_ask_flag;
 static const char *workspace_directory;
 static const char *model_override;
 static const char *timeout_override;
@@ -271,6 +274,7 @@ usage (FILE *stream)
                    "-C, --cwd <dir>      set the workspace directory\n"
                    "--full-access        run commands without approval\n"
                    "--quiet              fold AI command output (same as /quiet)\n"
+                   "--no-ask             lock the ask_user tool off for this run\n"
                    "-S, --session <name> save under ~/.ai/projects/<workspace>/<name>.jsonl\n"
                    "--continue           resume the newest saved session, or -S <name>'s\n"
                    "--resume <file>      resume a specific session file\n"
@@ -375,6 +379,8 @@ parse_arguments (int argc, char **argv)
         full_access = 1;
       else if (strcmp (argv[index], "--quiet") == 0)
         quiet_flag = 1;
+      else if (strcmp (argv[index], "--no-ask") == 0)
+        no_ask_flag = 1;
       else if (strcmp (argv[index], "-S") == 0 || strcmp (argv[index], "--session") == 0)
         {
           if (++index >= argc || argv[index][0] == 0)
@@ -1084,10 +1090,11 @@ erase_partial_line (void)
   discard_partial_line ();
 }
 
-/* Decision prompts ask a human, so their lines complete within a read
-   or two and the finished line becomes a hint in the thoughts pane.
-   A live fragment of one would flash raw prompt text into the content
-   pane the marker before it selected; hold these partials back. */
+/* Decision and question prompts ask a human, so their lines complete
+   within a read or two and the finished line becomes a hint in the
+   thoughts pane. A live fragment of one would flash raw prompt text
+   into the content pane the marker before it selected; hold these
+   partials back. */
 static int
 partial_is_prompt (const char *text)
 {
@@ -1101,6 +1108,7 @@ partial_is_prompt (const char *text)
     "[a]llow, [s]teer without stopping, [n]o, [f]orce, [q]uit: ",
     "[edited command]: ",
     "[s]teer before next AI request, Enter to continue, q quit: ",
+    "[answer]: ",
   };
   size_t length = strlen (text);
   size_t index;
@@ -1138,7 +1146,8 @@ is_agent_prompt (const char *line)
          || strcmp (line, "[a]llow, [s]teer without applying, [n]o, [f]orce, [q]uit: ") == 0
          || strcmp (line, "[a]llow, [s]teer without stopping, [n]o, [f]orce, [q]uit: ") == 0
          || strcmp (line, "[edited command]: ") == 0
-         || strcmp (line, "[s]teer before next AI request, Enter to continue, q quit: ") == 0;
+         || strcmp (line, "[s]teer before next AI request, Enter to continue, q quit: ") == 0
+         || strcmp (line, "[answer]: ") == 0;
 }
 
 static const char *
@@ -1154,6 +1163,8 @@ agent_prompt_hint (const char *line)
     return "Edited command: enter the replacement command";
   if (strcmp (line, "[s]teer before next AI request, Enter to continue, q quit: ") == 0)
     return "Next request: s steer, Enter continue, q quit (after command output)";
+  if (strcmp (line, "[answer]: ") == 0)
+    return "Question: type your answer for the model, Enter to send";
   if (strcmp (line, "[live steering active]: type one line per direction") == 0)
     return "Live steering: type one line per direction";
   if (strcmp (line, "Multiline input ends with an empty line. /help shows commands.") == 0)
@@ -1246,6 +1257,7 @@ display_agent_line (const char *line)
            || strncmp (line, "[steer]", 7) == 0 || strncmp (line, "[s]teer", 7) == 0
            || strncmp (line, "[force mode", 11) == 0 || strncmp (line, "[quiet mode", 11) == 0
            || strncmp (line, "[trust", 6) == 0 || strncmp (line, "[context", 8) == 0
+           || strncmp (line, "[AI asks]", 9) == 0 || strncmp (line, "[ask", 4) == 0
            || strncmp (line, "[memory]", 8) == 0)
     {
       output_mode = PANE_THOUGHTS;
@@ -1531,7 +1543,7 @@ start_agent (const char *agent_path, int *agent_stdin, int *agent_stdout)
   if (child == 0)
     {
       int index;
-      char *arguments[18 + 2 * MAX_ATTACHMENTS + 2 * MAX_LISP_LOADS];
+      char *arguments[19 + 2 * MAX_ATTACHMENTS + 2 * MAX_LISP_LOADS];
       int count = 0;
 
       dup2 (input_fds[0], STDIN_FILENO);
@@ -1552,6 +1564,8 @@ start_agent (const char *agent_path, int *agent_stdin, int *agent_stdout)
         arguments[count++] = "--full-access";
       if (quiet_flag)
         arguments[count++] = "--quiet";
+      if (no_ask_flag)
+        arguments[count++] = "--no-ask";
       if (requested_session_name[0] != 0)
         {
           arguments[count++] = "-S";
@@ -1612,7 +1626,8 @@ handle_agent_prompt (const char *line)
            || strcmp (line, "[a]llow, [s]teer without applying, [n]o, [f]orce, [q]uit: ") == 0
            || strcmp (line, "[a]llow, [s]teer without stopping, [n]o, [f]orce, [q]uit: ") == 0
            || strcmp (line, "[edited command]: ") == 0
-           || strcmp (line, "[s]teer before next AI request, Enter to continue, q quit: ") == 0)
+           || strcmp (line, "[s]teer before next AI request, Enter to continue, q quit: ") == 0
+           || strcmp (line, "[answer]: ") == 0)
     multiline = 0;
   else
     return;
@@ -1622,7 +1637,8 @@ handle_agent_prompt (const char *line)
 /* Drain one chunk of agent output. Complete lines go through
    display_agent_line; the trailing partial line is painted into its pane as
    it grows, so streamed response text appears mid-line instead of waiting
-   for the newline — except decision prompts, whose fragments never paint. */
+   for the newline — except decision and question prompts, whose fragments
+   never paint. */
 static void
 read_agent_output (int agent_stdout, int *agent_exited)
 {

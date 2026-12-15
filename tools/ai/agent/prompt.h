@@ -12,9 +12,13 @@
    those live in ai.c's argument store. */
 
 /* The system prompt and the one-shot addendum, seeded as the conversation's
-   opening system messages. */
+   opening system messages. The ask addenda are separate strings so the
+   caller concatenates them onto the base prompts only when ask_user is
+   registered: no prompt sentence names a tool the run does not carry. */
 const char *prompt_system (void);
 const char *prompt_one_shot (void);
+const char *prompt_ask_addendum (void);
+const char *prompt_one_shot_ask_addendum (void);
 
 /* Build the first user message into `buffer`. Each entry of `paths`
    (count of them) is wrapped as a <file> block ahead of the prompt; the

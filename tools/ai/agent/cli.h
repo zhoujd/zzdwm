@@ -40,6 +40,7 @@ int cli_timeout_override (void);
 int cli_no_shell (void);
 int cli_no_lisp_tools (void);
 int cli_no_vcs (void);
+int cli_no_ask (void);
 int cli_quiet (void);
 int cli_session_continue (void);
 const char *cli_session_resume_path (void);

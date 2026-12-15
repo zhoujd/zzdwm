@@ -91,6 +91,11 @@ toolcall_append_call_arguments (Buffer *buffer, const ToolCall *call)
           key = "patch";
           value = call->patch;
         }
+      else if (call->kind == TOOL_ASK_USER)
+        {
+          key = "question";
+          value = call->question;
+        }
       else
         {
           key = "command";
@@ -145,6 +150,8 @@ classify_tool_call (ToolCall *call)
     call->kind = TOOL_TASK;
   else if (strcmp (call->name, "memory") == 0)
     call->kind = TOOL_MEMORY;
+  else if (strcmp (call->name, "ask_user") == 0)
+    call->kind = TOOL_ASK_USER;
   else if (lisp_tool_exists (call->name))
     call->kind = TOOL_LISP;
   else
@@ -289,6 +296,24 @@ parse_task_arguments (ToolCall *call, cJSON *argument_object)
   return 0;
 }
 
+/* ask_user carries a single question, bounded by MAX_ASK_QUESTION; one
+   that will not fit is uncarryable, so this reports it rather than
+   truncating. */
+static int
+parse_ask_arguments (ToolCall *call, cJSON *argument_object)
+{
+  const cJSON *question = cJSON_GetObjectItemCaseSensitive (argument_object, "question");
+
+  if (copy_json_string (question, call->question, sizeof (call->question)) < 0)
+    {
+      cJSON_Delete (argument_object);
+      return -1;
+    }
+  cJSON_Delete (argument_object);
+  call->valid = call->question[0] != 0;
+  return 0;
+}
+
 /* The terminal and job-start tools, and any unrecognized tool, all
    carry a single command string. */
 static int
@@ -384,5 +409,7 @@ toolcall_parse (const cJSON *tool_call, ToolCall *call)
     return parse_job_arguments (call, argument_object);
   if (call->kind == TOOL_TASK)
     return parse_task_arguments (call, argument_object);
+  if (call->kind == TOOL_ASK_USER)
+    return parse_ask_arguments (call, argument_object);
   return parse_command_arguments (call, argument_object);
 }

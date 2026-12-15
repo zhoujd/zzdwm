@@ -72,6 +72,13 @@ static int landlock_enabled = 1;
    task tool is not registered and transcripts stay off, so delegation
    never nests and never writes a second session file. */
 static int subagent_depth;
+/* The human-in-the-loop gate. Two independent switches consult it at
+   schema assembly and prompt attachment: --no-ask, the startup escape
+   hatch (the answer read has no timeout by design, so a tty-attached
+   unattended run needs one), and /ask, the live toggle. The model never
+   sees the tool or a prompt sentence naming it unless a human is
+   actually reachable on the channel. */
+static int ask_user_enabled = 1;
 
 static struct termios original_terminal;
 static int terminal_state_saved;
@@ -318,6 +325,13 @@ conversation_reset (void)
       /* One-shot runs and the task-tool children they spawn learn the mode
          here; interactive conversations never do. */
       || (one_shot && msg_add_text ("system", prompt_one_shot (), 1) < 0)
+      /* The ask_user addendum rides tool presence: no prompt sentence may
+         name a tool the run does not carry, so --no-ask, /ask off, and
+         every subagent strip it along with the schema entry. */
+      || (!cli_no_ask () && !subagent_depth && ask_user_enabled
+          && msg_add_text ("system", prompt_ask_addendum (), 1) < 0)
+      || (one_shot && !cli_no_ask () && !subagent_depth && ask_user_enabled
+          && msg_add_text ("system", prompt_one_shot_ask_addendum (), 1) < 0)
       || add_skills_message () < 0
       || add_memory_message () < 0)
     {
@@ -642,6 +656,32 @@ build_request (char *request, size_t capacity, size_t *length)
                                         "\"required\":[\"prompt\"]}}}")
       < 0)
     return -1;
+  /* The human-in-the-loop tool, gated like task: subagents never carry
+     it (the brief they were delegated is their only question channel),
+     and a --no-ask run or an /ask-off session drops it, so the model
+     never plans around a channel nobody answers. */
+  if (!subagent_depth && ask_user_enabled && !cli_no_ask ()
+      && buffer_append_string (&buffer, ",{\"type\":\"function\",\"function\":{"
+                                        "\"name\":\"ask_user\",\"description\":"
+                                        "\"Ask the human user one specific question mid-run, when "
+                                        "blocked on information only the user has. Only call "
+                                        "ask_user when a request has genuine architectural "
+                                        "ambiguity or destructive trade-offs. For clear tasks, "
+                                        "act immediately. Before editing 3+ files, populate "
+                                        "task_state with dependency-ordered steps and put target "
+                                        "files/functions in notes. The answer arrives as the "
+                                        "tool result and the run continues. When the tool "
+                                        "reports no human is reachable, choose the safest "
+                                        "reasonable course and state the assumption. One "
+                                        "question per call, at most 2048 bytes; never bundle "
+                                        "several.\","
+                                        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+                                        "\"question\":{\"type\":\"string\",\"description\":"
+                                        "\"One specific question, at most 2048 bytes.\"}},"
+                                        "\"required\":[\"question\"]}}}")
+      < 0)
+    return -1;
+
   /* Plugin tools ride the same array: one function entry per registered
      Lisp tool, with its description and its declared parameters as plain
      string properties. --no-lisp-tools strips them for runs that want
@@ -1551,6 +1591,51 @@ handle_memory (ToolCall *call, const char *scope_root, char *steer)
   return 0;
 }
 
+/* The sanctioned mid-run question channel. The question prints with the
+   label every tool gets, and the answer arrives through the interactive
+   reader the approval prompts share — a terminal, the TUI's stdin pipe,
+   or /dev/tty behind a supervised one-shot — then rides back as the
+   tool result so the round continues with the missing information. The
+   read blocks without a timeout by design: the human is the brake, and
+   a run that wants no questions starts --no-ask. Nobody reachable fails
+   soft — a question no one can answer must not kill the run the way a
+   refused approval aborts it — and a subagent or an ask-disabled run
+   gets a refusal, since neither has a human on this channel. */
+static int
+handle_ask_user (ToolCall *call, const char *scope_root, char *steer)
+{
+  char answer[MAX_COMMAND];
+
+  (void) scope_root;
+  (void) steer;
+  print_labeled_data ("\n[AI asks]: ", call->question);
+  if (subagent_depth || !ask_user_enabled || cli_no_ask ())
+    {
+      if (toolcall_append_result (call,
+                                  "Error: no human is reachable on this channel (ask_user is "
+                                  "disabled for this run, or this is a subagent). Proceed with "
+                                  "your best judgment and report what you could not determine "
+                                  "in your final answer.") < 0)
+        return -1;
+      return 0;
+    }
+  if (steering_read_interactive_line ("[answer]: ", answer, sizeof (answer)) < 0)
+    {
+      if (toolcall_append_result (call,
+                                  "Error: no human is reachable: no terminal is attached to "
+                                  "this run. Proceed with your best judgment and report what "
+                                  "you could not determine.") < 0)
+        return -1;
+      return 0;
+    }
+  if (answer[0] == 0)
+    strcpy (answer, "(The human submitted an empty answer and provided no information.)");
+  print_formatted ("[ask] %s\n", answer);
+  if (toolcall_append_result (call, answer) < 0)
+    return -1;
+  return 0;
+}
+
 static const struct
 {
   ToolKind kind;
@@ -1568,6 +1653,7 @@ static const struct
   {TOOL_TASK, handle_task},
   {TOOL_LISP, handle_lisp_tool},
   {TOOL_MEMORY, handle_memory},
+  {TOOL_ASK_USER, handle_ask_user},
 };
 
 static int
@@ -1630,8 +1716,8 @@ process_tool_calls (ToolCall *calls, size_t call_count)
         {
           if (toolcall_append_result (call,
                                       "Error: unsupported tool; use run_terminal_command, read_file, list_dir, "
-                                      "apply_patch, task_state, task, start_job, job_status, stop_job, or a "
-                                      "plugin tool.")
+                                      "apply_patch, task_state, task, start_job, job_status, stop_job, "
+                                      "ask_user, or a plugin tool.")
               < 0)
             return -1;
         }
@@ -2110,6 +2196,11 @@ setup_terminal (void)
      pane feed keeps streaming, it just carries fold markers instead of
      the output bytes. */
   print_set_quiet (cli_quiet ());
+  /* --no-ask arms the same way: parsed before setup_terminal runs, it
+     decides the starting state of the question channel for every mode
+     (interactive, one-shot, TUI backend, subagent), and /ask owns the
+     transitions after that. */
+  ask_user_enabled = !cli_no_ask ();
   /* A previously run program can leave the terminal with the DEC graphics
      charset selected, and this run's own output would render as line
      drawing. Restore the default state before the first byte: G0 back to
@@ -2425,6 +2516,27 @@ ai_main (int argc, char **argv)
                                           : "[quiet mode is now OFF; command output streams in full]\n");
           continue;
         }
+      if (!one_shot && strcmp (prompt, "/ask") == 0)
+        {
+          /* The live half of --no-ask: the request builder consults the
+             gate at schema assembly, so the next round carries (or drops)
+             the tool and the model only ever plans around a channel that
+             answers. --no-ask stays the hard off switch for the run —
+             the answer read blocks with no timeout, so a start that asked
+             for no questions cannot re-arm itself from the prompt — while
+             /ask owns every other transition, re-enabling being the
+             useful direction: the default is on. */
+          if (cli_no_ask ())
+            print_formatted ("[ask mode is locked OFF by --no-ask for this run]\n");
+          else
+            {
+              ask_user_enabled = !ask_user_enabled;
+              print_formatted (ask_user_enabled
+                                 ? "[ask mode is now ON; the model may ask you questions]\n"
+                                 : "[ask mode is now OFF; the model no longer has the ask_user tool]\n");
+            }
+          continue;
+        }
       if (!one_shot && strcmp (prompt, "/refresh") == 0)
         {
           /* The tty startup heal, on demand: a program run after this one
@@ -2554,6 +2666,7 @@ ai_main (int argc, char **argv)
                            "/force          no need allow\n"
                            "/untrust [word] remove trusted command words\n"
                            "/quiet          hide command output, keep lines and statuses\n"
+                           "/ask            toggle whether the model may ask you questions\n"
                            "/refresh        restore terminal charset\n"
                            "/model <name>   switch model\n"
                            "/skills         list skills\n"

@@ -192,13 +192,13 @@ class LispPluginTests(unittest.TestCase):
                 '  (ai-print (concat "model says: "\n'
                 '                     (ai-complete "Reply with exactly: PONG"))))\n'
                 "\n"
-                '(ai-define-command "ask" "one-shot completion"'
+                '(ai-define-command "ask-model" "one-shot completion"'
                 " #'ask-model)\n"
             ),
         })
         result, endpoint = self.run_agent(
             [text_response("PONG")],
-            "/ask\n\n/exit\n\n",
+            "/ask-model\n\n/exit\n\n",
             cwd=workspace,
         )
         self.assertIn("model says: PONG", result.stdout)
@@ -439,15 +439,17 @@ class LispPluginTests(unittest.TestCase):
         self.assertEqual(len(reads), 1)
 
     def test_lisp_tool_arg_is_nil_outside_a_tool_handler(self):
+        # The command name avoids "ask": that slash command is now the
+        # built-in ask_user toggle, which wins over plugin commands.
         workspace = self.make_workspace({
-            ".agents/lisp/ask.l": (
-                '(defun ask () (ai-print (or (ai-tool-arg "q") "no-arg")))\n'
-                '(ai-define-command "ask" "print the tool arg or a fallback" #\'ask)\n'
+            ".agents/lisp/argcheck.l": (
+                '(defun argcheck () (ai-print (or (ai-tool-arg "q") "no-arg")))\n'
+                '(ai-define-command "argcheck" "print the tool arg or a fallback" #\'argcheck)\n'
             ),
         })
         result, endpoint = self.run_agent(
             [],
-            "/ask\n\n/exit\n\n",
+            "/argcheck\n\n/exit\n\n",
             cwd=workspace,
         )
         self.assertIn("no-arg", result.stdout)

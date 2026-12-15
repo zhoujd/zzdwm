@@ -30,9 +30,10 @@
 #define TOOL_OUTPUT_SIZE (64 * 1024)
 
 /* One tool call as the model issued it: identity, the parsed fields the
-   dispatcher fills in (command, task_state arguments, path, patch,
-   ranges, job id), the resolved kind, and the support/validity flags the
-   process loop checks before executing anything. */
+   dispatcher fills in (command, task_state arguments, the ask_user
+   question, path, patch, ranges, job id), the resolved kind, and the
+   support/validity flags the process loop checks before executing
+   anything. */
 typedef enum
 {
   TOOL_UNKNOWN,
@@ -47,6 +48,7 @@ typedef enum
   TOOL_TASK,
   TOOL_LISP,
   TOOL_MEMORY,
+  TOOL_ASK_USER,
 } ToolKind;
 
 typedef struct
@@ -55,6 +57,7 @@ typedef struct
   char name[MAX_NAME];
   char command[MAX_COMMAND];
   char task_args[MAX_TASK_ARGS];
+  char question[MAX_ASK_QUESTION];
   char path[PATH_MAX];
   char patch[MAX_PATCH];
   char tool_args[MAX_TOOL_ARGS];
