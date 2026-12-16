@@ -714,11 +714,13 @@ class LispPluginTests(unittest.TestCase):
             cwd=workspace,
         )
         # dotimes expands into let; removing the shadowing let macro must
-        # not break it.
-        self.assertIn("i0", result.stdout)
-        self.assertIn("i1", result.stdout)
-        self.assertIn("i2", result.stdout)
-        self.assertNotIn("i3", result.stdout)
+        # not break it.  The assertions match whole lines because the
+        # banner names the scratch workspace path, and a random tempfile
+        # segment can contain the bare "i3".
+        self.assertIn("\ni0\n", result.stdout)
+        self.assertIn("\ni1\n", result.stdout)
+        self.assertIn("\ni2\n", result.stdout)
+        self.assertNotIn("\ni3\n", result.stdout)
 
     def test_json_read_assoc_round_trip(self):
         # ai-json prints the mapping, read parses it back, assoc picks
