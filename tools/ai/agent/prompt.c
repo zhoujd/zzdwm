@@ -29,13 +29,19 @@
   "# Files & Patching\n"                                                       \
   "- Never use cat, head, tail, sed, awk, or echo to read or edit workspace "  \
   "files.\n"                                                                   \
-  "- Use read_file (always read before patching; use offset/limit instead "    \
-  "of sed -n or head) and list_dir.\n"                                         \
-  "- Use search_replace with workspace-relative paths and unique exact "       \
-  "<<<<<<< SEARCH / ======= / >>>>>>> REPLACE blocks (never '*** Begin "       \
-  "Patch' or unified diffs).\n"                                                \
-  "- If search_replace fails to match, re-read the target region with "        \
-  "read_file rather than guessing.\n"                                          \
+  "- Use read_file (with offset/limit instead of sed -n or head; check the "   \
+  "returned line range in case output truncated) and list_dir.\n"              \
+  "- Re-read rather than guess: read all target regions immediately before "   \
+  "each search_replace patch (never chain patches to a modified file without " \
+  "re-reading) and read headers/callees to verify exact signatures.\n"         \
+  "- Group hunks by file in one search_replace call as unique, "               \
+  "non-overlapping <<<<<<< SEARCH / ======= / >>>>>>> REPLACE blocks under "   \
+  "each workspace-relative path (empty SEARCH creates a new file; never "      \
+  "'*** Begin Patch' or unified diffs).\n"                                     \
+  "- Strip only the '<lineno>\\t' prefix from read_file lines and copy "       \
+  "SEARCH blocks verbatim (preserving leading tabs/spaces); on failure, "      \
+  "re-read the rolled-back file and resend all of its hunks (do not resend "   \
+  "already-persisted files).\n"                                                \
   "- Make the smallest coherent patch for requested changes only -- no "       \
   "unrequested refactoring; build before writing tests or docs.\n\n"           \
                                                                                \
@@ -55,9 +61,8 @@
                                                                                \
   "# State, Safety & Output\n"                                                 \
   "- For 4+ step tasks, call task_state with your first read/patch and "       \
-  "store working details (insertion points, hunk shapes, test matrix) in "     \
-  "notes so they survive context pruning; skip task_state for small "          \
-  "changes.\n"                                                                 \
+  "store working details (target files, line ranges, test matrix) in "         \
+  "notes so they survive context pruning; always re-read before patching.\n"   \
   "- Stop and ask before using sudo, modifying /etc, /usr, or /var, "          \
   "restarting services, or taking destructive, ambiguous, or out-of-scope "    \
   "actions.\n"                                                                 \
@@ -76,6 +81,32 @@
   "necessary tool calls immediately, and carry the task to completion.\n"      \
   "- Briefly state your assumptions only in the final response."
 
+/* The ask affordance rides strings of its own rather than living in the
+   base prompts above: those stay mechanism-neutral, so no sentence ever
+   names a tool the run does not carry. ai.c appends these as extra
+   system messages only when this run actually registers ask_user, so
+   --no-ask, /ask off, and subagent children never see them. */
+#define ASK_ADDENDUM                                                           \
+  "# Questions\n"                                                              \
+  "- Mid-run questions have one sanctioned channel: the ask_user tool.\n"      \
+  "- Call ask_user only when a request has genuine architectural ambiguity "   \
+  "or destructive trade-offs; for clear tasks, act immediately.\n"             \
+  "- When ask_user reports no human is reachable or the human declines to "    \
+  "answer, choose the safest reasonable course and state the assumption.\n"    \
+  "- Ending the final response with a question stays forbidden: ask_user is "  \
+  "for mid-run blockers, not for deferring the conclusion."
+
+/* One-shot runs reconcile the tool with their own carry-to-completion
+   rule instead of overriding it: the question path is a mid-run
+   exception, never a way to park the run. */
+#define ONE_SHOT_ASK_ADDENDUM                                                  \
+  "# Questions\n"                                                              \
+  "- This one-shot run still carries to completion, and ask_user is the "      \
+  "one sanctioned mid-run question channel.\n"                                 \
+  "- A genuine blocker may ask the human via ask_user; when no human is "      \
+  "reachable or the answer is declined, pick the safest reasonable course, "   \
+  "state the assumption, and run to the end."
+
 const char *
 prompt_system (void)
 {
@@ -87,29 +118,6 @@ prompt_one_shot (void)
 {
   return ONE_SHOT_PROMPT;
 }
-
-/* The ask affordance rides strings of its own rather than living in the
-   base prompts above: those stay mechanism-neutral, so no sentence ever
-   names a tool the run does not carry. ai.c appends these as extra
-   system messages only when this run actually registers ask_user, so
-   --no-ask, /ask off, and subagent children never see them. */
-#define ASK_ADDENDUM \
-  "Mid-run questions have one sanctioned channel: the ask_user tool. Call it " \
-  "only when a request has genuine architectural ambiguity or destructive " \
-  "trade-offs; for clear tasks, act immediately. When the tool reports no " \
-  "human is reachable or the human declines to answer, choose the safest " \
-  "reasonable course and state the assumption. Ending the final response " \
-  "with a question stays forbidden: ask_user is for mid-run blockers, not " \
-  "for deferring the conclusion."
-
-/* One-shot runs reconcile the tool with their own carry-to-completion
-   rule instead of overriding it: the question path is a mid-run
-   exception, never a way to park the run. */
-#define ONE_SHOT_ASK_ADDENDUM \
-  "This one-shot run still carries to completion, and ask_user is the one " \
-  "sanctioned mid-run question channel: a genuine blocker may ask the human, " \
-  "and when no human is reachable or the answer is declined, pick the " \
-  "safest reasonable course, state the assumption, and run to the end."
 
 const char *
 prompt_ask_addendum (void)
