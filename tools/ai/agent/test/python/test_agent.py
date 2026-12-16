@@ -735,7 +735,7 @@ class AgentTests(AgentHarness):
         )
         result, endpoint = self.run_agent(
             [
-                named_tool_response("apply_patch", {"patch": patch}),
+                named_tool_response("search_replace", {"patch": patch}),
                 text_response("answer-01"),
                 text_response("answer-02"),
                 text_response("folded patch state"),
@@ -2233,7 +2233,7 @@ class AgentTests(AgentHarness):
                             "id": "call-oversize",
                             "type": "function",
                             "function": {
-                                "name": "apply_patch",
+                                "name": "search_replace",
                                 "arguments": oversized[0:30000],
                             },
                         },
@@ -2257,10 +2257,10 @@ class AgentTests(AgentHarness):
         self.assertIn("[AI requests command]: echo hi", result.stdout)
         self.assertIn("hi", result.stdout)
         self.assertIn(
-            "Error: the apply_patch call exceeded the 82944 byte "
+            "Error: the search_replace call exceeded the 82944 byte "
             "streamed-argument limit and its arguments were discarded, "
             "so nothing ran. Land the change as smaller patches, one file "
-            "per apply_patch call, and read only the range you need.",
+            "per search_replace call, and read only the range you need.",
             result.stdout,
         )
         self.assertIn("done", result.stdout)

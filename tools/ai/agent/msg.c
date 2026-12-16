@@ -65,7 +65,7 @@ typedef struct
   char command[MAX_LEDGER_CMD];
 } ReadEntry;
 
-/* One entry of the patch worklog: the path an apply_patch touched, how
+/* One entry of the patch worklog: the path a search_replace call touched, how
    many hunks landed, and the first hunk's opening change line, so a
    post-fold round knows its own edits without the diff compaction just
    folded away. */

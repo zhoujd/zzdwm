@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* Built-in file tools: read_file, list_dir, and apply_patch. They take
+/* Built-in file tools: read_file, list_dir, and search_replace. They take
    validated paths instead of shell lines, so workspace enforcement is
    containment (tool_confine_path) rather than lexical scanning of
    command text — variable expansion, command substitution, and encoded

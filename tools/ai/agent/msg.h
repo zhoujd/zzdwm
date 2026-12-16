@@ -88,7 +88,7 @@ void msg_note_read (const char *path, long offset, long limit, int is_dir);
    `path`; `command` is the command segment that named it, truncated to
    fit the entry. Same ledger, same pinning, never the output. */
 void msg_note_cmd_read (const char *path, const char *command);
-/* One successfully applied apply_patch call: the touched path (a ", "-
+/* One successfully applied search_replace call: the touched path (a ", "-
    joined list for multi-file patches), the hunk count, and the first
    hunk's opening change line for quick recognition. Same ledger, caps,
    and request pinning as reads — the diff itself is never stored. */

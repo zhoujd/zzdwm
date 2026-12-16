@@ -618,7 +618,7 @@ class SteeringTests(AgentHarness):
             ">>>>>>> REPLACE\n"
         )
         result, endpoint = self.run_agent(
-            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            [named_tool_response("search_replace", {"patch": patch}), text_response("done")],
             "diagnose\n\na\n\n\n/exit\n\n",
             workspace=workspace,
         )

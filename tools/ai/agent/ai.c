@@ -54,7 +54,7 @@ static char attachment_storage[MAX_ATTACHMENTS][MAX_PATH];
 static int attachment_count;
 static int max_tool_rounds = DEFAULT_TOOL_ROUNDS;
 static int wrapup_rounds = DEFAULT_WRAPUP_ROUNDS;
-/* Successful apply_patch calls this conversation. The wrap-up notice
+/* Successful search_replace calls this conversation. The wrap-up notice
    reads it to name a reading-only stall: rounds spent collecting with
    nothing landed yet. */
 static int patches_applied;
@@ -511,7 +511,7 @@ build_request (char *request, size_t capacity, size_t *length)
                                      "\"Directory path relative to the workspace, or absolute inside it.\"}},"
                                      "\"required\":[\"path\"]}}},"
                                      "{\"type\":\"function\",\"function\":{"
-                                     "\"name\":\"apply_patch\",\"description\":"
+                                     "\"name\":\"search_replace\",\"description\":"
                                      "\"Edit files with whole-line SEARCH/REPLACE hunks, for example:\\n"
                                      "notes.txt\\n"
                                      "<<<<<<< SEARCH\\n"
@@ -579,7 +579,7 @@ build_request (char *request, size_t capacity, size_t *length)
                                         "\"Execute one shell command on the user's host and return bounded live "
                                         "output. Do not use cat, head, tail, sed, awk, or echo to read or write "
                                         "files in the workspace - use read_file (its offset and limit cover line "
-                                        "ranges) and apply_patch instead; head, tail, awk, or sed in a pipe "
+                                        "ranges) and search_replace instead; head, tail, awk, or sed in a pipe "
                                         "to bound or reshape another command's output, and reading paths "
                                         "outside the workspace such as job logs, stay here. Prefer rg and fd "
                                         "over grep and find.\","
@@ -1481,7 +1481,7 @@ handle_terminal (ToolCall *call, const char *scope_root, char *steer)
     {
       if (toolcall_append_result (call,
                               "Error: the terminal tool is disabled by --no-shell; use read_file, list_dir, "
-                              "apply_patch, or task_state.")
+                              "search_replace, or task_state.")
           < 0)
         return -1;
       return 0;
@@ -1699,7 +1699,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
           snprintf (message, sizeof (message),
                     "Error: the %s call exceeded the %d byte streamed-argument limit and its arguments "
                     "were discarded, so nothing ran. Land the change as smaller patches, one file per "
-                    "apply_patch call, and read only the range you need.",
+                    "search_replace call, and read only the range you need.",
                     call->name, (int) MAX_STREAM_ARGUMENTS);
           print_formatted ("%s\n", message);
           if (toolcall_append_result (call, message) < 0)
@@ -1716,7 +1716,7 @@ process_tool_calls (ToolCall *calls, size_t call_count)
         {
           if (toolcall_append_result (call,
                                       "Error: unsupported tool; use run_terminal_command, read_file, list_dir, "
-                                      "apply_patch, task_state, task, start_job, job_status, stop_job, "
+                                      "search_replace, task_state, task, start_job, job_status, stop_job, "
                                       "ask_user, or a plugin tool.")
               < 0)
             return -1;

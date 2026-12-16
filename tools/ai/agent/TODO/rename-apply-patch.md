@@ -1,9 +1,22 @@
 # Rename apply_patch to search_replace
 
-Status: open — design settled 2026-12-15, anchors refreshed against
-the post-ask-user tree (7b693d2). Rename the wire name of the patch
-tool to `search_replace`, keep `apply_patch` as a classifier alias so
-old transcripts resume clean. The current name is OpenAI's
+Status: done — implemented 2026-12-16, full suite green (434 tests
+across nine files). The wire name is `search_replace` everywhere the
+model reads it: the schema entry (ai.c:514), the run_terminal_command
+pointer (ai.c:582), the --no-shell refusal (ai.c:1484), the streamed-
+argument recovery (ai.c:1702), the unsupported-tool list (ai.c:1719),
+and the three prompt bullets (prompt.c:22, 34, 37). `apply_patch`
+stays as a classifier alias (toolcall.c:141-147) so a resumed
+transcript replaying old patch calls executes them normally; lisp.c's
+builtin-name guard lists both names because classify claims both.
+The alias leg is pinned by test_tools.py's alias test and
+test_session.py's worklog test (which writes its session under the
+old name on purpose); the schema pin asserts the default-flags tools
+array carries `search_replace` and never `apply_patch`. README and
+the supervisor skill's pacing metric name the new tool. Design and
+rationale below are as settled 2026-12-15 against the post-ask-user
+tree (7b693d2); the incident stands as the reason the rename was
+worth its churn: the current name is OpenAI's
 Codex/SWE-bench tool name: the weights fire the `*** Begin Patch`
 prior on every fresh run's first patch attempt, beating both the
 schema's worked example and the prompt bullet that forbids the

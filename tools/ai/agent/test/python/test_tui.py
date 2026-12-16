@@ -1967,7 +1967,7 @@ class TuiTests(AgentHarness):
             )
             endpoint = Endpoint(
                 [
-                    named_tool_response("apply_patch", {"patch": patch}),
+                    named_tool_response("search_replace", {"patch": patch}),
                     text_response("done"),
                 ]
             )

@@ -411,8 +411,8 @@ class JobTests(AgentHarness):
         )
         result, endpoint = self.run_agent(
             [
-                named_tool_response("apply_patch", {"patch": change}),
-                named_tool_response("apply_patch", {"patch": confirm}),
+                named_tool_response("search_replace", {"patch": change}),
+                named_tool_response("search_replace", {"patch": confirm}),
                 text_response("done"),
             ],
             "diagnose\n\n/exit\n\n",
@@ -557,7 +557,7 @@ class JobTests(AgentHarness):
         self.assertNotIn("start_job", tool_names)
         self.assertNotIn("stop_job", tool_names)
         self.assertIn("read_file", tool_names)
-        self.assertIn("apply_patch", tool_names)
+        self.assertIn("search_replace", tool_names)
         self.assertIn("task_state", tool_names)
         tool_reply = self.tool_replies(endpoint, 1)[-1]
         self.assertIn("disabled by --no-shell", tool_reply["content"])

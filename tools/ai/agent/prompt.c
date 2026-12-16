@@ -19,7 +19,7 @@
   "# Workflow\n"                                                               \
   "- Invoke tools immediately without narrating them first.\n"                 \
   "- Batch parallel read_file or list_dir calls in 1-2 rounds, then "          \
-  "apply_patch as soon as you have context for the first coherent change.\n"   \
+  "search_replace as soon as you have context for the first coherent change.\n"\
   "- When target files are unknown, run one fast rg or fd search alongside "   \
   "list_dir on turn one; always prefer rg and fd over grep and find.\n"        \
   "- Do not over-read unrelated files or stall in analysis.\n"                 \
@@ -31,10 +31,10 @@
   "files.\n"                                                                   \
   "- Use read_file (always read before patching; use offset/limit instead "    \
   "of sed -n or head) and list_dir.\n"                                         \
-  "- Use apply_patch with workspace-relative paths and unique exact "          \
+  "- Use search_replace with workspace-relative paths and unique exact "       \
   "<<<<<<< SEARCH / ======= / >>>>>>> REPLACE blocks (never '*** Begin "       \
   "Patch' or unified diffs).\n"                                                \
-  "- If apply_patch fails to match, re-read the target region with "           \
+  "- If search_replace fails to match, re-read the target region with "        \
   "read_file rather than guessing.\n"                                          \
   "- Make the smallest coherent patch for requested changes only -- no "       \
   "unrequested refactoring; build before writing tests or docs.\n\n"           \

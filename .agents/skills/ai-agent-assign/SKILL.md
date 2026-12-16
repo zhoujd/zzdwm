@@ -87,7 +87,8 @@ work is already in the tree to build on, not to re-verify.
   quiet while its suite runs — no builds, no extra tmux (the TUI
   deadline tests flake under load).
 - Pacing metrics from the transcript: count assistant `tool_calls` and
-  find the first `apply_patch` index. Healthy is the first patch within
+  find the first patch call index (`search_replace`; `apply_patch` in
+  transcripts predating the rename). Healthy is the first patch within
   ~10 tool calls and small sequenced diffs; pathology is dozens of
   read-only calls before any patch. Compaction rewrites the transcript
   with pinned reads at the head — metrics are per active window.

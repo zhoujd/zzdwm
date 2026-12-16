@@ -1,4 +1,4 @@
-"""Tool tests: read_file/list_dir/apply_patch, patch format and
+"""Tool tests: read_file/list_dir/search_replace, patch format and
 atomicity, workspace confinement (landlock), tool-args recovery.
 Split from test/test_agent.py."""
 # SPDX-License-Identifier: GPL-3.0-or-later
@@ -433,7 +433,7 @@ class ToolTests(AgentHarness):
                 "run_terminal_command",
                 "read_file",
                 "list_dir",
-                "apply_patch",
+                "search_replace",
                 "task_state",
                 "task",
                 "start_job",
@@ -443,6 +443,9 @@ class ToolTests(AgentHarness):
                 "memory",
             },
         )
+        # The schema advertises the new wire name only: the retired
+        # apply_patch never rides the tools array, under default flags.
+        self.assertNotIn("apply_patch", tool_names)
         messages = endpoint.requests[1]["messages"]
         pinned = [
             message for message in messages
@@ -943,7 +946,7 @@ class ToolTests(AgentHarness):
         )
         result, endpoint = self.run_agent(
             [
-                named_tool_response("apply_patch", {"patch": patch}),
+                named_tool_response("search_replace", {"patch": patch}),
                 text_response("done"),
             ],
             "diagnose\n\n/exit\n\n",
@@ -958,7 +961,7 @@ class ToolTests(AgentHarness):
         self.assertIn("app.txt (1 hunk, first: ALPHA)", block["content"])
 
     def test_patch_worklog_truncates_a_wide_path_list_instead_of_dropping_it(self):
-        # One apply_patch call touching many files joins a path list wider
+        # One search_replace call touching many files joins a path list wider
         # than a ledger entry. The entry truncates with an ellipsis the way
         # `first` does instead of the patch vanishing from the worklog, and
         # the transcript line stores the same truncated string, so a resume
@@ -980,7 +983,7 @@ class ToolTests(AgentHarness):
         )
         result, endpoint = self.run_agent(
             [
-                named_tool_response("apply_patch", {"patch": patch}),
+                named_tool_response("search_replace", {"patch": patch}),
                 text_response("done"),
             ],
             "diagnose\n\n/exit\n\n",
@@ -1036,7 +1039,7 @@ class ToolTests(AgentHarness):
         )
         result, endpoint = self.run_agent(
             [
-                named_tool_response("apply_patch", {"patch": patch}),
+                named_tool_response("search_replace", {"patch": patch}),
                 text_response("done"),
             ],
             "diagnose\n\n/exit\n\n",
@@ -1074,7 +1077,7 @@ class ToolTests(AgentHarness):
                         "type": "function",
                         "id": f"call-{index}",
                         "function": {
-                            "name": "apply_patch",
+                            "name": "search_replace",
                             "arguments": json.dumps({"patch": patch}),
                         },
                     }
@@ -1273,7 +1276,7 @@ class ToolTests(AgentHarness):
             self.assertIsNone(self.pinned_ledger(request))
 
     def test_patch_guidance_leads_with_a_worked_example(self):
-        # The apply_patch description opens with a worked example, real
+        # The search_replace description opens with a worked example, real
         # newlines and all: models imitate a shown form far more reliably
         # than they reconstruct one from prose.
         result, endpoint = self.run_agent(
@@ -1284,7 +1287,7 @@ class ToolTests(AgentHarness):
             tool["function"]["name"]: tool["function"]["description"]
             for tool in endpoint.requests[0]["tools"]
         }
-        description = tools["apply_patch"]
+        description = tools["search_replace"]
         example = (
             "notes.txt\n"
             "<<<<<<< SEARCH\n"
@@ -1306,13 +1309,38 @@ class ToolTests(AgentHarness):
             ">>>>>>> REPLACE\n"
         )
         result, endpoint = self.run_agent(
-            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            [named_tool_response("search_replace", {"patch": patch}), text_response("done")],
             "diagnose\n\na\n\n\n/exit\n\n",
             workspace=workspace,
         )
         self.assertIn("[patch applied: 1 hunk, +1 -0 lines] to new.txt", result.stdout)
         with open(os.path.join(workspace, "new.txt")) as handle:
             self.assertEqual(handle.read(), "created line\n")
+
+    def test_apply_patch_alias_still_executes_valid_calls(self):
+        # search_replace renamed the patch tool's wire name, but apply_patch
+        # stays as a classifier alias: a resumed session whose transcript
+        # carries apply_patch tool_calls re-calls the old name and it must
+        # execute normally, not hit the unsupported-tool refusal about the
+        # model's own history.
+        workspace = self.make_workspace({"app.txt": "original\n"})
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "original\n"
+            "=======\n"
+            "rewritten\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        self.assertIn("[patch applied: 1 hunk, +1 -1 lines] to app.txt", result.stdout)
+        self.assertNotIn("unsupported tool", result.stdout)
+        with open(os.path.join(workspace, "app.txt")) as handle:
+            self.assertEqual(handle.read(), "rewritten\n")
 
     def test_apply_patch_refusal_leaves_file_untouched(self):
         workspace = self.make_workspace({"app.txt": "original\n"})
@@ -1325,7 +1353,7 @@ class ToolTests(AgentHarness):
             ">>>>>>> REPLACE\n"
         )
         result, endpoint = self.run_agent(
-            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            [named_tool_response("search_replace", {"patch": patch}), text_response("done")],
             "diagnose\n\nn\n/exit\n\n",
             workspace=workspace,
         )
@@ -1349,7 +1377,7 @@ class ToolTests(AgentHarness):
             ">>>>>>> REPLACE\n"
         )
         result, endpoint = self.run_agent(
-            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            [named_tool_response("search_replace", {"patch": patch}), text_response("done")],
             "diagnose\n\na\n\n\n/exit\n\n",
             workspace=workspace,
         )
@@ -1377,7 +1405,7 @@ class ToolTests(AgentHarness):
             ">>>>>>> REPLACE\n"
         )
         result, endpoint = self.run_agent(
-            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            [named_tool_response("search_replace", {"patch": patch}), text_response("done")],
             "diagnose\n\na\n\n\n/exit\n\n",
             workspace=workspace,
         )
@@ -1398,7 +1426,7 @@ class ToolTests(AgentHarness):
             ">>>>>>> REPLACE\n"
         )
         result, endpoint = self.run_agent(
-            [named_tool_response("apply_patch", {"patch": divider_patch}), text_response("done")],
+            [named_tool_response("search_replace", {"patch": divider_patch}), text_response("done")],
             "diagnose\n\na\n\n\n/exit\n\n",
             workspace=workspace,
         )
@@ -1423,7 +1451,7 @@ class ToolTests(AgentHarness):
             "*** End Patch\n"
         )
         result, endpoint = self.run_agent(
-            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            [named_tool_response("search_replace", {"patch": patch}), text_response("done")],
             "diagnose\n\n/exit\n\n",
             workspace=workspace,
         )
@@ -1450,7 +1478,7 @@ class ToolTests(AgentHarness):
             ">>>>>>> REPLACE\n"
         )
         result, endpoint = self.run_agent(
-            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            [named_tool_response("search_replace", {"patch": patch}), text_response("done")],
             "diagnose\n\na\n\n\n/exit\n\n",
             workspace=workspace,
         )
@@ -1475,7 +1503,7 @@ class ToolTests(AgentHarness):
             ">>>>>>> REPLACE\n"
         )
         result, endpoint = self.run_agent(
-            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            [named_tool_response("search_replace", {"patch": patch}), text_response("done")],
             "diagnose\n\n/exit\n\n",
             workspace=workspace,
         )
@@ -1500,7 +1528,7 @@ class ToolTests(AgentHarness):
             ">>>>>>> REPLACE\n"
         )
         result, endpoint = self.run_agent(
-            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            [named_tool_response("search_replace", {"patch": patch}), text_response("done")],
             "diagnose\n\na\n\n\n/exit\n\n",
             workspace=workspace,
         )
@@ -1528,7 +1556,7 @@ class ToolTests(AgentHarness):
             ">>>>>>> REPLACE\n"
         )
         result, endpoint = self.run_agent(
-            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            [named_tool_response("search_replace", {"patch": patch}), text_response("done")],
             "diagnose\n\na\n\n\n/exit\n\n",
             workspace=workspace,
         )
@@ -1560,7 +1588,7 @@ class ToolTests(AgentHarness):
             ">>>>>>> REPLACE\n"
         )
         result, endpoint = self.run_agent(
-            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            [named_tool_response("search_replace", {"patch": patch}), text_response("done")],
             "diagnose\n\na\n\n\n/exit\n\n",
             workspace=workspace,
         )
@@ -1588,7 +1616,7 @@ class ToolTests(AgentHarness):
             ">>>>>>> REPLACE\n"
         )
         result, endpoint = self.run_agent(
-            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            [named_tool_response("search_replace", {"patch": patch}), text_response("done")],
             "diagnose\n\na\n\n\n/exit\n\n",
             workspace=workspace,
         )
@@ -1614,7 +1642,7 @@ class ToolTests(AgentHarness):
             ">>>>>>> REPLACE\n"
         )
         result, endpoint = self.run_agent(
-            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            [named_tool_response("search_replace", {"patch": patch}), text_response("done")],
             "diagnose\n\na\n\n\n/exit\n\n",
             workspace=workspace,
         )
@@ -1638,7 +1666,7 @@ class ToolTests(AgentHarness):
             ">>>>>>> REPLACE\n"
         )
         result, endpoint = self.run_agent(
-            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            [named_tool_response("search_replace", {"patch": patch}), text_response("done")],
             "diagnose\n\na\n\n\n/exit\n\n",
             workspace=workspace,
         )
@@ -1665,7 +1693,7 @@ class ToolTests(AgentHarness):
             ">>>>>>> REPLACE\n"
         )
         result, endpoint = self.run_agent(
-            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            [named_tool_response("search_replace", {"patch": patch}), text_response("done")],
             "diagnose\n\na\n\n\n/exit\n\n",
             workspace=workspace,
         )
@@ -1688,7 +1716,7 @@ class ToolTests(AgentHarness):
             ">>>>>>> REPLACE\n"
         )
         result, endpoint = self.run_agent(
-            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            [named_tool_response("search_replace", {"patch": patch}), text_response("done")],
             "diagnose\n\na\n\n\n/exit\n\n",
             workspace=workspace,
         )
@@ -1717,7 +1745,7 @@ class ToolTests(AgentHarness):
             ">>>>>>> REPLACE\n"
         )
         result, endpoint = self.run_agent(
-            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            [named_tool_response("search_replace", {"patch": patch}), text_response("done")],
             "diagnose\n\na\n\n\n/exit\n\n",
             workspace=workspace,
         )
@@ -1757,7 +1785,7 @@ class ToolTests(AgentHarness):
             ">>>>>>> REPLACE\n"
         )
         result, endpoint = self.run_agent(
-            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            [named_tool_response("search_replace", {"patch": patch}), text_response("done")],
             "diagnose\n\na\n\n\n/exit\n\n",
             workspace=workspace,
         )
@@ -1790,7 +1818,7 @@ class ToolTests(AgentHarness):
             ">>>>>>> REPLACE\n"
         )
         result, endpoint = self.run_agent(
-            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            [named_tool_response("search_replace", {"patch": patch}), text_response("done")],
             "diagnose\n\n/exit\n\n",
             workspace=workspace,
             full_access=True,
@@ -1815,7 +1843,7 @@ class ToolTests(AgentHarness):
             ">>>>>>> REPLACE\n"
         )
         result, endpoint = self.run_agent(
-            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            [named_tool_response("search_replace", {"patch": patch}), text_response("done")],
             "diagnose\n\n/exit\n\n",
             workspace=workspace,
             full_access=True,
@@ -1853,7 +1881,7 @@ class ToolTests(AgentHarness):
             ">>>>>>> REPLACE\n"
         )
         result, endpoint = self.run_agent(
-            [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
+            [named_tool_response("search_replace", {"patch": patch}), text_response("done")],
             "diagnose\n\n/exit\n\n",
             workspace=workspace,
             full_access=True,
@@ -1870,7 +1898,7 @@ class ToolTests(AgentHarness):
         replies = self.tool_replies(endpoint)
         self.assertIn(
             "Error: unsupported tool; use run_terminal_command, read_file, list_dir, "
-            "apply_patch, task_state, task, start_job, job_status, stop_job, "
+            "search_replace, task_state, task, start_job, job_status, stop_job, "
             "ask_user, or a plugin tool.",
             replies[0]["content"],
         )
@@ -2410,7 +2438,7 @@ class ToolTests(AgentHarness):
         )
         result, endpoint = self.run_agent(
             [
-                named_tool_response("apply_patch", {"patch": patch}),
+                named_tool_response("search_replace", {"patch": patch}),
                 named_tool_response("list_dir", {"path": "."}),
                 named_tool_response("list_dir", {"path": "."}),
                 named_tool_response("list_dir", {"path": "."}),

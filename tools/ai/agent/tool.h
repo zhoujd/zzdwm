@@ -86,8 +86,8 @@ typedef struct
 
 /* Every path is confined to `root`: it must resolve inside it, symlinks
    followed, regardless of --full-access. Reads and listings need no
-   approval; apply_patch edits stay behind the human approval boundary in
-   the dispatcher. */
+   approval; search_replace edits stay behind the human approval boundary
+   in the dispatcher. */
 int tool_read_file (const char *root, const char *path, long offset, long limit, ToolResult *result);
 int tool_list_dir (const char *root, const char *path, ToolResult *result);
 int tool_apply_patch (const char *root, const char *patch, ToolResult *result);

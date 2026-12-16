@@ -184,11 +184,14 @@ static size_t tool_arg_count;
 
 /* The built-in tool names, mirroring the classification table in
    toolcall.c: classify claims these first, so a plugin registering one
-   would advertise a tool that never dispatches. */
+   would advertise a tool that never dispatches. The patch tool's
+   apply_patch alias is listed too: classify still claims that name for
+   resumed transcripts. */
 static const char *builtin_tools[] = {
   "run_terminal_command",
   "read_file",
   "list_dir",
+  "search_replace",
   "apply_patch",
   "task_state",
   "task",

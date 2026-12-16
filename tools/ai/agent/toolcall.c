@@ -138,7 +138,12 @@ classify_tool_call (ToolCall *call)
     call->kind = TOOL_READ_FILE;
   else if (strcmp (call->name, "list_dir") == 0)
     call->kind = TOOL_LIST_DIR;
-  else if (strcmp (call->name, "apply_patch") == 0)
+  /* search_replace is the wire name the schema advertises; apply_patch
+     stays as an alias so a resumed transcript replaying old apply_patch
+     tool_calls executes them normally instead of refusing a tool the
+     model's own history names. */
+  else if (strcmp (call->name, "search_replace") == 0
+           || strcmp (call->name, "apply_patch") == 0)
     call->kind = TOOL_APPLY_PATCH;
   else if (strcmp (call->name, "start_job") == 0)
     call->kind = TOOL_START_JOB;

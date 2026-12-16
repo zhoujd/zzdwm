@@ -265,7 +265,7 @@ defaults. The environment carries the same keys either way:
   round before the limit it is warned that this response is final — a
   tool call there is wasted, because the conversation stops before its
   result could be read. The wrap-up message names a reading-only stall
-  when no `apply_patch` has landed yet — endless collecting is the exact
+  when no `search_replace` has landed yet — endless collecting is the exact
   drift this guard exists for. Default: 16; `0` disables both notices.
 * `AI_THINKING`: `reasoning_effort` sent with every request — `off`, `low`,
   `high`, or `max` — to bound how deeply the model thinks. `off` sends
@@ -445,10 +445,12 @@ The file tools work directly on paths instead of shell strings.
 `read_file path [offset] [limit]` returns tab-numbered lines from one
 workspace file (the same lines stream to your terminal, so nothing is
 concealed), `list_dir path` returns sorted entries with type and size, and
-both run without approval. `apply_patch` edits files with whole-line
+both run without approval. `search_replace` edits files with whole-line
 SEARCH/REPLACE hunks: the file path on its own line, then
 `<<<<<<< SEARCH`, the exact existing lines, `=======`, the replacement
-lines, and `>>>>>>> REPLACE`. Each SEARCH block must match exactly one
+lines, and `>>>>>>> REPLACE` — the tool keeps `apply_patch` as an
+alias for it, so sessions recorded before the rename resume and replay
+their old patch calls unchanged. Each SEARCH block must match exactly one
 location (add surrounding lines to disambiguate), an empty SEARCH block
 creates the file, and an empty REPLACE block deletes the matched lines;
 several hunks and several files fit in one call. The patch is shown before

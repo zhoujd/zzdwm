@@ -163,8 +163,8 @@ class AITests(unittest.TestCase):
         )
         result, endpoint = self.run_agent(
             [
-                named_tool_response("apply_patch", {"patch": git_style}),
-                named_tool_response("apply_patch", {"patch": search_replace}),
+                named_tool_response("search_replace", {"patch": git_style}),
+                named_tool_response("search_replace", {"patch": search_replace}),
                 text_response("done"),
             ],
             "diagnose\n\n/exit\n\n",
@@ -252,9 +252,9 @@ class AITests(unittest.TestCase):
         )
         result, endpoint = self.run_agent(
             [
-                named_tool_response("apply_patch", {"patch": codex_patch}),
-                named_tool_response("apply_patch", {"patch": codex_patch}),
-                named_tool_response("apply_patch", {"patch": search_replace}),
+                named_tool_response("search_replace", {"patch": codex_patch}),
+                named_tool_response("search_replace", {"patch": codex_patch}),
+                named_tool_response("search_replace", {"patch": search_replace}),
                 text_response("done"),
             ],
             "diagnose\n\n/exit\n\n",
@@ -350,9 +350,9 @@ class AITests(unittest.TestCase):
             named_tool_response("read_file", {"path": "util.h"}),
             named_tool_response("read_file", {"path": "Makefile"}),
             named_tool_response("list_dir", {"path": "."}),
-            named_tool_response("apply_patch", {"patch": fix_calc}),
+            named_tool_response("search_replace", {"patch": fix_calc}),
             tool_response("make"),  # calc.c fixed; the main.c error remains
-            named_tool_response("apply_patch", {"patch": fix_main}),
+            named_tool_response("search_replace", {"patch": fix_main}),
             tool_response("make && ./app"),  # builds and runs, after the fold
             text_response("done"),
         ]
