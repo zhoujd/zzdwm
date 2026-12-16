@@ -157,10 +157,7 @@ class SessionTests(AgentHarness):
 
     def test_session_replays_the_patch_worklog_on_continue(self):
         # Applied patches ride the transcript as _patch lines, so
-        # --continue restores the worklog beside the read ledger. The
-        # calls deliberately keep the pre-rename apply_patch name: the
-        # session they write is the old-transcript shape, and its calls
-        # execute through the classifier alias.
+        # --continue restores the worklog beside the read ledger.
         workspace = self.make_workspace(
             {"app.txt": "alpha\nbeta\n", "gone.txt": "keep\ndrop me\nkeep\n"}
         )
@@ -181,8 +178,8 @@ class SessionTests(AgentHarness):
         )
         self.run_agent(
             [
-                named_tool_response("apply_patch", {"patch": keep_patch}),
-                named_tool_response("apply_patch", {"patch": drop_patch}),
+                named_tool_response("search_replace", {"patch": keep_patch}),
+                named_tool_response("search_replace", {"patch": drop_patch}),
                 text_response("answer-01"),
             ],
             "diagnose\n\n/exit\n\n",

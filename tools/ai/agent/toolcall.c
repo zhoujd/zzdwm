@@ -138,12 +138,7 @@ classify_tool_call (ToolCall *call)
     call->kind = TOOL_READ_FILE;
   else if (strcmp (call->name, "list_dir") == 0)
     call->kind = TOOL_LIST_DIR;
-  /* search_replace is the wire name the schema advertises; apply_patch
-     stays as an alias so a resumed transcript replaying old apply_patch
-     tool_calls executes them normally instead of refusing a tool the
-     model's own history names. */
-  else if (strcmp (call->name, "search_replace") == 0
-           || strcmp (call->name, "apply_patch") == 0)
+  else if (strcmp (call->name, "search_replace") == 0)
     call->kind = TOOL_APPLY_PATCH;
   else if (strcmp (call->name, "start_job") == 0)
     call->kind = TOOL_START_JOB;
@@ -319,8 +314,8 @@ parse_ask_arguments (ToolCall *call, cJSON *argument_object)
   return 0;
 }
 
-/* The terminal and job-start tools, and any unrecognized tool, all
-   carry a single command string. */
+/* The terminal, job-start, and task tools carry a single command
+   string. */
 static int
 parse_command_arguments (ToolCall *call, cJSON *argument_object)
 {
@@ -375,6 +370,19 @@ toolcall_parse (const cJSON *tool_call, ToolCall *call)
     {
       call->overflow = 1;
       call->valid = 0;
+      return 0;
+    }
+
+  /* An unknown name is unsupported whatever its arguments look like:
+     parsing them as command-shaped would either fail - and ai.c's -1
+     fallback rewrites the call as a malformed terminal command, hiding
+     the name the model actually used - or pretend a command rode in.
+     The arguments are irrelevant to the verdict, so the call skips the
+     parsers, keeps its own name, and the dispatcher's unsupported-tool
+     refusal names the tools that exist. */
+  if (call->kind == TOOL_UNKNOWN)
+    {
+      call->valid = 1;
       return 0;
     }
 

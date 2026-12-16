@@ -1,22 +1,30 @@
 # Rename apply_patch to search_replace
 
 Status: done — implemented 2026-12-16, full suite green (434 tests
-across nine files). The wire name is `search_replace` everywhere the
-model reads it: the schema entry (ai.c:514), the run_terminal_command
-pointer (ai.c:582), the --no-shell refusal (ai.c:1484), the streamed-
-argument recovery (ai.c:1702), the unsupported-tool list (ai.c:1719),
-and the three prompt bullets (prompt.c:22, 34, 37). `apply_patch`
-stays as a classifier alias (toolcall.c:141-147) so a resumed
-transcript replaying old patch calls executes them normally; lisp.c's
-builtin-name guard lists both names because classify claims both.
-The alias leg is pinned by test_tools.py's alias test and
-test_session.py's worklog test (which writes its session under the
-old name on purpose); the schema pin asserts the default-flags tools
-array carries `search_replace` and never `apply_patch`. README and
-the supervisor skill's pacing metric name the new tool. Design and
-rationale below are as settled 2026-12-15 against the post-ask-user
-tree (7b693d2); the incident stands as the reason the rename was
-worth its churn: the current name is OpenAI's
+across nine files); the classifier alias was removed the same day at
+the user's call — `apply_patch` is now fully retired, not aliased.
+The wire name is `search_replace` everywhere the model reads it: the
+schema entry (ai.c:514), the run_terminal_command pointer (ai.c:582),
+the --no-shell refusal (ai.c:1484), the streamed-argument recovery
+(ai.c:1702), the unsupported-tool list (ai.c:1719), and the three
+prompt bullets (prompt.c:22, 34, 37). A resumed model imitating an
+old transcript and re-calling `apply_patch` gets the unsupported-tool
+refusal naming search_replace — a self-correcting one-round recovery
+— and a plugin may now register the retired name as its own, since
+classify no longer claims it. Reaching that refusal for non-command
+arguments needed a parse fix that fell out of the removal
+(toolcall.c:376-387): an unknown name now skips the command-shaped
+parsers entirely — parsing its arguments would either fail and let
+ai.c's -1 fallback rewrite the call as a malformed terminal command,
+hiding the name the model used, or pretend a command rode in — so
+every unknown-name call keeps its own name and gets the listing,
+whatever its argument shape. That refusal leg is pinned by
+test_tools.py's unsupported-name test; the schema pin asserts the
+default-flags tools array carries `search_replace` and never
+`apply_patch`. README and the supervisor skill's pacing metric name
+the new tool. Design and rationale below are as settled 2026-12-15
+against the post-ask-user tree (7b693d2); the incident stands as the
+reason the rename was worth its churn: the current name is OpenAI's
 Codex/SWE-bench tool name: the weights fire the `*** Begin Patch`
 prior on every fresh run's first patch attempt, beating both the
 schema's worked example and the prompt bullet that forbids the

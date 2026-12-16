@@ -448,9 +448,7 @@ concealed), `list_dir path` returns sorted entries with type and size, and
 both run without approval. `search_replace` edits files with whole-line
 SEARCH/REPLACE hunks: the file path on its own line, then
 `<<<<<<< SEARCH`, the exact existing lines, `=======`, the replacement
-lines, and `>>>>>>> REPLACE` — the tool keeps `apply_patch` as an
-alias for it, so sessions recorded before the rename resume and replay
-their old patch calls unchanged. Each SEARCH block must match exactly one
+lines, and `>>>>>>> REPLACE`. Each SEARCH block must match exactly one
 location (add surrounding lines to disambiguate), an empty SEARCH block
 creates the file, and an empty REPLACE block deletes the matched lines;
 several hunks and several files fit in one call. The patch is shown before

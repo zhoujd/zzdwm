@@ -1317,12 +1317,11 @@ class ToolTests(AgentHarness):
         with open(os.path.join(workspace, "new.txt")) as handle:
             self.assertEqual(handle.read(), "created line\n")
 
-    def test_apply_patch_alias_still_executes_valid_calls(self):
-        # search_replace renamed the patch tool's wire name, but apply_patch
-        # stays as a classifier alias: a resumed session whose transcript
-        # carries apply_patch tool_calls re-calls the old name and it must
-        # execute normally, not hit the unsupported-tool refusal about the
-        # model's own history.
+    def test_apply_patch_name_is_refused_as_unsupported(self):
+        # The pre-rename apply_patch name is fully retired: a resumed
+        # model imitating its own old transcript and re-calling that
+        # name gets the unsupported-tool refusal naming search_replace —
+        # a self-correcting one-round recovery — and nothing executes.
         workspace = self.make_workspace({"app.txt": "original\n"})
         patch = (
             "app.txt\n"
@@ -1334,13 +1333,14 @@ class ToolTests(AgentHarness):
         )
         result, endpoint = self.run_agent(
             [named_tool_response("apply_patch", {"patch": patch}), text_response("done")],
-            "diagnose\n\na\n\n\n/exit\n\n",
+            "diagnose\n\n/exit\n\n",
             workspace=workspace,
         )
-        self.assertIn("[patch applied: 1 hunk, +1 -1 lines] to app.txt", result.stdout)
-        self.assertNotIn("unsupported tool", result.stdout)
+        self.assertIn("Error: unsupported tool; use run_terminal_command, read_file, list_dir, "
+                      "search_replace, task_state", self.tool_replies(endpoint)[0]["content"])
+        self.assertNotIn("[AI requests patch]", result.stdout)
         with open(os.path.join(workspace, "app.txt")) as handle:
-            self.assertEqual(handle.read(), "rewritten\n")
+            self.assertEqual(handle.read(), "original\n")
 
     def test_apply_patch_refusal_leaves_file_untouched(self):
         workspace = self.make_workspace({"app.txt": "original\n"})
