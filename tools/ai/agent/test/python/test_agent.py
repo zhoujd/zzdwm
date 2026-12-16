@@ -2404,6 +2404,292 @@ class AgentTests(AgentHarness):
         self.assertEqual(result.stdout.count("[AI Response]:"), 1)
         self.assertIn("plain", result.stdout)
 
+    # -- The /undo command ------------------------------------------------
+
+    def test_undo_round_trip_restores_the_file_and_tells_the_model(self):
+        # The journal inverts its own record: the file is byte-identical
+        # after /undo, the worklog pin stops claiming the edit, and the
+        # next request carries a HUMAN UNDID user message so the model
+        # re-reads the files instead of colliding with stale context.
+        workspace = self.make_workspace({"app.txt": "alpha\nbeta\n"})
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "alpha\n"
+            "=======\n"
+            "ALPHA\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("search_replace", {"patch": patch}),
+                text_response("answer-01"),
+                text_response("answer-02"),
+            ],
+            "diagnose\n\n/undo\n\nnext question\n\n/exit\n\n",
+            full_access=True,
+            workspace=workspace,
+            timeout=30,
+        )
+        with open(os.path.join(workspace, "app.txt")) as handle:
+            self.assertEqual(handle.read(), "alpha\nbeta\n")
+        self.assertIn("[undo] reverted 1 hunk in app.txt.", result.stdout)
+        # The worklog pin claimed the edit on the tool-result round and is
+        # gone from the round after the undo.
+        self.assertIsNotNone(self.pinned_patches(endpoint.requests[1]))
+        self.assertIsNone(self.pinned_patches(endpoint.requests[2]))
+        undid = [
+            message["content"]
+            for message in endpoint.requests[2]["messages"]
+            if message.get("role") == "user"
+            and (message.get("content") or "").startswith("HUMAN UNDID")
+        ]
+        self.assertEqual(len(undid), 1)
+        self.assertIn("reverted the last 1 patch (app.txt)", undid[0])
+
+    def test_undo_count_pops_in_reverse_order(self):
+        # /undo <n> walks the stack newest-first, so the second patch's
+        # inverse runs before the first's and the report names them in
+        # that order.
+        workspace = self.make_workspace({"a.txt": "one\n", "b.txt": "two\n"})
+        first_patch = (
+            "a.txt\n"
+            "<<<<<<< SEARCH\n"
+            "one\n"
+            "=======\n"
+            "ONE\n"
+            ">>>>>>> REPLACE\n"
+        )
+        second_patch = (
+            "b.txt\n"
+            "<<<<<<< SEARCH\n"
+            "two\n"
+            "=======\n"
+            "TWO\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, _ = self.run_agent(
+            [
+                named_tool_response("search_replace", {"patch": first_patch}),
+                named_tool_response("search_replace", {"patch": second_patch}),
+                text_response("done"),
+            ],
+            "diagnose\n\n/undo 2\n\n/exit\n\n",
+            full_access=True,
+            workspace=workspace,
+            timeout=30,
+        )
+        for name, content in (("a.txt", "one\n"), ("b.txt", "two\n")):
+            with open(os.path.join(workspace, name)) as handle:
+                self.assertEqual(handle.read(), content)
+        b_line = result.stdout.index("[undo] reverted 1 hunk in b.txt.")
+        a_line = result.stdout.index("[undo] reverted 1 hunk in a.txt.")
+        self.assertLess(b_line, a_line)
+
+    def test_undo_unlinks_a_created_file(self):
+        # A create hunk's inverse is an unlink the journal itself owns:
+        # the file the patch created disappears and the report says so.
+        workspace = self.make_workspace({"app.txt": "alpha\n"})
+        create_patch = (
+            "new.txt\n"
+            "<<<<<<< SEARCH\n"
+            "=======\n"
+            "created line\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, _ = self.run_agent(
+            [
+                named_tool_response("search_replace", {"patch": create_patch}),
+                text_response("done"),
+            ],
+            "diagnose\n\n/undo\n\n/exit\n\n",
+            full_access=True,
+            workspace=workspace,
+            timeout=30,
+        )
+        self.assertFalse(os.path.exists(os.path.join(workspace, "new.txt")))
+        self.assertIn("[undo] deleted new.txt.", result.stdout)
+
+    def test_undo_on_an_empty_journal_says_so(self):
+        result, _ = self.run_agent(
+            [text_response("a")],
+            "/undo\n\n/undo list\n\n/exit\n\n",
+        )
+        self.assertEqual(
+            result.stdout.count(
+                "[undo] nothing to revert: no search_replace patch has been applied this session."
+            ),
+            2,
+        )
+
+    def test_undo_count_past_the_depth_reverts_everything(self):
+        # A count past the journal's depth is a request for everything:
+        # the engine complies and reports the bound instead of refusing
+        # the number.
+        workspace = self.make_workspace({"app.txt": "alpha\n"})
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "alpha\n"
+            "=======\n"
+            "ALPHA\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, _ = self.run_agent(
+            [
+                named_tool_response("search_replace", {"patch": patch}),
+                text_response("done"),
+            ],
+            "diagnose\n\n/undo 5\n\n/exit\n\n",
+            full_access=True,
+            workspace=workspace,
+            timeout=30,
+        )
+        self.assertIn(
+            "[undo] the journal holds 1 entry; reverting all of them.", result.stdout
+        )
+        self.assertIn("[undo] reverted 1 hunk in app.txt.", result.stdout)
+        with open(os.path.join(workspace, "app.txt")) as handle:
+            self.assertEqual(handle.read(), "alpha\n")
+
+    def test_undo_full_stack_reports_the_bound(self):
+        # Nine patches overflow the eight-entry ring: the list reports
+        # the bound, and reverting the whole visible stack leaves the
+        # oldest edit beyond the journal's reach.
+        workspace = self.make_workspace(
+            {"app.txt": "".join(f"line{i}\n" for i in range(1, 10))}
+        )
+        responses = []
+        for i in range(1, 10):
+            responses.append(
+                named_tool_response(
+                    "search_replace",
+                    {
+                        "patch": (
+                            "app.txt\n"
+                            f"<<<<<<< SEARCH\n"
+                            f"line{i}\n"
+                            "=======\n"
+                            f"LINE{i}\n"
+                            ">>>>>>> REPLACE\n"
+                        )
+                    },
+                )
+            )
+        responses.append(text_response("done"))
+        result, _ = self.run_agent(
+            responses,
+            "diagnose\n\n/undo list\n\n/undo 8\n\n/exit\n\n",
+            full_access=True,
+            workspace=workspace,
+            timeout=30,
+        )
+        self.assertIn(
+            "[undo] stack holds the 8 most recent patches; older ones are git's to undo",
+            result.stdout,
+        )
+        with open(os.path.join(workspace, "app.txt")) as handle:
+            content = handle.read()
+        # The oldest edit dropped off the ring and stays applied; the
+        # eight entries within it revert.
+        self.assertIn("LINE1\n", content)
+        for i in range(2, 10):
+            self.assertIn(f"line{i}\n", content)
+            self.assertNotIn(f"LINE{i}\n", content)
+
+    def test_undo_usage_error_for_bad_arguments(self):
+        result, _ = self.run_agent(
+            [text_response("a")],
+            "/undo 0\n\n/undo word\n\n/undo 9999\n\n/exit\n\n",
+        )
+        self.assertEqual(result.stdout.count("[undo] usage: /undo [<n>|list]"), 3)
+
+    def test_undo_refuses_after_a_shell_edit_and_names_the_file(self):
+        # The journal owns only the search_replace channel: a shell edit
+        # between the patch and /undo makes the inverse miss its SEARCH
+        # context, the refusal names the file, the sibling entry still
+        # reverts, and the run continues on the next prompt.
+        workspace = self.make_workspace({"app.txt": "alpha\n", "other.txt": "one\n"})
+        app_patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "alpha\n"
+            "=======\n"
+            "ALPHA\n"
+            ">>>>>>> REPLACE\n"
+        )
+        other_patch = (
+            "other.txt\n"
+            "<<<<<<< SEARCH\n"
+            "one\n"
+            "=======\n"
+            "ONE\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("search_replace", {"patch": app_patch}),
+                named_tool_response("search_replace", {"patch": other_patch}),
+                text_response("done"),
+                text_response("carried on"),
+            ],
+            "diagnose\n\n! sed -i s/ALPHA/XXXX/ app.txt\n\n/undo 2\n\nnext\n\n/exit\n\n",
+            full_access=True,
+            workspace=workspace,
+            timeout=30,
+        )
+        self.assertIn(
+            "[undo] entry 2 could not be reverted: Error: SEARCH text of hunk 1 not found in app.txt",
+            result.stdout,
+        )
+        self.assertIn("[undo] reverted 1 hunk in other.txt.", result.stdout)
+        self.assertIn(
+            "[undo] reverted 1 of 2; entries that refused stay applied — git is the full-fidelity undo.",
+            result.stdout,
+        )
+        undid = [
+            message["content"]
+            for message in endpoint.requests[3]["messages"]
+            if message.get("role") == "user"
+            and (message.get("content") or "").startswith("HUMAN UNDID")
+        ]
+        self.assertEqual(len(undid), 1)
+        self.assertIn("reverted the last 1 of 2 requested patches (other.txt)", undid[0])
+
+    def test_undo_refuses_deletion_only_patches(self):
+        # An empty REPLACE deleted lines, and no SEARCH/REPLACE patch can
+        # put them back: the entry refuses naming the file, the deletion
+        # stands, and the summary line points at git.
+        workspace = self.make_workspace({"app.txt": "alpha\nbeta\n"})
+        delete_patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "beta\n"
+            "=======\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, _ = self.run_agent(
+            [
+                named_tool_response("search_replace", {"patch": delete_patch}),
+                text_response("done"),
+            ],
+            "diagnose\n\n/undo\n\n/exit\n\n",
+            full_access=True,
+            workspace=workspace,
+            timeout=30,
+        )
+        self.assertIn(
+            "[undo] entry 1 refused: the patch deleted lines from app.txt, and no SEARCH/REPLACE "
+            "patch can put them back; resend those lines as an instruction instead.",
+            result.stdout,
+        )
+        self.assertIn(
+            "[undo] reverted 0 of 1; entries that refused stay applied — git is the full-fidelity undo.",
+            result.stdout,
+        )
+        with open(os.path.join(workspace, "app.txt")) as handle:
+            self.assertEqual(handle.read(), "alpha\n")
+
 
 class BinaryTests(unittest.TestCase):
     def test_version_includes_build_metadata(self):

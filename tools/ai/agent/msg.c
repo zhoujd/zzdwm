@@ -17,6 +17,7 @@
 #include "state.h"
 #include "tasks.h"
 #include "util.h"
+#include "tool.h"
 #include "json.h"
 #include "transport.h"
 
@@ -237,6 +238,11 @@ session_rewrite_compacted (void)
   for (index = 0; index < patch_count; index++)
     session_log_patch (patch_ledger[index].path, patch_ledger[index].hunks,
                        patch_ledger[index].first[0] != 0 ? patch_ledger[index].first : NULL);
+  /* The journal re-logs after the worklog: every entry still held is a
+     _undo record the rewritten transcript replays, while the entries the
+     live /undo popped are gone from both, so a --continue after the fold
+     rebuilds the stack the compacted run actually has. */
+  tool_undo_relog ();
   for (index = 0; index < message_count; index++)
     if (messages[index].role != ROLE_SYSTEM)
       session_write_line (messages[index].json, messages[index].length);
@@ -401,6 +407,120 @@ msg_note_patch (const char *path, size_t hunks, const char *first)
   patch_append (path, hunks, first, 1);
 }
 
+/* Withdraw the newest worklog entry matching a patch the undo journal
+   reverted, so the pinned "[patches applied this session]" block stops
+   claiming an edit that is no longer the model's. `path` and `first`
+   are truncated exactly as patch_append truncates before the
+   newest-first match, so a journal entry meets its stored form, and
+   the rendered bytes leave the running total the way they entered it. */
+static void
+patch_forget (const char *path, size_t hunks, const char *first)
+{
+  char text[MAX_PATH + MAX_LEDGER_CMD + 96];
+  char stored[MAX_LEDGER_CMD];
+  char path_text[MAX_PATH];
+  size_t index = patch_count;
+
+  if (path == NULL || path[0] == 0)
+    return;
+  if (strlen (path) < sizeof (path_text))
+    snprintf (path_text, sizeof (path_text), "%s", path);
+  else
+    snprintf (path_text, sizeof (path_text), "%.380s...", path);
+  if (first != NULL && first[0] != 0)
+    {
+      if (strlen (first) < sizeof (stored))
+        snprintf (stored, sizeof (stored), "%s", first);
+      else
+        snprintf (stored, sizeof (stored), "%.60s...", first);
+    }
+  else
+    stored[0] = 0;
+  while (index > 0)
+    {
+      index--;
+      if (patch_ledger[index].hunks == hunks && strcmp (patch_ledger[index].path, path_text) == 0
+          && strcmp (patch_ledger[index].first, stored) == 0)
+        {
+          patch_bytes -= format_patch_entry (&patch_ledger[index], text, sizeof (text)) + 2;
+          memmove (&patch_ledger[index], &patch_ledger[index + 1],
+                   (patch_count - index - 1) * sizeof (patch_ledger[0]));
+          patch_count--;
+          return;
+        }
+    }
+}
+
+/* Record one applied patch for the undo journal's session record: the
+   patch text verbatim plus the touched path list, hunk count, and first
+   change line, so --continue rebuilds the undo stack exactly as it was
+   live. The record escapes once for its own JSON and again inside the
+   transcript line, the two steps session_log_patch takes; a record too
+   wide to escape twice skips rather than truncating the text a later
+   replay would re-apply. The touched list reaches the journal's full
+   4*PATH_MAX, so the record carries it escaped at that width and the
+   line doubles the whole record — the sizes undo_restore's replay
+   buffer mirrors. */
+void
+msg_note_undo (const char *patch, const char *touched, size_t hunks, const char *first)
+{
+  static char line[4 * MAX_PATCH + 16 * PATH_MAX + 2 * MAX_LEDGER_CMD + 320];
+  static char record[2 * MAX_PATCH + 8 * PATH_MAX + MAX_LEDGER_CMD + 192];
+  Buffer inner = { record, sizeof (record), 0 };
+  Buffer buffer = { line, sizeof (line), 0 };
+
+  if (session_replaying ())
+    return;
+  if (patch == NULL || patch[0] == 0 || touched == NULL || touched[0] == 0)
+    return;
+  if (buffer_append_formatted (&inner, "{\"patch\":") < 0 || append_json_text (&inner, patch) < 0
+      || buffer_append_formatted (&inner, ",\"touched\":") < 0
+      || append_json_text (&inner, touched) < 0
+      || buffer_append_formatted (&inner, ",\"hunks\":%zu", hunks) < 0)
+    return;
+  if (first != NULL && first[0] != 0
+      && (buffer_append_string (&inner, ",\"first\":") < 0 || append_json_text (&inner, first) < 0))
+    return;
+  if (buffer_append_string (&inner, "}") < 0)
+    return;
+  if (buffer_append_formatted (&buffer, "{\"role\":\"_undo\",\"content\":") < 0
+      || append_json_text (&buffer, record) < 0 || buffer_append_string (&buffer, "}") < 0)
+    return;
+  session_write_line (line, buffer.length);
+}
+
+/* Withdraw the newest journal record that /undo just reverted: the
+   transcript's _undopop line, mirroring msg_note_undo above, while the
+   reverted patch leaves the pinned worklog so the block stops claiming
+   an edit the journal has put back. */
+void
+msg_note_undo_pop (const char *touched, size_t hunks, const char *first)
+{
+  static char line[16 * PATH_MAX + 2 * MAX_LEDGER_CMD + 320];
+  char record[8 * PATH_MAX + MAX_LEDGER_CMD + 192];
+  Buffer inner = { record, sizeof (record), 0 };
+  Buffer buffer = { line, sizeof (line), 0 };
+
+  if (session_replaying ())
+    return;
+  patch_forget (touched, hunks, first);
+  if (touched == NULL || touched[0] == 0)
+    return;
+  if (buffer_append_formatted (&inner, "{\"touched\":") < 0
+      || append_json_text (&inner, touched) < 0
+      || buffer_append_formatted (&inner, ",\"hunks\":%zu", hunks) < 0)
+    return;
+  if (first != NULL && first[0] != 0
+      && (buffer_append_string (&inner, ",\"first\":") < 0 || append_json_text (&inner, first) < 0))
+    return;
+  if (buffer_append_string (&inner, "}") < 0)
+    return;
+  if (buffer_append_formatted (&buffer, "{\"role\":\"_undopop\",\"content\":") < 0
+      || append_json_text (&buffer, record) < 0 || buffer_append_string (&buffer, "}") < 0)
+    return;
+  session_write_line (line, buffer.length);
+}
+
 /* Append one entry, evicting the oldest until both caps hold: the newest
    MAX_LEDGER entries and roughly MAX_LEDGER_BYTES of rendered text. A
    repeat of the immediately previous entry - a retried call, not new
@@ -541,6 +661,87 @@ patch_restore (const char *record)
   return ok ? 0 : -1;
 }
 
+/* Replay one _undo session record into the journal: the patch text
+   verbatim plus the touched list, hunk count, and first change line, so
+   --continue rebuilds the undo stack exactly as it was live. The record
+   is JSON inside JSON — the patch text is arbitrary bytes that escaped
+   once for its own record and again for the transcript line — so the
+   replay arm unescapes the content and the parse here reads the inner
+   object; a record without "first" restores an entry without it, the
+   tolerance patch_restore has. The patch-sized text lands in statics
+   rather than a 36 KiB stack frame, the session_log_tasks precedent. */
+static int
+undo_restore (const char *record)
+{
+  static char patch_text[MAX_PATCH + 1];
+  static char touched_text[4 * PATH_MAX];
+  static char first_text[MAX_LEDGER_CMD];
+  cJSON *entry = cJSON_Parse (record);
+  const cJSON *patch;
+  const cJSON *touched;
+  const cJSON *hunks;
+  const cJSON *first;
+  int ok;
+
+  if (entry == NULL)
+    return -1;
+  patch = cJSON_GetObjectItemCaseSensitive (entry, "patch");
+  touched = cJSON_GetObjectItemCaseSensitive (entry, "touched");
+  hunks = cJSON_GetObjectItemCaseSensitive (entry, "hunks");
+  first = cJSON_GetObjectItemCaseSensitive (entry, "first");
+  ok = copy_json_string (patch, patch_text, sizeof (patch_text)) == 0
+       && copy_json_string (touched, touched_text, sizeof (touched_text)) == 0 && cJSON_IsNumber (hunks);
+  if (ok)
+    {
+      first_text[0] = 0;
+      if (first != NULL && copy_json_string (first, first_text, sizeof (first_text)) != 0)
+        ok = 0;
+    }
+  if (ok
+      && tool_undo_restore (patch_text, touched_text, first_text[0] != 0 ? first_text : NULL,
+                            (size_t)hunks->valuedouble) < 0)
+    ok = 0;
+  cJSON_Delete (entry);
+  return ok ? 0 : -1;
+}
+
+/* Replay one _undopop record: the newest journal entry matching the
+   popped patch leaves the stack, and the worklog entry the live pop
+   withdrew leaves with it — patch_forget, the same correction
+   msg_note_undo_pop made live — so a resumed session's worklog and
+   /undo list both match what the live one held. */
+static int
+undo_restore_pop (const char *record)
+{
+  cJSON *entry = cJSON_Parse (record);
+  const cJSON *touched;
+  const cJSON *hunks;
+  const cJSON *first;
+  char touched_text[4 * PATH_MAX];
+  char first_text[MAX_LEDGER_CMD];
+  int ok;
+
+  if (entry == NULL)
+    return -1;
+  touched = cJSON_GetObjectItemCaseSensitive (entry, "touched");
+  hunks = cJSON_GetObjectItemCaseSensitive (entry, "hunks");
+  first = cJSON_GetObjectItemCaseSensitive (entry, "first");
+  ok = copy_json_string (touched, touched_text, sizeof (touched_text)) == 0 && cJSON_IsNumber (hunks);
+  if (ok)
+    {
+      first_text[0] = 0;
+      if (first != NULL && copy_json_string (first, first_text, sizeof (first_text)) != 0)
+        ok = 0;
+    }
+  if (ok)
+    {
+      patch_forget (touched_text, (size_t)hunks->valuedouble, first_text[0] != 0 ? first_text : NULL);
+      tool_undo_restore_pop (touched_text, (size_t)hunks->valuedouble, first_text[0] != 0 ? first_text : NULL);
+    }
+  cJSON_Delete (entry);
+  return ok ? 0 : -1;
+}
+
 void
 msg_note_read (const char *path, long offset, long limit, int is_dir)
 {
@@ -623,6 +824,30 @@ msg_resume (const char *path)
               || patch_restore (record) < 0)
             skipped++;
         }
+      else if (strcmp (role, "_undo") == 0)
+        {
+          /* The patch text is MAX_PATCH-bounded and escaped twice, so the
+             record needs the scale msg_note_undo wrote it at; a record
+             wider than this was never written — skip-not-truncate there
+             becomes the refuse-here below. */
+          static char record[2 * MAX_PATCH + 8 * PATH_MAX + MAX_LEDGER_CMD + 192];
+
+          if (copy_json_string (cJSON_GetObjectItemCaseSensitive (item, "content"), record,
+                                sizeof (record))
+              < 0
+              || undo_restore (record) < 0)
+            skipped++;
+        }
+      else if (strcmp (role, "_undopop") == 0)
+        {
+          static char record[8 * PATH_MAX + MAX_LEDGER_CMD + 192];
+
+          if (copy_json_string (cJSON_GetObjectItemCaseSensitive (item, "content"), record,
+                                sizeof (record))
+              < 0
+              || undo_restore_pop (record) < 0)
+            skipped++;
+        }
       else
         {
           size_t quoted_length;
@@ -662,6 +887,9 @@ msg_resume (const char *path)
   if (patch_count != 0)
     print_formatted ("[session] restored the patch worklog: %zu entr%s\n", patch_count,
                      patch_count == 1 ? "y" : "ies");
+  if (tool_undo_count () != 0)
+    print_formatted ("[session] restored the undo journal: %zu entr%s\n", tool_undo_count (),
+                     tool_undo_count () == 1 ? "y" : "ies");
   return 0;
 }
 

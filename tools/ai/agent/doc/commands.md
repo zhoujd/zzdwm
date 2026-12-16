@@ -32,6 +32,27 @@ conversation history stays, only the request header changes — and bare
 `/model` names the current one. Like `-m`, it does not persist: a new run
 starts from `AI_MODEL`/`DEFAULT_MODEL`.
 
+`/undo` takes back what the agent just patched. Every applied
+search_replace patch is journaled, and reverting one swaps its SEARCH and
+REPLACE text back: bare `/undo` reverts the most recent patch, `/undo 3`
+reverts three counting back (a count past the depth reverts everything
+the journal holds), and `/undo list` names the stack with the entry
+numbers that count refers to. A patch that created files deletes them
+again. A hunk whose SEARCH no longer matches — something edited the file
+since — fails that entry and names it, while the other entries in the
+same revert still land and the summary reports how many of how many. No
+approval prompt stands in the way, because the journal only unwinds edits
+this session itself made. Two shapes refuse whole rather than half-apply:
+a patch that deleted lines anywhere (an empty REPLACE cannot be restored
+by search/replace, so the entry is refused and the model is told to
+resend those lines as an instruction) and one with more than 64 hunks,
+past the journal's per-patch limit. The stack holds the eight most recent
+patches; anything older, and anything done outside search_replace — `!`
+shell edits included — is git's to undo. What reverted is withdrawn from
+the patch worklog, and the model sees a HUMAN UNDID note asking it to
+re-read the touched files before editing them again. One-shot `-e` runs
+have no prompt loop and no `/undo`.
+
 The `t` answer is the middle ground: it trusts that command's first word
 for the rest of the session, so a later command beginning with the same
 word runs without the prompt — between per-command `a` and whole-run `f`.

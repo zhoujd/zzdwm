@@ -27,6 +27,16 @@
    such lines are better patched through the terminal tool anyway. */
 #define MAX_TOOL_LINE 65536
 
+/* The undo engine's quiet flag: the engine runs its inverse patches
+   through tool_apply_patch itself, and those runs must not write
+   worklog entries or journal themselves. */
+static int undo_quiet;
+
+/* Forward declaration: the journal recorder is defined with the rest of
+   the undo engine, right after tool_apply_patch; the apply success path
+   calls it in place. */
+static void journal_note (const char *patch, const char *touched, size_t hunks, const char *first);
+
 /* Containment test shared by both resolution paths: `resolved` must be
    root itself or live under it. A root of "/" contains any absolute path. */
 static int
@@ -964,10 +974,17 @@ tool_apply_patch (const char *root, const char *patch, ToolResult *result)
       result->failed = 1;
       return 0;
     }
-  /* The worklog entry: one per successfully applied patch call, so a
-     compacted model still knows which files it already edited without
-     re-reading each one after compaction. */
-  msg_note_patch (touched, hunks, first_change);
+  if (!undo_quiet)
+    {
+      /* The worklog entry: one per successfully applied patch call, so a
+         compacted model still knows which files it already edited
+         without re-reading each one after compaction. The same success
+         records the undo journal entry: the patch verbatim plus the op
+         list derived right here, so /undo never re-decides what a hunk
+         meant. */
+      msg_note_patch (touched, hunks, first_change);
+      journal_note (patch, touched, hunks, first_change);
+    }
   {
     char summary[4 * PATH_MAX + 192];
 
@@ -976,6 +993,587 @@ tool_apply_patch (const char *root, const char *patch, ToolResult *result)
     copy_status_text (summary, result->status, sizeof (result->status));
   }
   return 0;
+}
+
+/* The undo journal: /undo's machinery. Every successfully applied patch
+   is recorded here verbatim together with the typed op list derived
+   from it at record time - an edit hunk's inverse is the same hunk with
+   SEARCH and REPLACE swapped, an empty-SEARCH hunk created its file so
+   the inverse is an unlink, and an empty-REPLACE hunk deleted lines no
+   SEARCH/REPLACE patch can put back, so that entry refuses instead of
+   guessing. The engine reverts entries newest-first by building the
+   inverse patch and sending it through tool_apply_patch itself, so path
+   confinement, the rename-atomic save, and every error message stay the
+   patch code's, never a copy. Terminal and job mutations are not
+   journaled: those stay irreversible outside git. */
+
+/* Marker lines of a hunk, shared by the walker and the inverse builder.
+   The applier keeps its own copies; these must simply agree with them. */
+static const char undo_search_marker[] = "<<<<<<< SEARCH";
+static const char undo_divide_marker[] = "=======";
+static const char undo_replace_marker[] = ">>>>>>> REPLACE";
+
+/* One hunk as sliced out of a recorded patch: the path line in force
+   when the hunk opened, plus the verbatim SEARCH and REPLACE bodies
+   with their final newline stripped, exactly as the applier measures
+   them. */
+typedef struct
+{
+  const char *path;
+  size_t path_length;
+  const char *search;
+  size_t search_length;
+  const char *replace;
+  size_t replace_length;
+} HunkSlice;
+
+/* Walk a patch the way the applier does and slice out every complete
+   SEARCH/REPLACE hunk. Lines outside hunks set the current path, the
+   way the applier demands one before the first marker; blank lines keep
+   the previous path. Returns the number of hunks sliced, stopping at
+   `capacity`; the caller compares that with the applier's hunk count to
+   catch both truncation and any text the walk reads differently. Zero
+   means the text holds no complete hunk at all. */
+static size_t
+patch_walk_hunks (const char *patch, HunkSlice *slices, size_t capacity)
+{
+  const char *line = patch;
+  const char *path = NULL;
+  size_t path_length = 0;
+  size_t count = 0;
+  int state = 0; /* 0 between hunks, 1 inside SEARCH, 2 inside REPLACE */
+  const char *search = NULL;
+  const char *search_end = NULL;
+  const char *replace = NULL;
+
+  while (*line != 0)
+    {
+      const char *newline = strchr (line, '\n');
+      size_t length = newline != NULL ? (size_t)(newline - line) : strlen (line);
+      const char *next = newline != NULL ? newline + 1 : line + length;
+
+      if (length > 0 && line[length - 1] == '\r')
+        length--;
+      if (state == 0)
+        {
+          if (length == sizeof (undo_search_marker) - 1
+              && memcmp (line, undo_search_marker, length) == 0)
+            {
+              search = next;
+              state = 1;
+            }
+          else if (length > 0)
+            {
+              path = line;
+              path_length = length;
+            }
+        }
+      else if (state == 1)
+        {
+          if (length == sizeof (undo_divide_marker) - 1
+              && memcmp (line, undo_divide_marker, length) == 0)
+            {
+              search_end = line;
+              replace = next;
+              state = 2;
+            }
+        }
+      else if (length == sizeof (undo_replace_marker) - 1
+               && memcmp (line, undo_replace_marker, length) == 0)
+        {
+          if (count < capacity && path != NULL)
+            {
+              HunkSlice *slice = &slices[count];
+
+              slice->path = path;
+              slice->path_length = path_length;
+              slice->search = search;
+              slice->search_length = (size_t)(search_end - search);
+              slice->replace = replace;
+              slice->replace_length = (size_t)(line - replace);
+              if (slice->search_length > 0 && slice->search[slice->search_length - 1] == '\n')
+                slice->search_length--;
+              if (slice->replace_length > 0 && slice->replace[slice->replace_length - 1] == '\n')
+                slice->replace_length--;
+              count++;
+            }
+          state = 0;
+        }
+      line = next;
+    }
+  if (state != 0)
+    return 0;
+  return count;
+}
+
+/* The journal itself: a bounded ring, newest entry last. At MAX_UNDO
+   the oldest entry drops off rather than the stack growing. */
+static JournalEntry undo_journal[MAX_UNDO];
+static size_t undo_depth;
+
+/* Bounded copy that always terminates the destination; the lengths are
+   already known, and snprintf with "%s" would only let the compiler
+   warn about truncation it cannot see coming. */
+static void
+undo_copy (char *destination, size_t capacity, const char *source)
+{
+  size_t copy = source != NULL ? strlen (source) : 0;
+
+  if (capacity == 0)
+    return;
+  if (copy >= capacity)
+    copy = capacity - 1;
+  if (copy > 0)
+    memcpy (destination, source, copy);
+  destination[copy] = 0;
+}
+
+/* Append one finished report line, truncating at the bound; the report
+   is advisory text for the human, never parsed. */
+static void
+undo_append (char *report, size_t report_capacity, const char *text)
+{
+  size_t used = strlen (report);
+
+  if (used + 1 >= report_capacity)
+    return;
+  copy_status_text (text, report + used, report_capacity - used);
+}
+
+/* Accumulate one reverted entry's touched list into the HUMAN UNDID
+   message's path collection, the same ", " separator append_path_list
+   uses, truncating at the bound: the message is a notification, and the
+   corrected worklog pin remains the authoritative list. */
+static void
+undo_paths_append (char *paths, size_t paths_capacity, const char *touched)
+{
+  size_t used = strlen (paths);
+  size_t copy = strlen (touched);
+
+  if (used + 3 >= paths_capacity)
+    return;
+  if (used > 0)
+    {
+      paths[used++] = ',';
+      paths[used++] = ' ';
+      paths[used] = 0;
+    }
+  if (used + copy >= paths_capacity)
+    copy = paths_capacity - used - 1;
+  if (copy > 0)
+    memcpy (paths + used, touched, copy);
+  paths[used + copy] = 0;
+}
+
+/* Fill the newest journal slot from one applied (or replayed) patch and
+   derive its typed op list; the ring drops the oldest entry first when
+   full. Returns the entry, or NULL when the patch is not recordable. */
+static JournalEntry *
+journal_push (const char *patch, const char *touched, size_t hunks, const char *first)
+{
+  JournalEntry *entry;
+  HunkSlice slices[MAX_UNDO_OPS];
+  size_t walked;
+  size_t index;
+
+  if (patch == NULL || patch[0] == 0 || hunks == 0)
+    return NULL;
+  if (undo_depth == MAX_UNDO)
+    {
+      memmove (&undo_journal[0], &undo_journal[1], sizeof (JournalEntry) * (MAX_UNDO - 1));
+      undo_depth = MAX_UNDO - 1;
+    }
+  entry = &undo_journal[undo_depth];
+  undo_copy (entry->patch, sizeof (entry->patch), patch);
+  undo_copy (entry->touched, sizeof (entry->touched), touched);
+  undo_copy (entry->first, sizeof (entry->first), first);
+  entry->hunks = hunks;
+  walked = patch_walk_hunks (entry->patch, slices, MAX_UNDO_OPS);
+  entry->op_count = walked;
+  entry->invertible = (walked > 0 && walked < MAX_UNDO_OPS && walked == hunks);
+  for (index = 0; index < walked; index++)
+    {
+      size_t copy = slices[index].path_length;
+
+      if (copy >= sizeof (entry->ops[index].path))
+        copy = sizeof (entry->ops[index].path) - 1;
+      memcpy (entry->ops[index].path, slices[index].path, copy);
+      entry->ops[index].path[copy] = 0;
+      entry->ops[index].kind = slices[index].search_length == 0 ? UNDO_CREATE
+        : (slices[index].replace_length == 0 ? UNDO_INSERT : UNDO_EDIT);
+      if (entry->ops[index].kind == UNDO_INSERT)
+        entry->invertible = 0;
+    }
+  undo_depth++;
+  return entry;
+}
+
+/* Record one applied patch: push the journal entry, then persist the
+   _undo session record through msg.c so --continue can rebuild the
+   stack. Called from the apply success path only; the undo engine sets
+   undo_quiet so its own inverse patches never reach this. */
+static void
+journal_note (const char *patch, const char *touched, size_t hunks, const char *first)
+{
+  JournalEntry *entry = journal_push (patch, touched, hunks, first);
+
+  if (entry == NULL)
+    return;
+  msg_note_undo (entry->patch, entry->touched, entry->hunks, entry->first);
+}
+
+/* Drop the entry at `index`, shifting the newer entries down onto it. */
+static void
+journal_pop (size_t index)
+{
+  if (index >= undo_depth)
+    return;
+  memmove (&undo_journal[index], &undo_journal[index + 1],
+           sizeof (JournalEntry) * (undo_depth - index - 1));
+  undo_depth--;
+}
+
+/* Build the inverse of one journaled patch: every hunk with both bodies
+   non-empty is re-emitted with SEARCH and REPLACE swapped, and the path
+   lines are regenerated so a multi-file patch stays multi-file. Create
+   hunks are skipped here - they become unlinks once the inverse has
+   applied - and insert hunks never reach the engine, because the entry
+   refuses first. Returns 0, or -1 when the inverse does not fit. */
+static int
+build_inverse_patch (HunkSlice *slices, size_t slice_count, char *inverse, size_t capacity)
+{
+  size_t used = 0;
+  size_t index;
+  const char *last_path = NULL;
+  size_t last_path_length = 0;
+
+  inverse[0] = 0;
+  for (index = 0; index < slice_count; index++)
+    {
+      const HunkSlice *slice = &slices[index];
+      size_t needed;
+
+      if (slice->search_length == 0 || slice->replace_length == 0)
+        continue;
+      needed = slice->replace_length + slice->search_length + 4
+        + (sizeof (undo_search_marker) - 1) + (sizeof (undo_divide_marker) - 1)
+        + (sizeof (undo_replace_marker) - 1);
+      if (slice->path != last_path || slice->path_length != last_path_length)
+        needed += slice->path_length + 1;
+      if (used + needed + 1 > capacity)
+        return -1;
+      if (slice->path != last_path || slice->path_length != last_path_length)
+        {
+          memcpy (inverse + used, slice->path, slice->path_length);
+          used += slice->path_length;
+          inverse[used++] = '\n';
+          last_path = slice->path;
+          last_path_length = slice->path_length;
+        }
+      memcpy (inverse + used, undo_search_marker, sizeof (undo_search_marker) - 1);
+      used += sizeof (undo_search_marker) - 1;
+      inverse[used++] = '\n';
+      memcpy (inverse + used, slice->replace, slice->replace_length);
+      used += slice->replace_length;
+      inverse[used++] = '\n';
+      memcpy (inverse + used, undo_divide_marker, sizeof (undo_divide_marker) - 1);
+      used += sizeof (undo_divide_marker) - 1;
+      inverse[used++] = '\n';
+      memcpy (inverse + used, slice->search, slice->search_length);
+      used += slice->search_length;
+      inverse[used++] = '\n';
+      memcpy (inverse + used, undo_replace_marker, sizeof (undo_replace_marker) - 1);
+      used += sizeof (undo_replace_marker) - 1;
+      inverse[used] = 0;
+    }
+  return 0;
+}
+
+long
+tool_undo (const char *root, long count, char *report, size_t report_capacity, char *paths,
+           size_t paths_capacity)
+{
+  static char inverse[MAX_PATCH];
+  HunkSlice slices[MAX_UNDO_OPS];
+  long reverted = 0;
+  size_t examined = 0;
+  size_t position;
+
+  if (report == NULL || report_capacity == 0)
+    return 0;
+  report[0] = 0;
+  if (paths != NULL && paths_capacity > 0)
+    paths[0] = 0;
+  if (undo_depth == 0)
+    {
+      undo_append (report, report_capacity,
+                   "[undo] nothing to revert: no search_replace patch has been applied this session.\n");
+      return 0;
+    }
+  if (count < 1)
+    count = 1;
+  if ((size_t)count > undo_depth)
+    {
+      char bounds[128];
+
+      snprintf (bounds, sizeof (bounds),
+                "[undo] the journal holds %zu entr%s; reverting all of them.\n", undo_depth,
+                undo_depth == 1 ? "y" : "ies");
+      undo_append (report, report_capacity, bounds);
+      count = (long)undo_depth;
+    }
+  /* Newest first: `position` walks from the journal's top down, one
+     entry per pass whether that entry reverted or refused, so a
+     refusal never wedges the run on a single entry. `number` is the
+     stack position tool_undo_list shows, 1 meaning most recent. */
+  position = undo_depth;
+  while (examined < (size_t)count && position > 0)
+    {
+      JournalEntry *entry = &undo_journal[position - 1];
+      size_t number = examined + 1;
+      size_t walked;
+      size_t edits = 0;
+      size_t op;
+      int unlink_failed = 0;
+      char line[4 * PATH_MAX + 256];
+
+      if (!entry->invertible)
+        {
+          const char *offender = NULL;
+          size_t scan;
+
+          for (scan = 0; scan < entry->op_count; scan++)
+            if (entry->ops[scan].kind == UNDO_INSERT)
+              offender = entry->ops[scan].path;
+          if (offender != NULL)
+            snprintf (line, sizeof (line),
+                      "[undo] entry %zu refused: the patch deleted lines from %s, and no SEARCH/REPLACE patch can put them back; resend those lines as an instruction instead.\n",
+                      number, offender);
+          else
+            snprintf (line, sizeof (line),
+                      "[undo] entry %zu refused: its %zu hunks exceed the journal's limit of %d ops per patch.\n",
+                      number, entry->hunks, MAX_UNDO_OPS);
+          undo_append (report, report_capacity, line);
+          examined++;
+          position--;
+          continue;
+        }
+      walked = patch_walk_hunks (entry->patch, slices, MAX_UNDO_OPS);
+      if (walked != entry->hunks)
+        {
+          snprintf (line, sizeof (line),
+                    "[undo] entry %zu refused: the recorded patch cannot be re-read.\n", number);
+          undo_append (report, report_capacity, line);
+          examined++;
+          position--;
+          continue;
+        }
+      if (build_inverse_patch (slices, walked, inverse, sizeof (inverse)) < 0)
+        {
+          snprintf (line, sizeof (line),
+                    "[undo] entry %zu refused: its inverse patch is too large to build.\n", number);
+          undo_append (report, report_capacity, line);
+          examined++;
+          position--;
+          continue;
+        }
+      if (inverse[0] != 0)
+        {
+          ToolResult result;
+          int applied;
+
+          result.body = NULL;
+          result.body_length = 0;
+          result.status[0] = 0;
+          result.failed = 0;
+          /* Confinement and the rename-atomic save stay the patch
+             code's: the engine only swaps the bodies and resubmits. The
+             quiet flag keeps this run out of the worklog and the
+             journal. */
+          undo_quiet = 1;
+          applied = tool_apply_patch (root, inverse, &result);
+          undo_quiet = 0;
+          if (applied != 0 || result.failed)
+            {
+              snprintf (line, sizeof (line), "[undo] entry %zu could not be reverted: %s\n", number,
+                        result.status);
+              undo_append (report, report_capacity, line);
+              examined++;
+              position--;
+              continue;
+            }
+        }
+      /* The inverse applied (or the patch only created files); now
+         remove what it created. The order matters when one patch
+         created a file and then edited it: the inverse reverts the edit
+         first, and the unlink removes what is left. */
+      for (op = 0; op < entry->op_count; op++)
+        {
+          if (entry->ops[op].kind != UNDO_CREATE)
+            continue;
+          {
+            char resolved[PATH_MAX];
+
+            if (tool_confine_path (root, entry->ops[op].path, resolved, sizeof (resolved)) < 0)
+              {
+                snprintf (line, sizeof (line),
+                          "[undo] entry %zu could not delete %s: the path resolves outside the workspace scope.\n",
+                          number, entry->ops[op].path);
+                undo_append (report, report_capacity, line);
+                unlink_failed = 1;
+              }
+            else if (remove (resolved) != 0 && errno != ENOENT)
+              {
+                snprintf (line, sizeof (line), "[undo] entry %zu could not delete %s: %s\n", number,
+                          entry->ops[op].path, strerror (errno));
+                undo_append (report, report_capacity, line);
+                unlink_failed = 1;
+              }
+          }
+        }
+      if (unlink_failed)
+        {
+          /* Any file edits are already reverted; the entry stays on the
+             journal so the lines above are the whole truth. */
+          examined++;
+          position--;
+          continue;
+        }
+      for (op = 0; op < entry->op_count; op++)
+        {
+          if (entry->ops[op].kind == UNDO_EDIT)
+            edits++;
+          else if (entry->ops[op].kind == UNDO_CREATE)
+            {
+              snprintf (line, sizeof (line), "[undo] deleted %s.\n", entry->ops[op].path);
+              undo_append (report, report_capacity, line);
+            }
+        }
+      if (edits > 0)
+        {
+          snprintf (line, sizeof (line), "[undo] reverted %zu hunk%s in %s.\n", edits,
+                    edits == 1 ? "" : "s", entry->touched);
+          undo_append (report, report_capacity, line);
+        }
+      msg_note_undo_pop (entry->touched, entry->hunks, entry->first);
+      if (paths != NULL && paths_capacity > 0)
+        undo_paths_append (paths, paths_capacity, entry->touched);
+      journal_pop (position - 1);
+      examined++;
+      position--;
+      reverted++;
+      /* The next-older entry shifted into this slot; position-- lands
+         on it for the next pass. The counters advance on success too:
+         a popped slot keeps its stale bytes, so re-reading it would
+         re-apply an inverse that already landed - a phantom refusal
+         for an edit, an infinite loop for a create. */
+    }
+  /* Partial completion is the honest failure the brief pins: the
+     refusal lines above name what held, and this is the summary line
+     the partial-failure copy rides on. */
+  if (examined > (size_t)reverted)
+    {
+      char line[160];
+
+      snprintf (line, sizeof (line),
+                "[undo] reverted %ld of %zu; entries that refused stay applied — git is the full-fidelity "
+                "undo.\n",
+                reverted, examined);
+      undo_append (report, report_capacity, line);
+    }
+  return reverted;
+}
+
+const char *
+tool_undo_list (void)
+{
+  static char render[MAX_UNDO * (4 * PATH_MAX + 256) + 256];
+  size_t used = 0;
+  size_t index;
+
+  if (undo_depth == 0)
+    return NULL;
+  render[0] = 0;
+  /* Newest first, numbered from the top: entry 1 is the most recent
+     patch, the one a plain /undo reverts. */
+  for (index = undo_depth; index > 0; index--)
+    {
+      const JournalEntry *entry = &undo_journal[index - 1];
+      size_t number = undo_depth - index + 1;
+      char line[4 * PATH_MAX + 256];
+
+      if (entry->first[0] != 0)
+        snprintf (line, sizeof (line), "[undo %zu] %zu hunk%s to %s (first change: %s)\n", number,
+                  entry->hunks, entry->hunks == 1 ? "" : "s", entry->touched, entry->first);
+      else
+        snprintf (line, sizeof (line), "[undo %zu] %zu hunk%s to %s\n", number, entry->hunks,
+                  entry->hunks == 1 ? "" : "s", entry->touched);
+      copy_status_text (line, render + used, sizeof (render) - used);
+      used = strlen (render);
+    }
+  /* A full stack is the moment the bound becomes the human's business:
+     the oldest entry already dropped, and list is where they look
+     before asking for it. */
+  if (undo_depth == MAX_UNDO)
+    {
+      char line[128];
+
+      snprintf (line, sizeof (line),
+                "[undo] stack holds the %d most recent patches; older ones are git's to undo\n", MAX_UNDO);
+      copy_status_text (line, render + used, sizeof (render) - used);
+    }
+  return render;
+}
+
+size_t
+tool_undo_count (void)
+{
+  return undo_depth;
+}
+
+int
+tool_undo_restore (const char *patch, const char *touched, const char *first, size_t hunks)
+{
+  return journal_push (patch, touched, hunks, first) != NULL ? 0 : -1;
+}
+
+void
+tool_undo_restore_pop (const char *touched, size_t hunks, const char *first)
+{
+  const char *files = touched != NULL ? touched : "";
+  const char *recognition = first != NULL ? first : "";
+  size_t index = undo_depth;
+
+  while (index > 0)
+    {
+      index--;
+      if (undo_journal[index].hunks == hunks && strcmp (undo_journal[index].touched, files) == 0
+          && strcmp (undo_journal[index].first, recognition) == 0)
+        {
+          journal_pop (index);
+          return;
+        }
+    }
+}
+
+void
+tool_undo_relog (void)
+{
+  size_t index;
+
+  /* Oldest first, so the rewritten transcript replays in application
+     order: replay appends at the stack's top, so index 0 must be
+     logged first or the rebuilt journal comes out reversed — bare
+     /undo would revert the oldest patch instead of the newest. */
+  for (index = 0; index < undo_depth; index++)
+    msg_note_undo (undo_journal[index].patch, undo_journal[index].touched, undo_journal[index].hunks,
+                   undo_journal[index].first);
+}
+
+void
+tool_undo_clear (void)
+{
+  undo_depth = 0;
 }
 
 /* Helper for tool_patch_codex_markers: the remainder after a full

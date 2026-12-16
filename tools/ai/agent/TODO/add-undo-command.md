@@ -1,12 +1,53 @@
 # Add a /undo command
 
-Status: open, parked low priority (2026-12-12) — behind
-add-auto-memory.md (implementation-to-follow) and add-ask-user.md.
-Nothing in current workflows blocks on it: in repos git answers, and
-the gap it closes — non-repo workspaces, fast session-scoped regret —
-is real but not urgent. TODO/roadmap.md:229-234 set the checkpoint form
-aside; this brief takes up the narrower thing that survives that
-judgment.
+Status: done (2026-12-16) — landed as a supervised split assign, the
+supervisor taking phases 2 and 3 by hand after both agent runs stalled
+on the compaction treadmill; the p1 engine bug that surfaced during the
+takeover (a success branch not advancing its counters, so a popped slot
+was re-examined) and the p2 relog-order bug that the strengthened
+compaction test caught (tool_undo_relog walked newest-first, so a
+post-fold --continue rebuilt the journal reversed and bare /undo
+reverted the oldest patch) are the reason to keep an offline smoke and
+an order-pinning test as the gate between every phase, not just the
+suite.
+
+Phase 1 landed 2026-12-16 (supervised split assign): the journal
+engine — MAX_UNDO and the JournalEntry/UndoOp types (def.h, tool.h),
+the record-at-success site with inverse derivation at record time, and
+the reverse-order undo engine riding tool_apply_patch under an
+undo_quiet flag (tool.c), the patch_ledger removal op and the
+_undo/_undopop session-record writers (msg.c) — builds clean under
+-Werror, full suite green. Designs the run discovered: a third op kind
+(an empty-REPLACE hunk deleted lines, so its entry refuses naming the
+file), MAX_UNDO_OPS 64 with over-limit patches journaled but marked
+not invertible, and skip-not-truncate for records too wide to
+double-escape.
+
+Phase 2 landed 2026-12-16 (supervisor takeover): the wiring — /undo's
+command surface in ai.c (bare/<n>/list parse, usage errors, the HUMAN
+UNDID user messages, /new clearing the journal), tool_undo's touched
+paths report, the list bound line and partial-failure summary, the
+_undo/_undopop replay arms plus the compaction re-log in msg.c, the TUI
+routing, and the "[undo" lint marker. Both assigned agent runs stalled
+before their first patch (the fold treadmill: anchor bytes evicted each
+fold, steers decaying after 4-6 of them), so the phase landed by hand at
+the boundary, the first run's tree as takeoff point. The takeover fixed
+the p1 counter bug above and two msg.c capacity bugs: the note buffers
+allowed 2*MAX_PATH for touched lists that reach the journal's full
+4*PATH_MAX, silently losing _undo records for ~10-file patches; both
+now mirror the journal's reach. The ~2.5 MiB .bss the JournalEntry op
+lists add is accepted (untouched pages are not resident); an
+offset-into-entry->patch representation is the possible future shrink.
+
+Phase 3 landed 2026-12-16 (same hand): docs and tests —
+doc/commands.md gained the /undo surface, doc/sessions.md the
+_undo/_undopop persistence story, test_agent.py the nine-test command
+batch, test_session.py the four persistence tests, test_tui.py the
+thoughts-pane capture. Writing the compaction test with two entries
+caught the relog-order bug above: the one-entry shape had no order to
+show, the fix is a for-loop over the stack bottom-up, and the test now
+pins that bare /undo after a post-fold --continue reverts the newest
+patch.
 
 ## Goal
 

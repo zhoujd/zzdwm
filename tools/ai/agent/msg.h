@@ -93,6 +93,14 @@ void msg_note_cmd_read (const char *path, const char *command);
    hunk's opening change line for quick recognition. Same ledger, caps,
    and request pinning as reads — the diff itself is never stored. */
 void msg_note_patch (const char *path, size_t hunks, const char *first);
+/* Record one applied patch for the undo journal's session record: the
+   patch text verbatim plus the touched path list, hunk count, and first
+   change line, so --continue rebuilds the undo stack exactly as it was
+   live. */
+void msg_note_undo (const char *patch, const char *touched, size_t hunks, const char *first);
+/* Withdraw the newest journal record that /undo just reverted: the
+   transcript's _undopop line, mirroring msg_note_undo above. */
+void msg_note_undo_pop (const char *touched, size_t hunks, const char *first);
 
 /* Append the pinned summary, read ledger, legacy plan, and structured
    task state as trailing system messages to a request's message array

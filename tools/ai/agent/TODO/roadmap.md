@@ -363,6 +363,42 @@ decline), the /ask toggling both ways, the lock under --no-ask, and
 two tmux TUI legs for the input-pane round trip and the locked
 flag forwarding).
 
+Shipped (2026-12-16) from the design settled in the brief:
+add-undo-command.md (a /undo command over an inverse-patch journal:
+every applied search_replace patch is recorded verbatim with a typed
+op list derived at record time — edit, create (an unlink on undo), and
+insert, an empty-REPLACE hunk that deleted lines, whose entry refuses
+whole naming the file because no search/replace can put lines back —
+and reverting swaps SEARCH and REPLACE back through the ordinary apply
+path, newest first, one entry per pass so a refusal never wedges the
+run: bare /undo takes the most recent patch, /undo <n> counts back (a
+count past the depth reverts everything the journal holds), /undo
+list renders the stack; no approval gate, the run.c:803 principle —
+the human typed it; the popped entries are withdrawn from the worklog
+so the "[patches applied this session]" pin stays truthful, the model
+is told through a HUMAN UNDID user message naming the reverted paths
+and asking a re-read before further edits, and a partial revert says
+how many of how many landed and points at git as the full-fidelity
+undo; the stack is eight entries deep with the bound reported, the
+journal rides the transcript as _undo/_undopop lines so --continue
+rebuilds it — a pop record withdraws both the journal slot and its
+worklog line — compaction re-logs the records beside the ledger, and
+/new clears it; interactive and TUI only, the "[undo" rows routing to
+the thoughts pane, one-shot runs have no /undo; landed as a supervised
+split assign — the engine phase by the agent, wiring and docs/tests
+by the supervisor after both later-phase runs stalled on the
+compaction treadmill, two takeover bugs fixed in the process (an undo
+loop that re-examined a popped slot, and a compaction relog that
+rebuilt the journal reversed — bare /undo after a post-fold
+--continue reverted the oldest patch — caught by writing the
+compaction test with two entries) — pinned by fourteen tests: the
+round trip,
+reverse order with create-unlink, the empty-stack, past-depth, and
+full-stack bounds, usage errors, the shell-edit refusal with sibling
+reverts and the partial summary, the deletion-only refusal, journal
+replay on --continue, the pop record's worklog correction, /new
+clearing, the compaction re-log, and the TUI thoughts-pane capture).
+
 ## Tier 2 — bigger bets
 
 Shipped (2026-11-23), all three, in the proposed build order:
@@ -392,8 +428,8 @@ session nothing changes and no store directory is created.
 
 Considered and set aside: workspace checkpoints with `/undo` (git
 already covers every repo this agent works in — the checkpoint form
-stays set aside; a patch-exact /undo brief exists, parked low
-priority: TODO/add-undo-command.md), an internal fetch tool
+stays set aside; the patch-exact /undo form shipped from
+TODO/add-undo-command.md), an internal fetch tool
 (web access is not a design goal of a lab-endpoint agent), and
 salvaging timed-out stream fragments into the conversation (a stall
 mid-reply is rare enough to just re-ask; revisit if the endpoint makes

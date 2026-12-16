@@ -1124,6 +1124,207 @@ class SessionTests(AgentHarness):
         self.assertEqual(lines[0]["content"], "after")
         self.assertEqual(lines[1]["content"], "second reply")
 
+    # -- The undo journal's session records -------------------------------
+
+    def test_session_replays_the_undo_journal_on_continue(self):
+        # _undo records ride the transcript beside _patch ones, so
+        # --continue rebuilds the stack and /undo can revert a patch that
+        # landed before the restart.
+        workspace = self.make_workspace({"app.txt": "alpha\nbeta\n"})
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "alpha\n"
+            "=======\n"
+            "ALPHA\n"
+            ">>>>>>> REPLACE\n"
+        )
+        self.run_agent(
+            [
+                named_tool_response("search_replace", {"patch": patch}),
+                text_response("done"),
+            ],
+            "diagnose\n\n/exit\n\n",
+            full_access=True,
+            cwd=workspace,
+            flags=("-S", "session"),
+            timeout=30,
+        )
+        records = [line for line in self.read_session(workspace) if line.get("role") == "_undo"]
+        self.assertEqual(len(records), 1)
+        record = records[0]["content"]
+        if isinstance(record, str):
+            record = json.loads(record)
+        self.assertEqual(record["patch"], patch)
+        self.assertEqual(record["touched"], "app.txt")
+        self.assertEqual(record["hunks"], 1)
+        self.assertEqual(record["first"], "ALPHA")
+        result, _ = self.run_agent(
+            [text_response("fresh reply")],
+            "/undo\n\n/exit\n\n",
+            full_access=True,
+            cwd=workspace,
+            flags=("--continue",),
+            timeout=30,
+        )
+        self.assertIn("[session] restored the undo journal: 1 entry", result.stdout)
+        self.assertIn("[undo] reverted 1 hunk in app.txt.", result.stdout)
+        with open(os.path.join(workspace, "app.txt")) as handle:
+            self.assertEqual(handle.read(), "alpha\nbeta\n")
+
+    def test_undo_pop_record_corrects_the_worklog_on_continue(self):
+        # The _undopop record withdraws the journal entry and the worklog
+        # entry it matched, so a later --continue claims neither.
+        workspace = self.make_workspace({"app.txt": "alpha\n"})
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "alpha\n"
+            "=======\n"
+            "ALPHA\n"
+            ">>>>>>> REPLACE\n"
+        )
+        self.run_agent(
+            [
+                named_tool_response("search_replace", {"patch": patch}),
+                text_response("done"),
+            ],
+            "diagnose\n\n/exit\n\n",
+            full_access=True,
+            cwd=workspace,
+            flags=("-S", "session"),
+            timeout=30,
+        )
+        self.run_agent(
+            [text_response("after the undo")],
+            "/undo\n\n/exit\n\n",
+            full_access=True,
+            cwd=workspace,
+            flags=("--continue",),
+            timeout=30,
+        )
+        popped = [line for line in self.read_session(workspace) if line.get("role") == "_undopop"]
+        self.assertEqual(len(popped), 1)
+        result, endpoint = self.run_agent(
+            [text_response("fresh reply")],
+            "turn\n\n/exit\n\n",
+            cwd=workspace,
+            flags=("--continue",),
+            timeout=30,
+        )
+        self.assertNotIn("restored the undo journal", result.stdout)
+        self.assertNotIn("restored the patch worklog", result.stdout)
+        self.assertIsNone(self.pinned_patches(endpoint.requests[0]))
+
+    def test_new_clears_the_undo_journal(self):
+        # /new starts the conversation over, and the journal clears with
+        # the rest; the restarted transcript keeps the _undo records out
+        # of a later --continue.
+        workspace = self.make_workspace({"app.txt": "alpha\n"})
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "alpha\n"
+            "=======\n"
+            "ALPHA\n"
+            ">>>>>>> REPLACE\n"
+        )
+        self.run_agent(
+            [
+                named_tool_response("search_replace", {"patch": patch}),
+                text_response("done"),
+            ],
+            "diagnose\n\n/exit\n\n",
+            full_access=True,
+            cwd=workspace,
+            flags=("-S", "session"),
+            timeout=30,
+        )
+        restarted, _ = self.run_agent(
+            [text_response("fresh reply")],
+            "/new\n\n/undo list\n\n/exit\n\n",
+            full_access=True,
+            cwd=workspace,
+            flags=("--continue",),
+            timeout=30,
+        )
+        # The journal was restored on entry, /new dropped it, and the
+        # same run sees the empty stack.
+        self.assertIn("[context reset]", restarted.stdout)
+        self.assertIn(
+            "[undo] nothing to revert: no search_replace patch has been applied this session.",
+            restarted.stdout,
+        )
+        result, _ = self.run_agent(
+            [text_response("fresh reply")],
+            "/undo list\n\n/exit\n\n",
+            full_access=True,
+            cwd=workspace,
+            flags=("--continue",),
+            timeout=30,
+        )
+        self.assertIn(
+            "[undo] nothing to revert: no search_replace patch has been applied this session.",
+            result.stdout,
+        )
+        self.assertNotIn("restored the undo journal", result.stdout)
+
+    def test_compaction_rewrite_keeps_the_undo_records(self):
+        # /compact rewrites the transcript from the live state, and the
+        # journal re-logs its _undo records in the rewrite, so the folded
+        # session still rebuilds the stack on --continue. Two entries,
+        # because the relog order is the pin: replay appends at the
+        # stack's top, so a newest-first rewrite would hand back a
+        # reversed journal and bare /undo would revert the oldest patch.
+        workspace = self.make_workspace({"first.txt": "one\n", "second.txt": "two\n"})
+        first_patch = (
+            "first.txt\n"
+            "<<<<<<< SEARCH\n"
+            "one\n"
+            "=======\n"
+            "ONE\n"
+            ">>>>>>> REPLACE\n"
+        )
+        second_patch = (
+            "second.txt\n"
+            "<<<<<<< SEARCH\n"
+            "two\n"
+            "=======\n"
+            "TWO\n"
+            ">>>>>>> REPLACE\n"
+        )
+        self.run_agent(
+            [
+                named_tool_response("search_replace", {"patch": first_patch}),
+                named_tool_response("search_replace", {"patch": second_patch}),
+                text_response("answer-01"),
+                text_response("answer-02"),
+                text_response("folded undo state"),
+                text_response("done"),
+            ],
+            "diagnose\n\nturn-02\n\n/compact\n\nturn-03\n\n/exit\n\n",
+            full_access=True,
+            cwd=workspace,
+            flags=("-S", "session"),
+            timeout=30,
+        )
+        records = [line for line in self.read_session(workspace) if line.get("role") == "_undo"]
+        self.assertEqual(len(records), 2)
+        result, _ = self.run_agent(
+            [text_response("fresh reply")],
+            "/undo\n\n/exit\n\n",
+            full_access=True,
+            cwd=workspace,
+            flags=("--continue",),
+            timeout=30,
+        )
+        self.assertIn("[session] restored the undo journal: 2 entries", result.stdout)
+        self.assertIn("[undo] reverted 1 hunk in second.txt.", result.stdout)
+        with open(os.path.join(workspace, "second.txt")) as handle:
+            self.assertEqual(handle.read(), "two\n")
+        with open(os.path.join(workspace, "first.txt")) as handle:
+            self.assertEqual(handle.read(), "ONE\n")
+
 
 if __name__ == "__main__":
     unittest.main(testRunner=ProgressTestRunner)

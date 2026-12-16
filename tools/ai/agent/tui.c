@@ -189,7 +189,8 @@ line_style (const char *line)
       || strncmp (line, "[command", 8) == 0 || strncmp (line, "[context", 8) == 0 || strncmp (line, "[skill]", 7) == 0
       || strncmp (line, "[shell", 6) == 0 || strncmp (line, "[job", 4) == 0
       || strncmp (line, "[Task state", 11) == 0 || strncmp (line, "[force mode", 11) == 0
-      || strncmp (line, "[quiet mode", 11) == 0 || strncmp (line, "[trust", 6) == 0
+      || strncmp (line, "[quiet mode", 11) == 0 || strncmp (line, "[undo", 5) == 0
+      || strncmp (line, "[trust", 6) == 0
       || strncmp (line, "[file read", 10) == 0 || strncmp (line, "[dir listing", 12) == 0
       || strncmp (line, "[patch applied", 14) == 0 || strncmp (line, "[memory]", 8) == 0)
     return COLOR_PAIR (4) | A_BOLD;
@@ -1256,7 +1257,8 @@ display_agent_line (const char *line)
            || strncmp (line, "[a]llow", 7) == 0 || strncmp (line, "[edited command]", 16) == 0
            || strncmp (line, "[steer]", 7) == 0 || strncmp (line, "[s]teer", 7) == 0
            || strncmp (line, "[force mode", 11) == 0 || strncmp (line, "[quiet mode", 11) == 0
-           || strncmp (line, "[trust", 6) == 0 || strncmp (line, "[context", 8) == 0
+           || strncmp (line, "[undo", 5) == 0 || strncmp (line, "[trust", 6) == 0
+           || strncmp (line, "[context", 8) == 0
            || strncmp (line, "[AI asks]", 9) == 0 || strncmp (line, "[ask", 4) == 0
            || strncmp (line, "[memory]", 8) == 0)
     {

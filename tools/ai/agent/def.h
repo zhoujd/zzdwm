@@ -6,9 +6,9 @@
  * compiler directive
  */
 #ifndef USED
-#define USED(x)                                                                                                        \
-  if (x)                                                                                                               \
-    ;                                                                                                                  \
+#define USED(x)      \
+  if (x)             \
+    ;                \
   else
 #endif
 
@@ -51,6 +51,10 @@ typedef unsigned long ulong;
    summary line of an applied patch — shared by the msg.c ledgers and
    the session.c records that persist them. */
 #define MAX_LEDGER_CMD 64
+/* The /undo journal's depth: how many recently applied patch calls the
+   session can still revert, newest first. Bounded like the ledgers so
+   the machinery stays fixed-cost. */
+#define MAX_UNDO 8
 #define MAX_PLAN 4096
 #define MAX_TASKS 64
 #define MAX_TASK_TITLE 128

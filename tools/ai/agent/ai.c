@@ -2495,7 +2495,75 @@ ai_main (int argc, char **argv)
           conversation_reset ();
           steering_clear ();
           session_restart ();
+          tool_undo_clear ();
           print_formatted ("[context reset]\n");
+          continue;
+        }
+      if (!one_shot && strncmp (prompt, "/undo", 5) == 0
+          && (prompt[5] == 0 || prompt[5] == ' '))
+        {
+          /* The human's verdict on the agent's own channel, with the
+             strongest possible human intent behind it: no approval gate,
+             the run.c:803 principle for `!` commands. The engine owns the
+             mechanics and the honest refusals; this handler owns the two
+             audiences — the report for the terminal, and a user message
+             for the model, so the next round re-reads the reverted files
+             instead of colliding with the stale context it still holds.
+             One-shot runs never reach a [You] prompt, so they never see
+             this command. */
+          const char *argument = prompt[5] == 0 ? "" : prompt + 6;
+          const char *scope_root = cli_workspace_directory () != NULL ? workspace_root : current_directory;
+
+          if (strcmp (argument, "list") == 0)
+            {
+              const char *render = tool_undo_list ();
+
+              if (render == NULL)
+                print_formatted ("[undo] nothing to revert: no search_replace patch has been applied this "
+                                 "session.\n");
+              else
+                print_formatted ("%s", render);
+            }
+          else
+            {
+              static char report[MAX_UNDO * (4 * PATH_MAX + 256) + 512];
+              static char paths[4 * PATH_MAX + 96];
+              char user_message[4 * PATH_MAX + 512];
+              long count = 1;
+              long reverted;
+
+              if (argument[0] != 0)
+                {
+                  /* 999, not MAX_UNDO: a count past the journal's depth is
+                     a request for everything, which the engine answers by
+                     reverting all of it with the bound reported — refusing
+                     "/undo 12" here would be less honest than complying. */
+                  count = parse_positive_integer (argument, 999);
+                  if (count < 0)
+                    {
+                      print_formatted ("[undo] usage: /undo [<n>|list]\n");
+                      continue;
+                    }
+                }
+              reverted = tool_undo (scope_root, count, report, sizeof (report), paths, sizeof (paths));
+              print_formatted ("%s", report);
+              if (reverted > 0)
+                {
+                  if (count > reverted)
+                    snprintf (user_message, sizeof (user_message),
+                              "HUMAN UNDID: reverted the last %ld of %ld requested patches (%s); the refused "
+                              "entries are still applied. The patch worklog is corrected — re-read these files "
+                              "before editing them again.",
+                              reverted, count, paths);
+                  else
+                    snprintf (user_message, sizeof (user_message),
+                              "HUMAN UNDID: reverted the last %ld patch%s (%s). The patch worklog is corrected — "
+                              "re-read these files before editing them again.",
+                              reverted, reverted == 1 ? "" : "es", paths);
+                  if (msg_add_text ("user", user_message, 0) < 0)
+                    print_formatted ("error: cannot record the undo in the conversation\n");
+                }
+            }
           continue;
         }
       if (!one_shot && strcmp (prompt, "/force") == 0)

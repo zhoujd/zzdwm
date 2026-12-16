@@ -1232,6 +1232,100 @@ class TuiTests(AgentHarness):
             time.sleep(0.2)
         self.assertIn("Command output folds on screen", output, f"TUI --quiet banner missing:\n{output}")
 
+    def test_tui_undo_report_lands_in_the_thoughts_pane(self):
+        # /undo output belongs with the model-visible notes, not the
+        # command scroll: the "[undo" rows route to the thoughts pane
+        # like the quiet-mode notices, and the file really reverted.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the TUI /undo report")
+        with tempfile.TemporaryDirectory() as workspace:
+            path = os.path.join(workspace, "app.txt")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("alpha\n")
+            patch = (
+                "app.txt\n"
+                "<<<<<<< SEARCH\n"
+                "alpha\n"
+                "=======\n"
+                "ALPHA\n"
+                ">>>>>>> REPLACE\n"
+            )
+            endpoint = Endpoint(
+                [
+                    named_tool_response("search_replace", {"patch": patch}),
+                    text_response("patched it"),
+                ]
+            )
+            self.addCleanup(endpoint.thread.join, timeout=2)
+            self.addCleanup(endpoint.close)
+            server = f"ai-tui-undo-{os.getpid()}"
+            quiet_tmux_kill_server()
+            self.addCleanup(quiet_tmux_kill_server)
+            environment = os.environ.copy()
+            environment.update(
+                {
+                    "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                    "AI_TIMEOUT_SECONDS": "2",
+                    "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                    "PATH": os.environ["PATH"],
+                }
+            )
+            subprocess.run(
+                [
+                    "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                    "-n", server, TUI_EXECUTABLE, "tui", "-C", workspace,
+                    "--full-access",
+                ],
+                env=environment,
+                check=True,
+                timeout=5,
+            )
+            self.addCleanup(quiet_tmux_kill_session, server)
+            time.sleep(0.5)
+            subprocess.run(["tmux", "send-keys", "-t", server, "diagnose"], check=True)
+            subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+            # The turn must finish first: the journal entry only exists
+            # once the patch has been applied.
+            deadline = time.monotonic() + 10
+            output = ""
+            while time.monotonic() < deadline:
+                output = subprocess.run(
+                    ["tmux", "capture-pane", "-p", "-t", server],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                ).stdout
+                if "patched it" in output:
+                    break
+                time.sleep(0.2)
+            self.assertIn("patched it", output, f"first reply never shown in TUI:\n{output}")
+            subprocess.run(["tmux", "send-keys", "-t", server, "/undo"], check=True)
+            subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+            deadline = time.monotonic() + 8
+            undone = ""
+            while time.monotonic() < deadline:
+                undone = subprocess.run(
+                    ["tmux", "capture-pane", "-p", "-t", server],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                ).stdout
+                if "[undo] reverted 1 hunk in app.txt." in undone:
+                    break
+                time.sleep(0.2)
+            thoughts = undone.split("AI Command Status")[0]
+            self.assertIn(
+                "[undo] reverted 1 hunk in app.txt.",
+                thoughts,
+                f"undo report missing from the thoughts pane:\n{undone}",
+            )
+            with open(path, encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), "alpha\n")
+            # C-Q is the one-press exit; F1 needs a pair now.
+            subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
+
     def test_tui_quiet_folds_command_output_in_command_pane(self):
         # The point of --quiet in the TUI: the command pane keeps the
         # command line and the fold marker with the exit status, and the

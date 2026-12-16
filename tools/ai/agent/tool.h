@@ -28,6 +28,10 @@
 #define MAX_STREAM_ARGUMENTS (2 * MAX_PATCH + MAX_COMMAND + 1024)
 #define MAX_PATCHABLE_FILE (1024 * 1024)
 #define TOOL_OUTPUT_SIZE (64 * 1024)
+/* Typed ops journaled per patch, one per hunk: the bound that keeps a
+   journal entry fixed-size. A patch with more hunks is still applied
+   and journaled, but marked not invertible. */
+#define MAX_UNDO_OPS 64
 
 /* One tool call as the model issued it: identity, the parsed fields the
    dispatcher fills in (command, task_state arguments, the ask_user
@@ -84,6 +88,37 @@ typedef struct
   int failed;
 } ToolResult;
 
+/* One undo-journal entry: /undo's machinery. The patch text is stored
+   verbatim exactly as the model sent it, and the typed op list is
+   derived once, at record time, by walking that text - undo never
+   re-decides what a hunk meant. `touched`, `hunks`, and `first` mirror
+   the worklog entry the same patch produced, so a successful undo can
+   withdraw it. */
+typedef enum
+{
+  UNDO_EDIT,   /* swap SEARCH and REPLACE and the inverse is exact */
+  UNDO_CREATE, /* empty SEARCH: the hunk created the file, so undo unlinks it */
+  UNDO_INSERT  /* empty REPLACE: the hunk deleted lines, and no SEARCH/REPLACE
+                  patch can express putting them back; the entry refuses */
+} UndoKind;
+
+typedef struct
+{
+  char path[PATH_MAX];
+  UndoKind kind;
+} UndoOp;
+
+typedef struct
+{
+  char patch[MAX_PATCH];
+  char touched[4 * PATH_MAX];
+  char first[MAX_LEDGER_CMD];
+  UndoOp ops[MAX_UNDO_OPS];
+  size_t op_count;
+  size_t hunks;
+  int invertible;
+} JournalEntry;
+
 /* Every path is confined to `root`: it must resolve inside it, symlinks
    followed, regardless of --full-access. Reads and listings need no
    approval; search_replace edits stay behind the human approval boundary
@@ -91,6 +126,34 @@ typedef struct
 int tool_read_file (const char *root, const char *path, long offset, long limit, ToolResult *result);
 int tool_list_dir (const char *root, const char *path, ToolResult *result);
 int tool_apply_patch (const char *root, const char *patch, ToolResult *result);
+
+/* /undo: revert the newest `count` journal entries by swapping each
+   recorded hunk's SEARCH and REPLACE and applying the inverse through
+   tool_apply_patch itself, so confinement and the rename-atomic save
+   stay the patch code's, not a copy. Empty-SEARCH hunks (file creates)
+   become unlinks; an entry whose patch deleted lines refuses with the
+   file named. The human-facing report is written into `report`, and the
+   comma-separated touched lists of the reverted entries into `paths`
+   for the HUMAN UNDID user message, truncated at the bound — the
+   corrected worklog pin stays the authoritative list; the return value
+   counts entries fully reverted. Entries that refuse stay on the
+   journal, exactly like a failed patch leaves its file alone. */
+long tool_undo (const char *root, long count, char *report, size_t report_capacity, char *paths,
+                size_t paths_capacity);
+
+/* The journal rendered newest-first for /undo list; NULL when empty. */
+const char *tool_undo_list (void);
+
+/* Journal depth, for the resume banner and /undo bounds. */
+size_t tool_undo_count (void);
+
+/* Journal lifecycle, driven from msg.c: restore one _undo record from
+   a saved transcript, apply one _undopop record, re-log the journal
+   after a transcript rewrite, and clear it when /new starts over. */
+int tool_undo_restore (const char *patch, const char *touched, const char *first, size_t hunks);
+void tool_undo_restore_pop (const char *touched, size_t hunks, const char *first);
+void tool_undo_relog (void);
+void tool_undo_clear (void);
 
 /* Path containment used by the tools and by patch pre-flight checks. */
 int tool_confine_path (const char *root, const char *path, char *resolved, size_t capacity);
