@@ -16,7 +16,10 @@ you can use the following methods:
 ## AI agent (tools/ai/agent)
 
 ```
-ai --full-access -e "run make -C tools/ai/agent test and report the result only; \
+$ ai --full-access -e "run make -C tools/ai/agent test and report the result only; \
     do not build, rebuild, clean, or commit anything while it runs" \
     > /tmp/ai-suite-run.log 2>&1
+
+$ ai -C ~/zzdwm -S undo-p2 --full-access --no-vcs --no-ask -e \
+    "$(cat /tmp/undo-p2-task.md)" > /tmp/undo-p2-run.log 2>&1 < /dev/null
 ```
