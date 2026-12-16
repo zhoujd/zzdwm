@@ -1,10 +1,21 @@
 # Move the README into a doc/ manual
 
-Status: open, parked (2026-12-13) — design settled in discussion this
-date, the full-split form chosen over a single manual file and over
-subsectioning in place. Behind the code queue (add-auto-memory.md,
-add-ask-user.md). Doc-only: no C change, no binary, no publish chain,
-so it can also land between code briefs without overlapping a suite
+Status: done (2026-12-16) — landed as 696cf41, a docs-only commit,
+after the code queue it was parked behind (add-auto-memory.md,
+add-ask-user.md) cleared; the design settled 2026-12-13 chose the
+full-split form over a single manual file and over subsectioning in
+place, exactly as proposed above. Landed shape: README.md is the slim
+face (identity, quick start, manual pointer, license), 20 topic pages
+under doc/ carry the old Build/Run material, and doc/ai.md is the
+index — the MicroEMACS www/ shape, repaying the stub's own TODO note.
+Lossless move verified by diffing the pre-move README from git
+against the page concatenation; only the two commands.md key-list
+lines differ, the new `t` trust documentation. The open briefs' README
+citations were re-aimed at the pages (add-ask-user.md at one-shot.md,
+add-undo-command.md at sessions.md, roadmap.md at building.md and
+memory.md). lint_pins.py green on the post-split tree: 224 anchors,
+154 message pins, 2 allowlisted. No C change, no binary, no publish
+chain — it landed between code briefs without overlapping a suite
 run.
 
 ## Goal
