@@ -186,10 +186,10 @@ runs where a question would only hang.
   the other flags ride (tui.c:1540-1551). The `/ask` toggle sits in
   the !one_shot command block in the /force and /quiet shape
   (ai.c:2296-2313).
-- README: the tool list, the mode matrix rows, `--no-ask` and `/ask`,
-  and the one-shot paragraph (README.md:134-154) — piped stdin asks
-  through /dev/tty, and without a terminal the question fails safe to
-  the model.
+- doc/: the tool list, the mode matrix rows, `--no-ask` and `/ask`,
+  and the one-shot ask_user fallback (doc/one-shot.md:37-41) — piped
+  stdin asks through /dev/tty, and without a terminal the question
+  fails safe to the model.
 
 ## Tests
 

@@ -117,7 +117,7 @@ paper, as promised:
   description-teaches-the-affordance rule does not apply because there
   is no affordance to teach.
 - Terminal and job mutations stay irreversible outside git — stated
-  in the README and in the partial-failure message, not concealed.
+  in doc/sessions.md and in the partial-failure message, not concealed.
 - The rebuild-from-messages alternative — pairing replayed
   apply_patch calls with their results to reconstruct the stack, no
   `_undo` records — is set aside: the pairing logic re-derives what
@@ -142,7 +142,7 @@ paper, as promised:
   the HUMAN UNDID user message (ai.c:1555-1558 shape), `/new` clearing
   the stack.
 - tui.c: the "[undo" prefix routing (tui.c:1221-1229).
-- README: the command, the channel scope, and the git recommendation
+- doc/sessions.md: the command, the channel scope, and the git recommendation
   for everything the journal does not own.
 
 ## Tests

@@ -54,7 +54,7 @@ conversations say so and write nothing); add-loop-guardrails.md
 prompt sentences for workspace-relative SEARCH/REPLACE form and small
 build-verified patches; the job_status listing carrying the last few
 log lines of each running job, read from the log file every job
-already spools; a README suite baseline — evidence from the supervised
+already spools; a building.md suite baseline — evidence from the supervised
 add-markdown-export.md run); add-trusted-commands.md (a `t` answer at
 the command prompt trusts that command's first word for the rest of
 the session — between per-command `a` and whole-run `f`; compound
@@ -221,11 +221,11 @@ subagents carry the tool — the store is workspace state, not
 conversation history — pinned by a test; the `[memory` marker family
 joined the lint list the day it landed (171 anchors, 119 message
 pins) and the `[memory]` result line routes to the TUI thoughts
-pane; README documents caps, store layout, and pane routing;
+pane; memory.md documents caps, store layout, and pane routing;
 implemented by a supervised one-shot session — resumed after an
 endpoint timeout cut the first run mid-suite — and steered through
 --continue for the pane routing, the cap tests, the pin, and the
-README).
+memory.md page).
 
 Shipped (2026-12-14) as a direct maintainer edit ahead of
 add-ask-user.md: the system prompt restructured from one run-on

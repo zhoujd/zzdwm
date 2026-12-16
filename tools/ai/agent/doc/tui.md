@@ -1,0 +1,25 @@
+# The TUI
+
+The ncurses TUI: panes, forwarded flags, and the quit pair. The input keys and slash commands it shares with a plain terminal are in [Starting](starting.md) and [Commands and Approvals](commands.md).
+
+Run `tools/ai/agent/ai tui`. It launches the backend in `--ui` mode and
+renders three windows: shared AI/user thoughts, AI command status/output, and
+a keyboard input box. Pass `-C dir` to the TUI to start in a scoped workspace,
+`-f <file>` to preload context into the first prompt, `-l <file>` to evaluate
+a Lisp startup file, `-m <name>` to override `AI_MODEL`, `--think <level>` to
+override `AI_THINKING` for the run (`off`, `low`, `high`, or `max`, matched
+case-insensitively, with `off` sent as `reasoning_effort: none` and any other
+value rejected before the first request), and `--quiet` to
+fold command output from the start
+(`/quiet` toggles it at runtime; `F2` still hides the whole command pane).
+Streamed response text paints into the thoughts pane as
+the deltas arrive — including the still-incomplete last line — instead of
+waiting for each line to finish; decision prompts are the exception, their
+fragments held back so a prompt split across a read boundary never paints
+raw `[a]llow, [e]dit,` text into a content pane. Two `F1` or `Ctrl+C` presses within two
+seconds quit (`C-Q` always does, in one press); the prompt box title names
+the gesture and swaps to `F1/C-C again within 2s quits` while a pair is
+pending, and any other key starts the pair over — so a mis-hit `F1` beside
+`F2`/`F3` costs a hint, not the session. While a request or command runs,
+`ESC` interrupts it — the interrupt is reported in the thoughts pane and the
+session continues, unlike the `C-C` quit pair.

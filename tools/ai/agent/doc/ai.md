@@ -1,3 +1,22 @@
 # AI Manual
 
-TODO: prefer to `tools/MicroEMACS/www/index.md`
+* [Building](building.md)
+* [Starting](starting.md)
+* [One-Shot Mode](one-shot.md)
+* [The TUI](tui.md)
+* [The Standalone Editor](editor.md)
+* [Workspace and Sandbox](workspace.md)
+* [Sessions](sessions.md)
+* [Commands and Approvals](commands.md)
+* [Steering and Interruption](steering.md)
+* [File Tools](file-tools.md)
+* [Task State](task-state.md)
+* [Memory](memory.md)
+* [Background Jobs](jobs.md)
+* [Subagents](subagents.md)
+* [Context Compaction](compaction.md)
+* [Configuration](config.md)
+* [Endpoints](endpoint.md)
+* [Display](display.md)
+* [Skills](skills.md)
+* [Lisp Plugins](lisp.md)

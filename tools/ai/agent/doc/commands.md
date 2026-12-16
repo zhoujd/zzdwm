@@ -1,0 +1,86 @@
+# Commands and Approvals
+
+Command approval, the slash-command toggles, shell mode, and the model's question channel.
+
+At each requested command, choose `a` to allow, `e` to edit it, `s` to supply a
+steering instruction without running it, `n` to refuse it, `t` to trust its
+first word for the session, or `f` to allow it and enable full access for the
+rest of the session. With
+`--full-access`, commands run immediately, but a steer/continue prompt still
+appears after every command before the next model request. Commands execute
+through `/bin/sh -c` with the current process privileges. All output is shown
+live, control bytes visible as `\xNN`; the agent keeps the last 64 KiB
+(earlier bytes are dropped and noted in
+the tool result) and returns a bounded tail to the model, so a huge `cat`
+cannot blow the context window.
+`/quiet` folds that live output on screen instead — a clean layout in the
+plain terminal and the TUI alike: while folded, each AI-run command, task,
+and job tail stays hidden and prints one marker line with the total bytes
+and exit state, so command lines and exit statuses stay visible while the
+bulk never scrolls past, and `/quiet` again restores the full stream. The
+fold is display-only (the model's bounded tail is unchanged), `!`
+commands you typed never fold, and `--quiet` starts the session folded —
+also `ai tui --quiet`, whose banner line confirms the fold is on. The
+marker's `/quiet` pointer is advice for an interactive reader; a one-shot
+`-e` run has no prompt to type it at, so its markers carry just the bytes
+and exit state.
+`/force` toggles full access while the agent is running; the startup mode
+remains the safer approval-based default. `/ask` toggles the model's
+`ask_user` channel mid-run, unless `--no-ask` locked it off for the whole
+run. `/model <name>` switches models from the next request on — the
+conversation history stays, only the request header changes — and bare
+`/model` names the current one. Like `-m`, it does not persist: a new run
+starts from `AI_MODEL`/`DEFAULT_MODEL`.
+
+The `t` answer is the middle ground: it trusts that command's first word
+for the rest of the session, so a later command beginning with the same
+word runs without the prompt — between per-command `a` and whole-run `f`.
+The list lives in memory, sixteen first words of at most 63 characters, so
+nothing outlives the process; a too-long word, an already-trusted word, or
+a full list gets a plain message at the prompt. The match is first-word
+only, and a command containing `;`, `&`, or `||` never matches — a lone
+`|` is fine — so a trusted `make` cannot vouch for a compound line. A hit
+runs immediately, marked `[trusted]`, and trust skips the human, never the
+sandbox: Landlock and `-C` scoping still confine the run. `/untrust` is
+interactive-only — bare it clears the whole list, given a word it drops
+that one — and the TUI prompt carries the same `t`.
+
+The `ask_user` tool is the model's question channel: one specific question
+in (2048 bytes at most), one answer line out, offered only when the model
+is blocked on information only the human has. Every mode answers through
+the same prompt — typed at the terminal's `[answer]: ` line, read from
+`/dev/tty` in a piped one-shot, or typed in the TUI, where `[AI asks]`
+joins the thoughts pane and your reply returns through the input pane —
+and the call blocks without a timeout, because a question is worth waiting
+for. An empty answer tells the model exactly that; a missing terminal or a
+disabled channel returns a soft refusal in the tool result, so the run
+continues on best judgment instead of hanging. Subagents never see the
+tool at all (depth is one level). The channel is on by default, `/ask`
+toggles it mid-session, and `--no-ask` locks it off for a whole run.
+
+Shell mode runs a command on demand: submit a line starting with `!` —
+`! make test` — and the rest of the line executes immediately through
+`/bin/sh -c` with no approval prompt (you typed it yourself), with live
+output streaming to the terminal and the usual command timeout. The command,
+the bounded output tail, and the exit status then join the conversation as a
+`<bash-input>`/`<bash-output>` context message, so the next request sees what
+happened without an extra round-trip; the session transcript records it like
+any other message. Because the human issued it directly, `-C` workspace
+scoping and Landlock do not confine `!` commands. `!` alone prints a usage
+hint.
+
+`--no-shell` is a flag in its own right, not just the TUI fallback: it
+registers no terminal or job tools and refuses
+`!` shell mode, giving an analyst agent that can read, list, and
+patch inside the workspace but never spawn a shell. The question channel
+is untouched — ask_user stays armed — so a shell-free run can still pause
+on a question unless `--no-ask` is given too.
+
+`--no-ask` is the same kind of flag for the question channel: it removes
+`ask_user` from the tool list and from the prompt, so no run can park on a
+question nobody will answer. The channel is on by default — a human at the
+terminal is the point — which makes `--no-ask` the fail-safe for headless
+runs: piped one-shots, cron, and `ai tui --no-ask`, which forwards the flag
+to its backend like `--load`. `/ask` then answers `[ask mode is locked OFF
+by --no-ask for this run]` instead of toggling: the channel stays off for
+the whole run.
