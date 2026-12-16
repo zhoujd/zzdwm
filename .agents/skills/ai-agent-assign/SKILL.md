@@ -1,15 +1,17 @@
 ---
 name: ai-agent-assign
-description: Assign a TODO brief or implementation task to the supervised ai agent as a one-shot full-access run, monitor it, review and steer the result through --continue, then land it. Use when delegating coding work to the local ai agent or supervising a monitored agent run.
+description: Assign a TODO brief or implementation task to the supervised ai agent in one of two modes — full assign (whole brief, one monitored run; also the mode for observing and improving agent behavior) or split assign (supervisor splits a big brief into phases first, one run each) — then monitor, review, steer through --continue, and land. Use when delegating coding work to the local ai agent or supervising a monitored agent run.
 ---
 
 # AI Agent Assignment
 
 ## Overview
 
-Delegate real implementation work to the agent binary itself: a one-shot
-full-access run implements a TODO brief in the working tree, a maintainer
-review follows, and a `--continue` steering round closes the review
+Delegate real implementation work to the agent binary itself in one of
+two assignment modes: a full assign hands the whole brief to one
+one-shot full-access run, a split assign has the supervisor cut a big
+brief into phases and hand each to its own run. A maintainer review
+follows either way, and a `--continue` steering round closes the review
 findings before the change lands. The maintainer (this session) owns the
 publish chain; the agent never commits or runs build.sh.
 
@@ -24,8 +26,49 @@ publish chain; the agent never commits or runs build.sh.
 3. Record the baseline: `git log --oneline -1`, clean `git status --short`,
    date. The final diff must contain exactly the intended files.
 
+## Assignment modes
+
+Pick the mode at pre-flight; both share the launch, monitoring, review,
+and landing sections below.
+
+### Full assign — one run, whole brief
+
+The entire brief goes to one fresh session that carries it end to end.
+This is the default for ordinary briefs, and it is deliberately the
+mode for monitoring and improving agent behavior: an unsplit run is the
+honest specimen — pacing, self-correction, compaction drift, and
+pathologies all show themselves at full scale, and nothing about a
+phase boundary is smoothing them away. A supervised full assign that
+lands only the change wasted half the run: record what the agent did
+under pressure (the pacing metrics below, self-corrections worth
+keeping, drift worth a TODO brief) as improvement candidates while
+watching, not after the fact.
+
+### Split assign — supervisor splits first, then assigns each phase
+
+For real delivery on a big brief: a sketch spanning ~7+ files or 4+
+test groups is split by the supervisor before any run, along the
+sketch's own layers — types/parser first, then wiring, then
+docs+tests+suite — then each phase is assigned as its own fresh
+session, one launch per phase, the working tree carrying state between
+phases, and the supervisor gating (build + review) between them.
+
+Why: the fold-thrash that stalls big single runs is scope-driven, not
+budget-driven. The ask-user run (2026-12-15, 10-file brief) spent 168
+rounds re-reading anchor regions that every compaction dropped, landing
+only the self-contained half before the handoff; raising
+AI_TOOL_ROUNDS buys rounds, not focus — narrowing each assignment is
+what attacks the root cause. Smaller briefs stay full assign.
+
+Each phase's task prompt names the phase's file list and the brief
+section it implements, repeats the conventions block in full
+(conventions do not survive compaction), and states that earlier-phase
+work is already in the tree to build on, not to re-verify.
+
 ## Launch
 
+One launch per assignment: one session for a full assign, one per phase
+for a split assign (session names carry the phase, `<session>-p2`).
 Run the published binary in the background, session-named for later
 steering, logging outside the repository:
 
@@ -58,26 +101,6 @@ Conventions:
 - When done, set the brief's Status line to done with a summary.
 - Never print or write the API key or endpoint credentials.
 ```
-
-## Phased assignment
-
-A brief whose implementation sketch spans ~7+ files or 4+ test groups is
-assigned in phases along the sketch's own layers — types/parser first,
-then wiring, then docs+tests+suite — one fresh session per phase, the
-working tree carrying state between phases, and the supervisor gating
-(build + review) between them.
-
-Why: the fold-thrash that stalls big single runs is scope-driven, not
-budget-driven. The ask-user run (2026-12-15, 10-file brief) spent 168
-rounds re-reading anchor regions that every compaction dropped, landing
-only the self-contained half before the handoff; raising
-AI_TOOL_ROUNDS buys rounds, not focus — narrowing each assignment is
-what attacks the root cause. Smaller briefs stay single-run.
-
-Each phase's task prompt names the phase's file list and the brief
-section it implements, repeats the conventions block in full
-(conventions do not survive compaction), and states that earlier-phase
-work is already in the tree to build on, not to re-verify.
 
 ## Monitoring
 
