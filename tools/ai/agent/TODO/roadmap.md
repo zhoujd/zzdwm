@@ -447,6 +447,29 @@ whole line with N under the total, and a 65534-byte single line
 asserting the overflow form — with both existing status pins (the
 plain 3-line reply and the lines 2-3 of 5 offset window) unchanged.
 
+Shipped (2026-12-18) from slim-ai-core.md (ai.c 2,986 -> 1,592
+lines, verbatim moves, zero behavior change): the /export writer,
+the whole tool-handler family, and the request cluster now live in
+export.c, dispatch.c, and request.c (each with module-private
+run-config statics behind one configure call plus the live /ask
+and /model mirrors — a seam the suite itself caught, the
+startup-only audit had missed that /model rewrites the array
+mid-session), and ai_main split in place into two startup stages,
+one turn engine returning TURN_NEXT/TURN_DONE for the old
+loop-level continue, and fifteen command handlers, 596 -> 179
+lines. Assignment record: four of six delegated runs stalled on
+the compaction treadmill with zero patches (pure extractions are
+by-hand work — the pattern is now memory), the two that landed
+code died before their own gates, and the supervisor took gates,
+anchor re-pointing (every ai.c:NNN cite construct-verified at
+each phase; lint 242 anchors), REFACTOR.md's phase records, and
+this Status. Residuals left deliberately: the in-place
+decomposition's glue puts ai.c 6% over the 1,500 cap and leaves
+ai_main (179) and build_request (275) over the function cap — a
+commands.c extraction or a build_request split is a follow-up
+brief. Full suite green end to end; musl publish clean with
+dispatch.o and request.o linked.
+
 ## Tier 2 — bigger bets
 
 Shipped (2026-11-23), all three, in the proposed build order:

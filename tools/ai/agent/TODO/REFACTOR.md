@@ -611,6 +611,49 @@ arithmetic shift disagreed with the constructs by up to 7 lines
 Lint OK (240 anchors), full suite green, musl publish -Werror
 clean with request.o linked.
 
+### Round two, phase 4 - ai_main decomposition [DONE]
+
+ai_main split in place: 596 -> 179 lines. Two startup stages
+(prepare_conversation: arguments, terminal and editor plumbing,
+the environment, the workspace, -S's binding, START_NEXT or an
+exit status; start_lisp_and_session: the one-shot prompt, the
+runtime, the Lisp plugins, the session file and its -l
+follow-ups), one turn engine (run_conversation_turn, 148 lines,
+returning TURN_NEXT for the old loop-level continue, TURN_DONE
+for the normal tail, and any other value as ai_main's exit
+status), and fifteen command handlers moved verbatim with doc
+comments at the new boundaries — the /undo usage error's
+continue became a return, and each handler's loop-level continue
+stays in ai_main's dispatch chain. process_response and
+configure_environment stayed as the brief allowed.
+
+Done by the assigned run slim-ai-p4: the code landed across its
+first fifty rounds, including one regression its own suite job
+caught mid-flight (the --list/--prune verbs falling through into
+the conversation after the startup split) and the run fixed
+before dying — then the run treadmilled in the tail (round 64,
+compacted ×14, context floor 12.9k, dead on an endpoint timeout
+with its suite job and bookkeeping unfinished), the phase-1
+shape: code landed, supervisor takes the gates. One convention
+slip: its suite logs went to an untracked .testlogs/ inside the
+repo instead of /tmp; removed before the supervisor's gates.
+Gates by hand: build clean, lint OK (242 anchors), full suite
+green, musl publish -Werror clean (542,384 bytes); the
+in-place split dissolved the ai_main region, so every TODO cite
+below it was construct-verified and re-pointed again (the /undo
+block 980-1046 -> handle_undo_command 1216-1271, the round
+publishes 1327/1413 -> 989/1066, the lisp setup 919-933 ->
+1179-1193, the /force and /quiet shape 1047-1064 -> 1468-1483).
+
+Residuals, recorded in the brief's Status: ai.c is 1,592 lines —
+the in-place decomposition adds ~127 lines of signature and
+comment glue, so the file sits 6% over the ~1,500 cap even as
+ai_main itself dropped to 179; ai_main (179) and build_request
+(275, in request.c) stay over the ~150 function cap. A
+commands.c extraction for the handlers, or a build_request
+split, would close each; both are follow-up briefs, not this
+round's scope.
+
 ## Shared state strategy
 
 ai.c carries ~200 statics. Policy per phase:

@@ -122,7 +122,7 @@ patch.
   already forward; a "[undo" prefix routes to the thoughts pane beside
   the "[force mode" and "[quiet mode" prefixes, tui.c:1221-1229).
   One-shot gets no /undo — every slash command is !one_shot-gated
-  (ai.c:980-1064 is the block it joins) and a one-shot run rewinding
+  (ai.c:1462-1575 is the block it joins) and a one-shot run rewinding
   itself mid-flight has no human at a [You] prompt to ask.
 - The command's own marker family "[undo" joins the lint MARKERS list
   the day it lands, per the pin-lint growth rule the worklog's "[patch"
@@ -179,7 +179,7 @@ paper, as promised:
 - msg.c: the ledger removal op; the stack render for `/undo list`.
 - session.c: `session_log_undo` beside session_log_patch
   (session.c:591-619) and the replay arm.
-- ai.c: the `/undo` command in the !one_shot block (ai.c:980-1046),
+- ai.c: the `/undo` command in the !one_shot block (ai.c:1216-1271),
   the HUMAN UNDID user message (dispatch.c:1024-1027 shape), `/new` clearing
   the stack.
 - tui.c: the "[undo" prefix routing (tui.c:1221-1229).

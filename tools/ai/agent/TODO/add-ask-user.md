@@ -85,7 +85,7 @@ runs where a question would only hang.
   unattended run — a detached terminal, a supervised run left alone —
   hangs on a question where a headless run fails safe; `--no-ask` is
   the escape hatch. Interactive sessions toggle at the [You] prompt
-  with `/ask`, the `/force` and `/quiet` shape (ai.c:1047-1064): on
+  with `/ask`, the `/force` and `/quiet` shape (ai.c:1468-1483): on
   and off both ways, since re-enabling when the human returns is the
   useful half, echoing "[ask mode is now ON; the model may ask
   questions]" / "[ask mode is now OFF]" routed by the "[quiet mode"
@@ -185,7 +185,7 @@ runs where a question would only hang.
   (cli.c:49-50); `ai tui` forwards the flag to the backend argv where
   the other flags ride (tui.c:1540-1551). The `/ask` toggle sits in
   the !one_shot command block in the /force and /quiet shape
-  (ai.c:1047-1064).
+  (ai.c:1468-1483).
 - doc/: the tool list, the mode matrix rows, `--no-ask` and `/ask`,
   and the one-shot ask_user fallback (doc/one-shot.md:37-41) — piped
   stdin asks through /dev/tty, and without a terminal the question

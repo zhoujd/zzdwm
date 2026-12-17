@@ -1,20 +1,25 @@
 # Slim the ai core, round two
 
-Status: phases 1-3 landed. Phase 1 (export.c) by the assigned run
-slim-ai-p1 at round 22 of 128; that run died of context exhaustion
-at round 27 and the supervisor took its gates and bookkeeping.
-Phase 2 (dispatch.c) by the supervisor by hand after three
-delegated runs — fresh, a --continue steer, and a fresh run with a
-forcing directive — stalled identically (read the whole span, fold
-nearly every round, land no patch) and were killed at rounds 21,
-3, and 13. Phase 3 (request.c) also by hand: a fourth delegated
-run, with the anchor discipline stated up front, stalled the same
-way (56 rounds, compacted ×12, zero patches, died mid-response at
-the context floor). ai.c is 1,464 lines; phase 4 is the only
-cap-breaker left (ai_main, ~596). build_request itself is still
-275 lines in request.c — the ~150 cap only binds ai.c under the
-goal's "anywhere it touches" reading, so splitting it is a
-follow-up decision, not this brief's phase 4. Phase 4 unassigned.
+Status: done (2026-12-18). ai.c 2,986 -> 1,592 lines across four
+phases: export.c and dispatch.c and request.c carry the /export
+writer, the tool-handler family, and the request cluster; ai_main
+split in place into two startup stages, one turn engine, and
+fifteen command handlers (596 -> 179 lines). Assignment record:
+phase 1 by the run slim-ai-p1 (code landed, run died of context
+exhaustion, supervisor took gates and bookkeeping); phase 2 by the
+supervisor by hand after three delegated runs stalled identically
+with zero patches; phase 3 the same after a fourth stall; phase 4
+by the run slim-ai-p4, which landed the code across fifty rounds,
+fixed one regression its own suite caught, then treadmilled to
+death on an endpoint timeout with the suite and bookkeeping left —
+the supervisor gated and recorded it. Residuals, deliberately
+left: the in-place decomposition's ~127 lines of glue put ai.c 6%
+over the ~1,500 cap; ai_main (179) and build_request (275, in
+request.c) sit over the ~150 function cap. A commands.c
+extraction of the handlers or a build_request split would close
+each — follow-up briefs, not this round's scope. Full suite
+green, musl publish clean, every TODO citation re-pointed by
+construct at each phase.
 
 ## Why
 

@@ -863,13 +863,263 @@ open_session (void)
   return 0;
 }
 
-int
-ai_main (int argc, char **argv)
+/* Flips the display-only fold for command output; the note at the
+   call site in ai_main covers what the fold does and does not touch. */
+static void
+handle_quiet_command (void)
+{
+  print_set_quiet (!print_quiet ());
+  print_formatted (print_quiet () ? "[quiet mode is now ON; command output folds on screen]\n"
+                                  : "[quiet mode is now OFF; command output streams in full]\n");
+}
+
+/* The live half of --no-ask: the request builder consults the
+   gate at schema assembly, so the next round carries (or drops)
+   the tool and the model only ever plans around a channel that
+   answers. --no-ask stays the hard off switch for the run —
+   the answer read blocks with no timeout, so a start that asked
+   for no questions cannot re-arm itself from the prompt — while
+   /ask owns every other transition, re-enabling being the
+   useful direction: the default is on. Returns the new ask state
+   for the caller's flag. */
+static int
+handle_ask_command (int ask_user_enabled)
+{
+  if (cli_no_ask ())
+    print_formatted ("[ask mode is locked OFF by --no-ask for this run]\n");
+  else
+    {
+      ask_user_enabled = !ask_user_enabled;
+      dispatch_set_ask_enabled (ask_user_enabled);
+      request_set_ask_enabled (ask_user_enabled);
+      print_formatted (ask_user_enabled
+                         ? "[ask mode is now ON; the model may ask you questions]\n"
+                         : "[ask mode is now OFF; the model no longer has the ask_user tool]\n");
+    }
+  return ask_user_enabled;
+}
+
+/* The tty startup heal, on demand: a program run after this one
+   can leave the DEC graphics charset selected, and every later
+   line renders as line drawing. G0 back to ASCII and selected
+   restores the terminal without restarting the session. Without
+   a terminal on stdout — the TUI pipe, a redirect — there is
+   nothing to heal, and control bytes never go into a pipe. */
+static void
+handle_refresh_command (int ui_mode)
+{
+  if (!ui_mode && isatty (STDOUT_FILENO))
+    {
+      write_all (STDOUT_FILENO, "\033(B\017", 4);
+      print_formatted ("[terminal state restored]\n");
+    }
+  else
+    print_formatted ("[refresh] nothing to restore: stdout is not a terminal\n");
+}
+
+/* /untrust's body: a word drops one remembered prefix so its
+   commands prompt for approval again, no word clears the list, and
+   an unknown word is reported rather than ignored. */
+static void
+handle_untrust_command (const char *untrust_cursor)
+{
+  char untrust_word[MAX_PATH];
+  size_t untrust_length;
+
+  while (*untrust_cursor == ' ' || *untrust_cursor == '\t')
+    untrust_cursor++;
+  untrust_length = strlen (untrust_cursor);
+  if (untrust_length >= sizeof (untrust_word))
+    {
+      print_formatted ("[trust] word is too long\n");
+      return;
+    }
+  memcpy (untrust_word, untrust_cursor, untrust_length + 1);
+  while (untrust_length > 0
+         && (untrust_word[untrust_length - 1] == ' '
+             || untrust_word[untrust_length - 1] == '\t'))
+    untrust_word[--untrust_length] = 0;
+  if (untrust_word[0] == 0)
+    {
+      if (trusted_prefix_count () == 0)
+        print_formatted ("[trust] nothing is trusted this session\n");
+      else
+        {
+          trusted_prefix_clear ();
+          print_formatted ("[trust] list cleared; commands prompt for approval again\n");
+        }
+    }
+  else if (trusted_prefix_find (untrust_word) < 0)
+    print_formatted ("[trust] %s is not in the trust list\n", untrust_word);
+  else
+    {
+      trusted_prefix_remove (untrust_word);
+      print_formatted ("[trust] %s removed; matching commands prompt again\n", untrust_word);
+    }
+}
+
+/* run_conversation_turn's outcome. TURN_DONE: the turn finished and
+   the caller runs its normal loop tail. TURN_NEXT: the turn aborted
+   without a fatal error and the caller reads the next prompt. Any
+   other value is a positive exit status the caller returns as
+   ai_main's own. */
+#define TURN_NEXT (-1)
+#define TURN_DONE 0
+
+/* One turn of the conversation: the requests that carry the prompt
+   the loop just recorded, the tool rounds that answer it, and the
+   pending-request steering that follows. */
+static int
+run_conversation_turn (void)
 {
   static char response_storage[MAX_RESPONSE];
-  static char prompt[MAX_INITIAL_PROMPT];
   const char *response_start = NULL;
+  int result;
+  int round;
+  int pending_round = 0;
+  /* Each notice fires at most once per turn: a failed request that
+     retries (round--) must not send a second copy. */
+  int wrapup_sent = 0;
+  int final_sent = 0;
 
+  reap_jobs ();
+  /* The working indicators name the round in flight: this turn's
+     first request is round 1, and the limits ride along so every
+     later round of the turn publishes them too. */
+  round_current = 1;
+  round_limit = max_tool_rounds;
+  wrapup_limit = wrapup_rounds;
+  if (transport_call_endpoint_threaded (&response_start, response_storage) < 0)
+    {
+      size_t old_count;
+      int shed_prompt = 0;
+
+      if (esc_interrupted)
+        {
+          /* ESC aborted this turn only: the conversation, the
+             context, and the session all stay, so the flags clear
+             before the loop's idle-exit check can act on them. A
+             one-shot has no next turn, so it ends the run
+             cancelled. */
+          esc_interrupted = 0;
+          interrupted = 0;
+          if (one_shot)
+            agent_exit_status = EXIT_CANCELLED;
+          else
+            return TURN_NEXT;
+        }
+      old_count = msg_count ();
+      msg_drop_oldest ();
+      if (old_count == msg_count () && msg_count () > 0
+          && msg_at (msg_count () - 1)->role == ROLE_USER)
+        {
+          /* Nothing older can go; forget this unsent prompt so the
+             conversation stays sendable for the next turn. */
+          msg_shed_last_user ();
+          shed_prompt = 1;
+        }
+      if ((old_count == msg_count () && !shed_prompt) || one_shot)
+        {
+          if (agent_exit_status == EXIT_SUCCESS)
+            return 1;
+          return one_shot ? agent_exit_status : 1;
+        }
+      return TURN_NEXT;
+    }
+  result = process_response (response_start);
+  if (result < 0)
+    {
+      if (agent_exit_status == EXIT_SUCCESS)
+        return 1;
+      return one_shot ? agent_exit_status : 1;
+    }
+  pending_round = result;
+  for (round = 1; result == 1; round++)
+    {
+      if (round == max_tool_rounds)
+        {
+          print_formatted ("\n[AI Response]: Stopped after %d tool rounds; raise AI_TOOL_ROUNDS for longer tasks.\n",
+                           max_tool_rounds);
+          result = 0;
+          break;
+        }
+      /* The final-round notice outranks the soft one when both fall
+         on the same round: one message, the sharper rule. */
+      if (wrapup_rounds > 0 && !final_sent && round == max_tool_rounds - 1)
+        {
+          final_sent = 1;
+          if (add_wrapup_notice (round) < 0)
+            return 1;
+        }
+      else if (wrapup_rounds > 0 && !wrapup_sent && round == wrapup_rounds)
+        {
+          wrapup_sent = 1;
+          if (add_wrapup_notice (round) < 0)
+            return 1;
+        }
+      response_start = NULL;
+      reap_jobs ();
+      /* Loop round k issues response k+1: the indicators count the
+         response in flight, 1-based, so the limit's last request
+         reads round_limit/round_limit and the round a retry resends
+         (round-- above) republishes the same number. */
+      round_current = round + 1;
+      if (transport_call_endpoint_threaded (&response_start, response_storage) < 0)
+        {
+          size_t old_count;
+
+          if (esc_interrupted)
+            {
+              /* Same contract as the first-request site: the turn
+                 stops, the session stays, and the flags clear so
+                 the next prompt runs. */
+              esc_interrupted = 0;
+              interrupted = 0;
+              if (one_shot)
+                agent_exit_status = EXIT_CANCELLED;
+              else
+                {
+                  result = 0;
+                  break;
+                }
+            }
+          old_count = msg_count ();
+          msg_drop_oldest ();
+          if (old_count == msg_count () || one_shot)
+            {
+              if (agent_exit_status == EXIT_SUCCESS)
+                return 1;
+              return one_shot ? agent_exit_status : 1;
+            }
+          round--;
+          continue;
+        }
+      result = process_response (response_start);
+      if (result < 0)
+        {
+          if (agent_exit_status == EXIT_SUCCESS)
+            return 1;
+          return one_shot ? agent_exit_status : 1;
+        }
+    }
+  if (pending_round == 0 && add_pending_request_steering () < 0)
+    return 1;
+  return TURN_DONE;
+}
+
+/* Startup's outcome, in run_conversation_turn's shape: START_NEXT
+   means the next stage may run, and any other value — including zero,
+   which a successful --list or --prune verb produces — is the exit
+   status ai_main returns. */
+#define START_NEXT (-1)
+
+/* Startup through the session store: arguments, terminal and editor
+   plumbing, the environment, the workspace, and -S's binding.
+   START_NEXT means the conversation may start; anything else is the
+   exit status ai_main returns. */
+static int
+prepare_conversation (int argc, char **argv)
+{
   cli_set_attachment_collector (collect_attachment);
   if (cli_parse_arguments (argc, argv) < 0)
     return 2;
@@ -903,8 +1153,18 @@ ai_main (int argc, char **argv)
         verb_status = session_prune (cli_session_prune_days ());
       return verb_status < 0 ? 1 : 0;
     }
+  return START_NEXT;
+}
+
+/* The conversation surface: the one-shot prompt, the runtime, the Lisp
+   plugins, and the session file with its -l follow-ups. Zero means the
+   prompt loop may start; anything else is the exit status ai_main
+   returns. */
+static int
+start_lisp_and_session (char *one_shot_prompt, size_t one_shot_prompt_size)
+{
   one_shot = cli_exec_prompt () != NULL;
-  if (one_shot && build_one_shot_prompt (prompt, sizeof (prompt)) < 0)
+  if (one_shot && build_one_shot_prompt (one_shot_prompt, one_shot_prompt_size) < 0)
     return 1;
   setup_runtime ();
   if (!one_shot)
@@ -941,6 +1201,228 @@ ai_main (int argc, char **argv)
   if (!one_shot && lisp_command_count () > 0)
     print_formatted ("Lisp plugins: %zu command(s) loaded; /plugins lists them.\n",
                      lisp_command_count ());
+  return 0;
+}
+
+/* The human's verdict on the agent's own channel, with the
+   strongest possible human intent behind it: no approval gate,
+   the run.c:803 principle for `!` commands. The engine owns the
+   mechanics and the honest refusals; this handler owns the two
+   audiences — the report for the terminal, and a user message
+   for the model, so the next round re-reads the reverted files
+   instead of colliding with the stale context it still holds.
+   One-shot runs never reach a [You] prompt, so they never see
+   this command. */
+static void
+handle_undo_command (const char *argument)
+{
+  const char *scope_root = cli_workspace_directory () != NULL ? workspace_root : current_directory;
+
+  if (strcmp (argument, "list") == 0)
+    {
+      const char *render = tool_undo_list ();
+
+      if (render == NULL)
+        print_formatted ("[undo] nothing to revert: no search_replace patch has been applied this "
+                         "session.\n");
+      else
+        print_formatted ("%s", render);
+    }
+  else
+    {
+      static char report[MAX_UNDO * (4 * PATH_MAX + 256) + 512];
+      static char paths[4 * PATH_MAX + 96];
+      char user_message[4 * PATH_MAX + 512];
+      long count = 1;
+      long reverted;
+
+      if (argument[0] != 0)
+        {
+          /* 999, not MAX_UNDO: a count past the journal's depth is
+             a request for everything, which the engine answers by
+             reverting all of it with the bound reported — refusing
+             "/undo 12" here would be less honest than complying. */
+          count = parse_positive_integer (argument, 999);
+          if (count < 0)
+            {
+              print_formatted ("[undo] usage: /undo [<n>|list]\n");
+              return;
+            }
+        }
+      reverted = tool_undo (scope_root, count, report, sizeof (report), paths, sizeof (paths));
+      print_formatted ("%s", report);
+      if (reverted > 0)
+        {
+          if (count > reverted)
+            snprintf (user_message, sizeof (user_message),
+                      "HUMAN UNDID: reverted the last %ld of %ld requested patches (%s); the refused "
+                      "entries are still applied. The patch worklog is corrected — re-read these files "
+                      "before editing them again.",
+                      reverted, count, paths);
+          else
+            snprintf (user_message, sizeof (user_message),
+                      "HUMAN UNDID: reverted the last %ld patch%s (%s). The patch worklog is corrected — "
+                      "re-read these files before editing them again.",
+                      reverted, reverted == 1 ? "" : "es", paths);
+          if (msg_add_text ("user", user_message, 0) < 0)
+            print_formatted ("error: cannot record the undo in the conversation\n");
+        }
+    }
+}
+
+static void
+handle_skills_command (void)
+{
+  int index;
+
+  if (skill_count () == 0)
+    print_formatted ("No skills found under " SKILLS_DIR " or ~/.ai/skills.\n");
+  for (index = 0; index < skill_count (); index++)
+    print_formatted ("%s: %s\n", skill_at (index)->name, skill_at (index)->description);
+}
+
+static void
+handle_plugins_command (void)
+{
+  size_t plugin_index;
+
+  if (lisp_command_count () == 0 && lisp_tool_count () == 0)
+    print_formatted ("No Lisp commands found; plugins load from .agents/lisp and ~/.ai/lisp.\n");
+  for (plugin_index = 0; plugin_index < lisp_command_count (); plugin_index++)
+    print_formatted ("/%s: %s (%s)\n", lisp_command_at (plugin_index)->name,
+                     lisp_command_at (plugin_index)->description,
+                     lisp_command_at (plugin_index)->source);
+  for (plugin_index = 0; plugin_index < lisp_tool_count (); plugin_index++)
+    print_formatted ("tool %s: %s (%s)\n", lisp_tool_at (plugin_index)->name,
+                     lisp_tool_at (plugin_index)->description,
+                     lisp_tool_at (plugin_index)->source);
+}
+
+static void
+handle_memory_command (void)
+{
+  const char *listing = memory_listing ();
+
+  if (listing[0] == 0)
+    print_formatted ("No memory saved for this workspace yet.\n");
+  else
+    print_formatted ("Saved memory, read-only, one fact per line:\n%s", listing);
+}
+
+/* Fold the older half of the conversation, between subtasks:
+   system messages stay, groups stay whole, and enough recent
+   context remains that the next request still has a user turn. */
+static void
+handle_compact_command (void)
+{
+  size_t start = 0;
+  size_t end;
+
+  while (start < msg_count () && msg_at (start)->role == ROLE_SYSTEM)
+    start++;
+  end = start + (msg_count () - start) / 2;
+  while (end < msg_count () && msg_at (end)->role == ROLE_TOOL)
+    end++;
+  {
+    int kept_user = 0;
+    size_t index;
+
+    for (index = end; index < msg_count (); index++)
+      if (msg_at (index)->role == ROLE_USER)
+        kept_user = 1;
+    if (!kept_user)
+      end = start;
+  }
+  if (end <= start)
+    print_formatted ("[context] Too little conversation to compact safely yet.\n");
+  else if (msg_compact (start, end) > 0)
+    msg_note_compaction ();
+}
+
+/* Bare /model reports; a name switches from the next request on.
+   The conversation keeps its history: only the request header
+   changes, so a mid-session model swap costs no context. */
+static void
+handle_model_command (char *name)
+{
+  size_t name_length;
+
+  trim_spaces (name);
+  name_length = strlen (name);
+  if (name_length == 0)
+    print_formatted ("[model: %s]\n", model);
+  else if (name_length >= sizeof (model))
+    print_formatted ("error: model name must be shorter than %zu bytes\n", sizeof (model));
+  else
+    {
+      memcpy (model, name, name_length + 1);
+      msg_set_model (model);
+      request_set_model (model);
+      print_formatted ("[model is now %s]\n", model);
+    }
+}
+
+static void
+handle_help_command (void)
+{
+  print_formatted ("Commands:\n"
+                   "/new            reset context\n"
+                   "/compact        fold old context into a summary\n"
+                   "/export [file]  write the conversation as Markdown\n"
+                   "/force          no need allow\n"
+                   "/untrust [word] remove trusted command words\n"
+                   "/quiet          hide command output, keep lines and statuses\n"
+                   "/ask            toggle whether the model may ask you questions\n"
+                   "/refresh        restore terminal charset\n"
+                   "/model <name>   switch model\n"
+                   "/skills         list skills\n"
+                   "/skill <name>   load a skill\n"
+                   "/memory         list saved memories\n"
+                   "/plugins        list Lisp-defined commands and tools\n"
+                   "/file <path>    attach a text file to the next prompt\n"
+                   "@ <path>        same as /file\n"
+                   "! <command>     run shell command\n"
+                   "/exit, /quit    exit\n");
+}
+
+/* /export renders the live store, so it works without a saved
+   session too; an explicit path beats the default beside the
+   transcript. */
+static void
+handle_export_command (const char *cursor)
+{
+  char argument[MAX_PATH];
+  size_t length;
+
+  while (*cursor == ' ' || *cursor == '\t')
+    cursor++;
+  length = strlen (cursor);
+  if (length >= sizeof (argument))
+    {
+      print_formatted ("[export] path is too long\n");
+      return;
+    }
+  memcpy (argument, cursor, length + 1);
+  while (length > 0
+         && (argument[length - 1] == ' '
+             || argument[length - 1] == '\t'))
+    argument[--length] = 0;
+  export_conversation (length > 0 ? argument : NULL);
+}
+
+int
+ai_main (int argc, char **argv)
+{
+  static char prompt[MAX_INITIAL_PROMPT];
+  int turn_status;
+  int status;
+
+  status = prepare_conversation (argc, argv);
+  if (status != START_NEXT)
+    return status;
+  status = start_lisp_and_session (prompt, sizeof (prompt));
+  if (status != 0)
+    return status;
   for (;;)
     {
       /* A signal that lands between the prompt draw and the blocking read
@@ -980,68 +1462,7 @@ ai_main (int argc, char **argv)
       if (!one_shot && strncmp (prompt, "/undo", 5) == 0
           && (prompt[5] == 0 || prompt[5] == ' '))
         {
-          /* The human's verdict on the agent's own channel, with the
-             strongest possible human intent behind it: no approval gate,
-             the run.c:803 principle for `!` commands. The engine owns the
-             mechanics and the honest refusals; this handler owns the two
-             audiences — the report for the terminal, and a user message
-             for the model, so the next round re-reads the reverted files
-             instead of colliding with the stale context it still holds.
-             One-shot runs never reach a [You] prompt, so they never see
-             this command. */
-          const char *argument = prompt[5] == 0 ? "" : prompt + 6;
-          const char *scope_root = cli_workspace_directory () != NULL ? workspace_root : current_directory;
-
-          if (strcmp (argument, "list") == 0)
-            {
-              const char *render = tool_undo_list ();
-
-              if (render == NULL)
-                print_formatted ("[undo] nothing to revert: no search_replace patch has been applied this "
-                                 "session.\n");
-              else
-                print_formatted ("%s", render);
-            }
-          else
-            {
-              static char report[MAX_UNDO * (4 * PATH_MAX + 256) + 512];
-              static char paths[4 * PATH_MAX + 96];
-              char user_message[4 * PATH_MAX + 512];
-              long count = 1;
-              long reverted;
-
-              if (argument[0] != 0)
-                {
-                  /* 999, not MAX_UNDO: a count past the journal's depth is
-                     a request for everything, which the engine answers by
-                     reverting all of it with the bound reported — refusing
-                     "/undo 12" here would be less honest than complying. */
-                  count = parse_positive_integer (argument, 999);
-                  if (count < 0)
-                    {
-                      print_formatted ("[undo] usage: /undo [<n>|list]\n");
-                      continue;
-                    }
-                }
-              reverted = tool_undo (scope_root, count, report, sizeof (report), paths, sizeof (paths));
-              print_formatted ("%s", report);
-              if (reverted > 0)
-                {
-                  if (count > reverted)
-                    snprintf (user_message, sizeof (user_message),
-                              "HUMAN UNDID: reverted the last %ld of %ld requested patches (%s); the refused "
-                              "entries are still applied. The patch worklog is corrected — re-read these files "
-                              "before editing them again.",
-                              reverted, count, paths);
-                  else
-                    snprintf (user_message, sizeof (user_message),
-                              "HUMAN UNDID: reverted the last %ld patch%s (%s). The patch worklog is corrected — "
-                              "re-read these files before editing them again.",
-                              reverted, reverted == 1 ? "" : "es", paths);
-                  if (msg_add_text ("user", user_message, 0) < 0)
-                    print_formatted ("error: cannot record the undo in the conversation\n");
-                }
-            }
+          handle_undo_command (prompt[5] == 0 ? "" : prompt + 6);
           continue;
         }
       if (!one_shot && strcmp (prompt, "/force") == 0)
@@ -1057,75 +1478,27 @@ ai_main (int argc, char **argv)
              exit statuses stay — so the scroll stays a conversation. The
              fold is display-only (the model still gets its full bounded
              tail), and ! commands the human typed never fold. */
-          print_set_quiet (!print_quiet ());
-          print_formatted (print_quiet () ? "[quiet mode is now ON; command output folds on screen]\n"
-                                          : "[quiet mode is now OFF; command output streams in full]\n");
+          handle_quiet_command ();
           continue;
         }
       if (!one_shot && strcmp (prompt, "/ask") == 0)
         {
-          /* The live half of --no-ask: the request builder consults the
-             gate at schema assembly, so the next round carries (or drops)
-             the tool and the model only ever plans around a channel that
-             answers. --no-ask stays the hard off switch for the run —
-             the answer read blocks with no timeout, so a start that asked
-             for no questions cannot re-arm itself from the prompt — while
-             /ask owns every other transition, re-enabling being the
-             useful direction: the default is on. */
-          if (cli_no_ask ())
-            print_formatted ("[ask mode is locked OFF by --no-ask for this run]\n");
-          else
-            {
-              ask_user_enabled = !ask_user_enabled;
-              dispatch_set_ask_enabled (ask_user_enabled);
-              request_set_ask_enabled (ask_user_enabled);
-              print_formatted (ask_user_enabled
-                                 ? "[ask mode is now ON; the model may ask you questions]\n"
-                                 : "[ask mode is now OFF; the model no longer has the ask_user tool]\n");
-            }
+          ask_user_enabled = handle_ask_command (ask_user_enabled);
           continue;
         }
       if (!one_shot && strcmp (prompt, "/refresh") == 0)
         {
-          /* The tty startup heal, on demand: a program run after this one
-             can leave the DEC graphics charset selected, and every later
-             line renders as line drawing. G0 back to ASCII and selected
-             restores the terminal without restarting the session. Without
-             a terminal on stdout — the TUI pipe, a redirect — there is
-             nothing to heal, and control bytes never go into a pipe. */
-          if (!ui_mode && isatty (STDOUT_FILENO))
-            {
-              write_all (STDOUT_FILENO, "\033(B\017", 4);
-              print_formatted ("[terminal state restored]\n");
-            }
-          else
-            print_formatted ("[refresh] nothing to restore: stdout is not a terminal\n");
+          handle_refresh_command (ui_mode);
           continue;
         }
       if (!one_shot && strcmp (prompt, "/skills") == 0)
         {
-          int index;
-
-          if (skill_count () == 0)
-            print_formatted ("No skills found under " SKILLS_DIR " or ~/.ai/skills.\n");
-          for (index = 0; index < skill_count (); index++)
-            print_formatted ("%s: %s\n", skill_at (index)->name, skill_at (index)->description);
+          handle_skills_command ();
           continue;
         }
       if (!one_shot && strcmp (prompt, "/plugins") == 0)
         {
-          size_t plugin_index;
-
-          if (lisp_command_count () == 0 && lisp_tool_count () == 0)
-            print_formatted ("No Lisp commands found; plugins load from .agents/lisp and ~/.ai/lisp.\n");
-          for (plugin_index = 0; plugin_index < lisp_command_count (); plugin_index++)
-            print_formatted ("/%s: %s (%s)\n", lisp_command_at (plugin_index)->name,
-                             lisp_command_at (plugin_index)->description,
-                             lisp_command_at (plugin_index)->source);
-          for (plugin_index = 0; plugin_index < lisp_tool_count (); plugin_index++)
-            print_formatted ("tool %s: %s (%s)\n", lisp_tool_at (plugin_index)->name,
-                             lisp_tool_at (plugin_index)->description,
-                             lisp_tool_at (plugin_index)->source);
+          handle_plugins_command ();
           continue;
         }
       if (!one_shot && strncmp (prompt, "/skill", 6) == 0)
@@ -1138,12 +1511,7 @@ ai_main (int argc, char **argv)
         }
       if (!one_shot && strcmp (prompt, "/memory") == 0)
         {
-          const char *listing = memory_listing ();
-
-          if (listing[0] == 0)
-            print_formatted ("No memory saved for this workspace yet.\n");
-          else
-            print_formatted ("Saved memory, read-only, one fact per line:\n%s", listing);
+          handle_memory_command ();
           continue;
         }
       if (!one_shot && strncmp (prompt, "/file", 5) == 0)
@@ -1156,103 +1524,23 @@ ai_main (int argc, char **argv)
         }
       if (!one_shot && strcmp (prompt, "/compact") == 0)
         {
-          size_t start = 0;
-          size_t end;
-
-          /* Fold the older half of the conversation, between subtasks:
-             system messages stay, groups stay whole, and enough recent
-             context remains that the next request still has a user turn. */
-          while (start < msg_count () && msg_at (start)->role == ROLE_SYSTEM)
-            start++;
-          end = start + (msg_count () - start) / 2;
-          while (end < msg_count () && msg_at (end)->role == ROLE_TOOL)
-            end++;
-          {
-            int kept_user = 0;
-            size_t index;
-
-            for (index = end; index < msg_count (); index++)
-              if (msg_at (index)->role == ROLE_USER)
-                kept_user = 1;
-            if (!kept_user)
-              end = start;
-          }
-          if (end <= start)
-            print_formatted ("[context] Too little conversation to compact safely yet.\n");
-          else if (msg_compact (start, end) > 0)
-            msg_note_compaction ();
+          handle_compact_command ();
           continue;
         }
       if (!one_shot && strncmp (prompt, "/model", 6) == 0 && (prompt[6] == 0 || prompt[6] == ' '))
         {
-          char *name = prompt + 6;
-          size_t name_length;
-
-          /* Bare /model reports; a name switches from the next request on.
-             The conversation keeps its history: only the request header
-             changes, so a mid-session model swap costs no context. */
-          trim_spaces (name);
-          name_length = strlen (name);
-          if (name_length == 0)
-            print_formatted ("[model: %s]\n", model);
-          else if (name_length >= sizeof (model))
-            print_formatted ("error: model name must be shorter than %zu bytes\n", sizeof (model));
-          else
-            {
-              memcpy (model, name, name_length + 1);
-              msg_set_model (model);
-              request_set_model (model);
-              print_formatted ("[model is now %s]\n", model);
-            }
+          handle_model_command (prompt + 6);
           continue;
         }
       if (!one_shot && strcmp (prompt, "/help") == 0)
         {
-          print_formatted ("Commands:\n"
-                           "/new            reset context\n"
-                           "/compact        fold old context into a summary\n"
-                           "/export [file]  write the conversation as Markdown\n"
-                           "/force          no need allow\n"
-                           "/untrust [word] remove trusted command words\n"
-                           "/quiet          hide command output, keep lines and statuses\n"
-                           "/ask            toggle whether the model may ask you questions\n"
-                           "/refresh        restore terminal charset\n"
-                           "/model <name>   switch model\n"
-                           "/skills         list skills\n"
-                           "/skill <name>   load a skill\n"
-                           "/memory         list saved memories\n"
-                           "/plugins        list Lisp-defined commands and tools\n"
-                           "/file <path>    attach a text file to the next prompt\n"
-                           "@ <path>        same as /file\n"
-                           "! <command>     run shell command\n"
-                           "/exit, /quit    exit\n");
+          handle_help_command ();
           continue;
         }
-      /* /export renders the live store, so it works without a saved
-         session too; an explicit path beats the default beside the
-         transcript. */
       if (!one_shot && strncmp (prompt, "/export", 7) == 0
           && (prompt[7] == 0 || prompt[7] == ' ' || prompt[7] == '\t'))
         {
-          char argument[MAX_PATH];
-          const char *cursor;
-          size_t length;
-
-          cursor = prompt + 7;
-          while (*cursor == ' ' || *cursor == '\t')
-            cursor++;
-          length = strlen (cursor);
-          if (length >= sizeof (argument))
-            {
-              print_formatted ("[export] path is too long\n");
-              continue;
-            }
-          memcpy (argument, cursor, length + 1);
-          while (length > 0
-                 && (argument[length - 1] == ' '
-                     || argument[length - 1] == '\t'))
-            argument[--length] = 0;
-          export_conversation (length > 0 ? argument : NULL);
+          handle_export_command (prompt + 7);
           continue;
         }
       /* /untrust edits the session trust list: the bare form forgets
@@ -1261,40 +1549,7 @@ ai_main (int argc, char **argv)
       if (!one_shot && strncmp (prompt, "/untrust", 8) == 0
           && (prompt[8] == 0 || prompt[8] == ' ' || prompt[8] == '\t'))
         {
-          char untrust_word[MAX_PATH];
-          const char *untrust_cursor = prompt + 8;
-          size_t untrust_length;
-
-          while (*untrust_cursor == ' ' || *untrust_cursor == '\t')
-            untrust_cursor++;
-          untrust_length = strlen (untrust_cursor);
-          if (untrust_length >= sizeof (untrust_word))
-            {
-              print_formatted ("[trust] word is too long\n");
-              continue;
-            }
-          memcpy (untrust_word, untrust_cursor, untrust_length + 1);
-          while (untrust_length > 0
-                 && (untrust_word[untrust_length - 1] == ' '
-                     || untrust_word[untrust_length - 1] == '\t'))
-            untrust_word[--untrust_length] = 0;
-          if (untrust_word[0] == 0)
-            {
-              if (trusted_prefix_count () == 0)
-                print_formatted ("[trust] nothing is trusted this session\n");
-              else
-                {
-                  trusted_prefix_clear ();
-                  print_formatted ("[trust] list cleared; commands prompt for approval again\n");
-                }
-            }
-          else if (trusted_prefix_find (untrust_word) < 0)
-            print_formatted ("[trust] %s is not in the trust list\n", untrust_word);
-          else
-            {
-              trusted_prefix_remove (untrust_word);
-              print_formatted ("[trust] %s removed; matching commands prompt again\n", untrust_word);
-            }
+          handle_untrust_command (prompt + 8);
           continue;
         }
       /* Lisp-defined commands run after every built-in, so /new, /model,
@@ -1320,139 +1575,11 @@ ai_main (int argc, char **argv)
         }
       if (!one_shot)
         attachment_count = 0;
-      response_start = NULL;
-      reap_jobs ();
-      /* The working indicators name the round in flight: this turn's
-         first request is round 1, and the limits ride along so every
-         later round of the turn publishes them too. */
-      round_current = 1;
-      round_limit = max_tool_rounds;
-      wrapup_limit = wrapup_rounds;
-      if (transport_call_endpoint_threaded (&response_start, response_storage) < 0)
-        {
-          size_t old_count;
-          int shed_prompt = 0;
-
-          if (esc_interrupted)
-            {
-              /* ESC aborted this turn only: the conversation, the
-                 context, and the session all stay, so the flags clear
-                 before the loop's idle-exit check can act on them. A
-                 one-shot has no next turn, so it ends the run
-                 cancelled. */
-              esc_interrupted = 0;
-              interrupted = 0;
-              if (one_shot)
-                agent_exit_status = EXIT_CANCELLED;
-              else
-                continue;
-            }
-          old_count = msg_count ();
-          msg_drop_oldest ();
-          if (old_count == msg_count () && msg_count () > 0
-              && msg_at (msg_count () - 1)->role == ROLE_USER)
-            {
-              /* Nothing older can go; forget this unsent prompt so the
-                 conversation stays sendable for the next turn. */
-              msg_shed_last_user ();
-              shed_prompt = 1;
-            }
-          if ((old_count == msg_count () && !shed_prompt) || one_shot)
-            {
-              if (agent_exit_status == EXIT_SUCCESS)
-                return 1;
-              return one_shot ? agent_exit_status : 1;
-            }
-          continue;
-        }
-      {
-        int result;
-        int round;
-        int pending_round = 0;
-        /* Each notice fires at most once per turn: a failed request that
-           retries (round--) must not send a second copy. */
-        int wrapup_sent = 0;
-        int final_sent = 0;
-
-        result = process_response (response_start);
-        if (result < 0)
-          {
-            if (agent_exit_status == EXIT_SUCCESS)
-              return 1;
-            return one_shot ? agent_exit_status : 1;
-          }
-        pending_round = result;
-        for (round = 1; result == 1; round++)
-          {
-            if (round == max_tool_rounds)
-              {
-                print_formatted ("\n[AI Response]: Stopped after %d tool rounds; raise AI_TOOL_ROUNDS for longer tasks.\n",
-                                 max_tool_rounds);
-                result = 0;
-                break;
-              }
-            /* The final-round notice outranks the soft one when both fall
-               on the same round: one message, the sharper rule. */
-            if (wrapup_rounds > 0 && !final_sent && round == max_tool_rounds - 1)
-              {
-                final_sent = 1;
-                if (add_wrapup_notice (round) < 0)
-                  return 1;
-              }
-            else if (wrapup_rounds > 0 && !wrapup_sent && round == wrapup_rounds)
-              {
-                wrapup_sent = 1;
-                if (add_wrapup_notice (round) < 0)
-                  return 1;
-              }
-            response_start = NULL;
-            reap_jobs ();
-            /* Loop round k issues response k+1: the indicators count the
-               response in flight, 1-based, so the limit's last request
-               reads round_limit/round_limit and the round a retry resends
-               (round-- above) republishes the same number. */
-            round_current = round + 1;
-            if (transport_call_endpoint_threaded (&response_start, response_storage) < 0)
-              {
-                size_t old_count;
-
-                if (esc_interrupted)
-                  {
-                    /* Same contract as the first-request site: the turn
-                       stops, the session stays, and the flags clear so
-                       the next prompt runs. */
-                    esc_interrupted = 0;
-                    interrupted = 0;
-                    if (one_shot)
-                      agent_exit_status = EXIT_CANCELLED;
-                    else
-                      {
-                        result = 0;
-                        break;
-                      }
-                  }
-                old_count = msg_count ();
-                msg_drop_oldest ();
-                if (old_count == msg_count () || one_shot)
-                  {
-                    if (agent_exit_status == EXIT_SUCCESS)
-                      return 1;
-                    return one_shot ? agent_exit_status : 1;
-                  }
-                round--;
-                continue;
-              }
-            result = process_response (response_start);
-            if (result < 0)
-              {
-                if (agent_exit_status == EXIT_SUCCESS)
-                  return 1;
-                return one_shot ? agent_exit_status : 1;
-              }
-          }
-        if (pending_round == 0 && add_pending_request_steering () < 0)
-          return 1;
-      }
+      turn_status = run_conversation_turn ();
+      if (turn_status == TURN_NEXT)
+        continue;
+      if (turn_status != TURN_DONE)
+        return turn_status;
       if (one_shot)
         break;
     }
