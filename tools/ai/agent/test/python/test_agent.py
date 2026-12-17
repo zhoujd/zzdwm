@@ -1597,16 +1597,39 @@ class AgentTests(AgentHarness):
         compacted = result.stdout.index("[context] Compacted")
         self.assertLess(folding, compacted)
         window = result.stdout[folding:compacted]
-        self.assertIn("[AI request active]", window)
+        # The fold runs between the turn's rounds, so the banner keeps the
+        # round/wrap-up segments: a mature session folds before nearly
+        # every request, and a banner that went roundless mid-turn would
+        # blank the working indicators for most of the wait time.
+        self.assertIn("[AI request active, round 1/128, wrapup 1/16]", window)
         self.assertIn("[AI request inactive]", window)
-        # The fold is a side request, not a model round: its banner stays
-        # roundless instead of claiming the turn's current round.
-        self.assertNotIn("[AI request active, round", window)
         # The fold lands between one response's stream and the reprint
         # check, so the response that triggered it must still print
         # exactly once.
         for index in range(1, 14):
             self.assertLessEqual(result.stdout.count(f"answer-{index:02d}"), 1)
+
+    def test_auto_compaction_fold_keeps_the_midturn_round(self):
+        # The fold that lands between rounds k and k+1 of one long turn is
+        # the case the working indicators exist for: the banner — and the
+        # TUI border that parses it — must keep the round segments through
+        # the fold's wait, not reset to a roundless wait that reads as if
+        # the round info had been lost (this is what a full window does
+        # for the rest of the turn, one fold before nearly every request).
+        responses = [tool_response(f"echo round-{index}", call_id=f"call-{index}")
+                     for index in range(1, 13)]
+        responses.append(text_response("done"))
+        result, endpoint = self.run_agent(
+            responses, "go\n\n/exit\n\n", full_access=True, timeout=90,
+            summarize_response=text_response("folded summary"))
+        self.assertIn("[context] Folding", result.stdout)
+        self.assertIn("[context] Compacted", result.stdout)
+        folding = result.stdout.index("[context] Folding")
+        compacted = result.stdout.index("[context] Compacted")
+        window = result.stdout[folding:compacted]
+        self.assertIn("[AI request active, round 11/128, wrapup 11/16]", window)
+        self.assertIn("[AI request inactive]", window)
+        self.assertIn("done", result.stdout)
 
     def test_esc_during_compaction_fold_keeps_the_session(self):
         # ESC is the interrupt gesture while the agent is busy, and a

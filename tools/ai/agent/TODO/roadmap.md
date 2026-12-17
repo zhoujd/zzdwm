@@ -413,12 +413,17 @@ out of the printed per-request banner — the same bargain the `[jobs] `
 segment already makes, and the reparsed banner republishes the border
 each round with no new cross-process state. The wrap-up pair counts
 the same round against AI_WRAPUP_ROUNDS, capped at the limit, and is
-omitted when the advisory is off; the compaction fold's side request
-is not a model round, so its banner and wait keep the roundless text,
-and the turn loop republishes before its next request — pinned by the
-re-pinned pty choreography, a two-round heartbeat test with an
-advisory-off leg, a tmux border test counting round 2/128, the fold
-test asserting the roundless banner, and the doc pair
+omitted when the advisory is off; the compaction fold runs between
+the turn's rounds and keeps the segments — the counter reads the
+rounds consumed, holding until the turn's next request advances it
+(a same-day revision after live use: the first landing zeroed the
+state for the fold's side request, and a full window folds before
+nearly every request, so the blank wait dominated a mature turn and
+the round info read as lost) — pinned by the re-pinned pty
+choreography, a two-round heartbeat test with an advisory-off leg, a
+tmux border test counting round 2/128, two fold tests asserting the
+carried segment (round 1 between single-round turns, round 11
+mid-turn in a 12-round tool turn), and the doc pair
 (doc/config.md format paragraph, doc/endpoint.md reconnect example).
 
 ## Tier 2 — bigger bets

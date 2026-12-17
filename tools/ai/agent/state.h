@@ -54,9 +54,11 @@ extern bool full_access;
    round segment the TUI parses into its working border). round_current
    is the response in flight, 1-based within its turn: the initial
    request is 1, follow-up k is k+1, the limit's last request is
-   round_limit. 0 means no model round is in flight — the compaction
-   fold's side request clears it so its wait drops the segment, and the
-   turn loop republishes the real round before its next request.
+   round_limit. 0 means no round is in flight yet (process start, before
+   the turn's first request) and the wait drops the segment. The
+   compaction fold runs between the turn's rounds and deliberately
+   leaves the counter as the turn left it, so a fold's wait keeps the
+   segments under their rounds-consumed reading.
    round_limit mirrors max_tool_rounds and wrapup_limit wrapup_rounds
    (0: the wrap-up advisory is off, the wrapup pair is then omitted).
    All written by ai.c before each request, all main-thread only. */

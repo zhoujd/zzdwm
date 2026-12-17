@@ -78,9 +78,9 @@ static int live_steering_active;
 static int ai_request_active;
 static time_t ai_request_started;
 /* The round/wrap-up segment each request's banner carries — ", round
-   3/128, wrapup 3/16", empty for the compaction fold's roundless side
-   request — captured verbatim so the working status composes the same
-   text the plain-terminal heartbeat shows. */
+   3/128, wrapup 3/16", empty when no round is in flight yet — captured
+   verbatim so the working status composes the same text the
+   plain-terminal heartbeat shows. */
 static char ai_round_progress[40];
 /* The backend's network-retry notice ([reconnecting ...) raises this and
    [AI reconnected] — or the request's own end — lowers it, so while the
@@ -1290,8 +1290,8 @@ display_agent_line (const char *line)
       ai_request_started = time (NULL);
       /* The banner carries the round in flight when one is; capture its
          segment verbatim so the border composes the same text the
-         plain-terminal heartbeat prints. The roundless form (the
-         compaction fold's side request) leaves the segment empty. */
+         plain-terminal heartbeat prints. A roundless banner (no round
+         requested yet this process) leaves the segment empty. */
       if (length > 18 && line[length - 1] == ']')
         snprintf (ai_round_progress, sizeof (ai_round_progress), "%.*s", (int)(length - 19),
                   line + 18);

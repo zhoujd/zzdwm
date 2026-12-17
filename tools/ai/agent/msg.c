@@ -1020,11 +1020,11 @@ msg_compact (size_t start, size_t end)
      border) and ESC or Ctrl+C can unwind it. Buffered, single-shot,
      nothing streamed: this is internal bookkeeping, and a failure simply
      falls back to plain pruning. Single attempt, so its reason line is a
-     final one. The fold is a side request, not a model round: clearing
-     the in-flight round drops the round/wrap-up segments from the wait's
-     indicators while it runs, and the turn loop republishes the real
-     round before its next request. */
-  round_current = 0;
+     final one. The fold runs between the turn's rounds k and k+1, so the
+     round state stays as the turn left it: the wait's indicators keep
+     the round/wrap-up segments (under their rounds-consumed reading)
+     instead of going blank mid-turn, and the turn loop republishes the
+     next round before its request. */
   {
     int fold_result = transport_post_endpoint_threaded (body, buffer.length, &response, reply);
 

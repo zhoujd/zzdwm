@@ -3,9 +3,14 @@
 Status: done (2026-12-17) — landed as a direct maintainer edit. The
 round and wrap-up counters ride every indicator that names a wait:
 the tty heartbeat (both wordings), the TUI border, the F2 steering
-row, and the per-request banner; the compaction fold's side request
-keeps the roundless text it always printed. Full suite green on the
-landed tree; publish followed.
+row, and the per-request banner. Revised the same day from live
+use: the first landing zeroed the round state for the compaction
+fold's side request, and a real TUI session showed the result —
+once the message window fills it stays full, so a fold runs before
+nearly every request and the blank `AI is working (Ns)` border
+dominated the turn (the round info visible only in the turn's
+beginning, before the first fold). The fold now keeps the turn's
+counter. Full suite green on the landed tree; publish followed.
 
 Goal:
 
@@ -48,8 +53,9 @@ Proposal:
   `ai_round_progress`, the same banner-parse bargain the `[jobs] `
   segment already makes — the TUI is a separate process and the
   printed line is its only channel. The scan is a prefix match, so
-  the fold's roundless `[AI request active]` still parses (to an
-  empty segment) rather than being missed.
+  a roundless banner (no round in flight yet, e.g. a resumed
+  session whose window folds before the turn's first request) still
+  parses, to an empty segment, rather than being missed.
 - Every indicator splices the same segment: the tty wait heartbeat
   in both wordings (transport.c:1571, `[AI is working (Ns, round
   3/128, wrapup 3/16)]` / `[AI is reconnecting (...)]`, the erase
@@ -58,19 +64,29 @@ Proposal:
   ` Live steering - AI is working (Ns, ...) ` (tui.c:704). Because
   the banner is reparsed per request, the border republishes each
   round without any new cross-process state.
-- The compaction fold's side request is not a model round:
-  `round_current = 0` before it (msg.c:1027) keeps the fold's banner
-  and any wait during it at today's exact roundless text, and the
-  turn loop republishes before its next request.
+- The compaction fold runs between the turn's rounds k and k+1, and
+  it deliberately leaves the round state as the turn left it
+  (msg.c:1022-1027): the fold's banner and wait keep the segments —
+  the counter reads the rounds the turn has consumed, holding at k
+  until the loop's next request advances it to k+1. The first
+  landing instead zeroed the state for the fold (a side request is
+  not a model round), which read as the info being lost: a full
+  window folds before nearly every request, so the blank wait
+  dominated a mature turn. `0` now only means no round has been
+  requested yet this process, which the segment renderer drops.
 - Doc: doc/config.md gains the format paragraph (the worked example
   `AI is working (12s, round 3/128, wrapup 3/16)`, the capping, the
-  omission, the fold's roundless wait); doc/endpoint.md's reconnect
-  example shows the segment.
+  omission, the fold holding the consumed count); doc/endpoint.md's
+  reconnect example shows the segment.
 - Tests: the pty choreography pins re-pinned to the new heartbeat
   text; `test_waiting_heartbeat_counts_the_turns_rounds` (two model
   rounds on a slow response, asserting `round 2/128, wrapup 2/16`,
   and a second leg with `AI_WRAPUP_ROUNDS=0` asserting the pair
   gone); `test_tui_working_border_counts_the_round` (tmux, pinning
-  the border's `round 2/128, wrapup 2/16`); the fold test pins the
-  roundless banner (the round segment assertably absent); and the
-  fresh-line banner test re-pins on `round 3/128, wrapup 3/16`.
+  the border's `round 2/128, wrapup 2/16`); the two fold tests pin
+  the carried segment (`test_auto_compaction_fold_is_announced_…`
+  asserting `round 1/128` in the fold window, and
+  `test_auto_compaction_fold_keeps_the_midturn_round` asserting
+  `round 11/128, wrapup 11/16` for a mid-turn fold of a 12-round
+  tool turn); and the fresh-line banner test re-pins on
+  `round 3/128, wrapup 3/16`.

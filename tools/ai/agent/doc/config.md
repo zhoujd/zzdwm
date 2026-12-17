@@ -33,8 +33,9 @@ defaults. The environment carries the same keys either way:
   `AI is working (12s, round 3/128, wrapup 3/16)`: the response in flight,
   1-based within its turn, against the round limit and against the wrap-up
   advisory (capped at `16/16` once past it; the wrapup pair is omitted when
-  the advisory is off). The compaction fold's side request carries no model
-  round, so its wait shows the elapsed only.
+  the advisory is off). A compaction fold runs between the turn's rounds
+  and keeps the segments — the counter reads the rounds consumed so far,
+  holding there until the turn's next request advances it.
 * `AI_THINKING`: `reasoning_effort` sent with every request — `off`, `low`,
   `high`, or `max` — to bound how deeply the model thinks. `off` sends
   `reasoning_effort: none`, asking the model not to think at all, and an
