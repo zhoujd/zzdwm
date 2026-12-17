@@ -24,10 +24,13 @@ jobs:
   linux-test:
     runs-on: ubuntu-latest
     # make test is sleep-dominated (2s stub API/command timeouts per
-    # agent run) and takes ~20 min locally all by itself, so a 20-min
-    # job could no longer cover apt + build + the suite once the
-    # --load tests landed and the run was cancelled mid-suite.
-    timeout-minutes: 40
+    # agent run) and grows with the suite: the CI runs of 2026-12-14
+    # through 2026-12-16 measured 33.4-37.4 min for this job, the
+    # build-and-test step alone 2221s — ~93% of the old 40-min cap,
+    # so the next batch of tests cancels mid-suite again. The repo is
+    # public, so a higher cap costs nothing on healthy runs and only
+    # bounds the hang case (python can hang at exit) harder.
+    timeout-minutes: 60
     defaults:
       run:
         working-directory: tools/ai/agent
