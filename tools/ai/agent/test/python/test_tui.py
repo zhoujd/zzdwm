@@ -75,21 +75,21 @@ class TuiTests(AgentHarness):
         output += read_until(master, b"[live steering active]", 10)
         # The 3s heartbeat reserves its row; the typed line echoes onto the
         # row below it instead of sharing the counter's.
-        output += read_until(master, b"[waiting for the model... 3s]", 10)
+        output += read_until(master, b"[AI is working (3s, round 1/128, wrapup 1/16)]", 10)
         os.write(master, b"use smaller functions")
         # The 6s repaint must put the counter back on its own row and
         # re-echo the input line below it, not overwrite the typed text.
-        output += read_until(master, b"[waiting for the model... 6s]", 10)
+        output += read_until(master, b"[AI is working (6s, round 1/128, wrapup 1/16)]", 10)
         # Content arrives when the 8s hold ends; it must reclaim the
         # heartbeat row before the response prints.
         output += read_until(master, b"[live steering queued]: use smaller functions", 15)
         os.write(master, b"/exit\r")
         output += read_until(master, b"[bye]", 5)
         self.assertIn(
-            b"\r\33[K[waiting for the model... 3s] \r\r\nuse smaller functions", output
+            b"\r\33[K[AI is working (3s, round 1/128, wrapup 1/16)] \r\r\nuse smaller functions", output
         )
         self.assertIn(
-            b"[waiting for the model... 6s] \r\33[1B\33[Kuse smaller functions", output
+            b"[AI is working (6s, round 1/128, wrapup 1/16)] \r\33[1B\33[Kuse smaller functions", output
         )
         self.assertIn(b"\33[1A\33[Muse smaller functions", output)
         self.assertIn(b"[AI Response]", output)
@@ -127,13 +127,13 @@ class TuiTests(AgentHarness):
         # The line is typed first, so the 3s heartbeat's first show must
         # re-echo it on the input row below the counter it reserves.
         os.write(master, b"use smaller functions")
-        output += read_until(master, b"[waiting for the model... 3s]", 10)
+        output += read_until(master, b"[AI is working (3s, round 1/128, wrapup 1/16)]", 10)
         os.write(master, b"\r")
         output += read_until(master, b"[live steering queued]: use smaller functions", 10)
         os.write(master, b"/exit\r")
         output += read_until(master, b"[bye]", 5)
         self.assertIn(
-            b"\r\33[K[waiting for the model... 3s] \r\r\nuse smaller functions", output
+            b"\r\33[K[AI is working (3s, round 1/128, wrapup 1/16)] \r\r\nuse smaller functions", output
         )
         self.assertIn(b"\33[1A\33[Muse smaller functions\r\r\n", output)
         self.assertIn(b"[AI Response]", output)
@@ -182,7 +182,7 @@ class TuiTests(AgentHarness):
         output = b""
         output += read_until(master, b"[You]: ", 10)
         os.write(master, b"hello\r")
-        output += read_until(master, b"[waiting for the model... 3s]", 10)
+        output += read_until(master, b"[AI is working (3s, round 1/128, wrapup 1/16)]", 10)
         # The empty stream closes at 5s; the notice must appear as a
         # later-show repaint of that same row, not a new line.
         output += read_until(master, b"[retrying in 1s (attempt 2/5)]", 10)
@@ -193,13 +193,13 @@ class TuiTests(AgentHarness):
         # heartbeat repaint after it on the same row.
         self.assertIn(b"\r\33[1A\33[K[retrying in 1s (attempt 2/5)]", output)
         notice = output.find(b"[retrying in 1s (attempt 2/5)]")
-        beat = output.find(b"[waiting for the model... 6s]")
+        beat = output.find(b"[AI is working (6s, round 1/128, wrapup 1/16)]")
         self.assertGreater(beat, notice)
-        self.assertIn(b"\r\33[1A\33[K[waiting for the model... 6s]", output)
+        self.assertIn(b"\r\33[1A\33[K[AI is working (6s, round 1/128, wrapup 1/16)]", output)
         # No row stacking: between the first heartbeat and the response
         # header, the only newlines are the first show's row reserve and
         # the header's own break, and the row is deleted exactly once.
-        start = output.find(b"[waiting for the model... 3s]")
+        start = output.find(b"[AI is working (3s, round 1/128, wrapup 1/16)]")
         end = output.find(b"[AI Response]")
         window = output[start:end]
         self.assertGreater(end, 0)
@@ -255,14 +255,14 @@ class TuiTests(AgentHarness):
         # are the first show's row reserve and the exit's line break below
         # the row delete, and that delete is the only one. Every heartbeat
         # and retry notice between them repaints the same row.
-        start = output.find(b"[waiting for the model... 3s]")
+        start = output.find(b"[AI is working (3s, round 1/128, wrapup 1/16)]")
         end = output.find(b"error: receive response")
         self.assertGreater(start, 0)
         self.assertGreater(end, start)
         window = output[start:end]
         self.assertEqual(window.count(b"\r\n"), 2)
         self.assertEqual(window.count(b"\33[M"), 1)
-        self.assertGreaterEqual(window.count(b"[waiting for the model"), 3)
+        self.assertGreaterEqual(window.count(b"[AI is working"), 3)
         self.assertGreaterEqual(window.count(b"[retrying"), 2)
         # The exit's single row delete sits right before the intact error
         # line, and the closing marker follows it with nothing interleaved.
@@ -298,12 +298,12 @@ class TuiTests(AgentHarness):
         output = b""
         output += read_until(master, b"[You]: ", 10)
         os.write(master, b"hello\r")
-        output += read_until(master, b"[reconnecting... 3s]", 10)
+        output += read_until(master, b"[AI is reconnecting (3s, round 1/128, wrapup 1/16)]", 10)
         output += read_until(master, b"[AI request inactive]", 30)
         os.write(master, b"/exit\r")
         output += read_until(master, b"[bye]", 5)
-        self.assertIn(b"[reconnecting... 3s]", output)
-        self.assertNotIn(b"[waiting for the model", output)
+        self.assertIn(b"[AI is reconnecting (3s, round 1/128, wrapup 1/16)]", output)
+        self.assertNotIn(b"[AI is working", output)
         self.assertGreaterEqual(output.count(b"[reconnecting in"), 2)
         self.assertIn(b"error: connect", output)
 
@@ -2414,7 +2414,7 @@ class TuiTests(AgentHarness):
             extra_env={"AI_TIMEOUT_SECONDS": "10"},
             timeout=30,
         )
-        self.assertRegex(result.stdout, r"\[waiting for the model\.\.\. \d+s\]")
+        self.assertRegex(result.stdout, r"\[AI is working \(\d+s, round 1/128, wrapup 1/16\)\]")
         self.assertIn("late", result.stdout)
         self.assertEqual(len(endpoint.requests), 1)
 
@@ -2430,6 +2430,33 @@ class TuiTests(AgentHarness):
         self.assertIn("quick", result.stdout)
         self.assertEqual(len(endpoint.requests), 1)
 
+    def test_waiting_heartbeat_counts_the_turns_rounds(self):
+        # The heartbeat names the round in flight — the second response of
+        # a tool-calling turn is round 2 of the round limit, the wrap-up
+        # pair tracking the same count — and the banner beside it carries
+        # the same segment the TUI turns into its border. With the
+        # advisory off the wrapup pair drops out.
+        result, endpoint = self.run_agent(
+            [tool_response("true"), SlowResponse(["late\n"], interval=4.5), text_response("done")],
+            "go\n\n/exit\n\n",
+            full_access=True,
+            extra_env={"AI_TIMEOUT_SECONDS": "10"},
+            timeout=30,
+        )
+        self.assertRegex(result.stdout, r"\[AI is working \(\d+s, round 2/128, wrapup 2/16\)\]")
+        self.assertIn("[AI request active, round 1/128, wrapup 1/16]", result.stdout)
+        self.assertIn("[AI request active, round 2/128, wrapup 2/16]", result.stdout)
+        self.assertEqual(len(endpoint.requests), 2)
+        quiet, _ = self.run_agent(
+            [tool_response("true"), SlowResponse(["late\n"], interval=4.5), text_response("done")],
+            "go\n\n/exit\n\n",
+            full_access=True,
+            extra_env={"AI_TIMEOUT_SECONDS": "10", "AI_WRAPUP_ROUNDS": "0"},
+            timeout=30,
+        )
+        self.assertRegex(quiet.stdout, r"\[AI is working \(\d+s, round 2/128\)\]")
+        self.assertNotIn(", wrapup", quiet.stdout)
+
     def test_waiting_heartbeat_is_silent_under_ui_mode(self):
         # The TUI draws its own working counter in the pane border; the
         # backend must not interleave plain-terminal heartbeat lines into
@@ -2441,7 +2468,7 @@ class TuiTests(AgentHarness):
             extra_env={"AI_TIMEOUT_SECONDS": "10"},
             timeout=30,
         )
-        self.assertNotIn("waiting for the model", result.stdout)
+        self.assertNotIn("AI is working", result.stdout)
         self.assertIn("late", result.stdout)
         self.assertEqual(len(endpoint.requests), 1)
 
@@ -2485,10 +2512,58 @@ class TuiTests(AgentHarness):
         output = ""
         while time.monotonic() < deadline:
             output = self.capture_tui(server)
-            if "AI is working (2s)" in output:
+            if "AI is working (2s, round 1/128, wrapup 1/16)" in output:
                 break
             time.sleep(0.2)
-        self.assertIn("AI is working (2s)", output)
+        self.assertIn("AI is working (2s, round 1/128, wrapup 1/16)", output)
+
+    def test_tui_working_border_counts_the_round(self):
+        # The border's round pair re-reads each request's banner: the
+        # second response of a tool-calling turn shows round 2 while it
+        # waits, not the round 1 the first banner carried.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI working status")
+        with tempfile.TemporaryDirectory() as workspace:
+            endpoint = Endpoint(
+                [tool_response("true"), SlowResponse(["late\n"], interval=4.0), text_response("done")]
+            )
+            self.addCleanup(endpoint.thread.join, timeout=2)
+            self.addCleanup(endpoint.close)
+            server = f"ai-tui-round-{os.getpid()}"
+            quiet_tmux_kill_server()
+            self.addCleanup(quiet_tmux_kill_server)
+            environment = os.environ.copy()
+            environment.update(
+                {
+                    "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                    "AI_TIMEOUT_SECONDS": "10",
+                    "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                    "PATH": os.environ["PATH"],
+                }
+            )
+            subprocess.run(
+                [
+                    "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                    "-n", server, TUI_EXECUTABLE, "tui", "-C", workspace,
+                    "--full-access",
+                ],
+                env=environment,
+                check=True,
+                timeout=5,
+            )
+            self.addCleanup(quiet_tmux_kill_session, server)
+            time.sleep(0.3)
+            subprocess.run(
+                ["tmux", "send-keys", "-t", server, "go", "Enter"], check=True, timeout=5
+            )
+            deadline = time.monotonic() + 10
+            output = ""
+            while time.monotonic() < deadline:
+                output = self.capture_tui(server)
+                if "AI is working (2s, round 2/128, wrapup 2/16)" in output:
+                    break
+                time.sleep(0.2)
+            self.assertIn("AI is working (2s, round 2/128, wrapup 2/16)", output)
 
     def test_tui_reconnect_border_names_a_down_network(self):
         # While the endpoint is down the border's wait is a reconnect, not

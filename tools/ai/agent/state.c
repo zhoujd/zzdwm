@@ -9,6 +9,9 @@ volatile sig_atomic_t agent_exit_status;
 int one_shot;
 int ui_mode;
 bool full_access; /* Always default to secure mode */
+int round_current;
+int round_limit;
+int wrapup_limit;
 
 /* The trust list: whole first words, one fixed slot each. Everything
    about it is session-scoped — plain storage, no allocation, no file. */

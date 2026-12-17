@@ -2841,6 +2841,12 @@ ai_main (int argc, char **argv)
         attachment_count = 0;
       response_start = NULL;
       reap_jobs ();
+      /* The working indicators name the round in flight: this turn's
+         first request is round 1, and the limits ride along so every
+         later round of the turn publishes them too. */
+      round_current = 1;
+      round_limit = max_tool_rounds;
+      wrapup_limit = wrapup_rounds;
       if (transport_call_endpoint_threaded (&response_start, response_storage) < 0)
         {
           size_t old_count;
@@ -2920,6 +2926,11 @@ ai_main (int argc, char **argv)
               }
             response_start = NULL;
             reap_jobs ();
+            /* Loop round k issues response k+1: the indicators count the
+               response in flight, 1-based, so the limit's last request
+               reads round_limit/round_limit and the round a retry resends
+               (round-- above) republishes the same number. */
+            round_current = round + 1;
             if (transport_call_endpoint_threaded (&response_start, response_storage) < 0)
               {
                 size_t old_count;

@@ -49,6 +49,21 @@ extern int one_shot;
 extern int ui_mode;
 extern bool full_access;
 
+/* Round progress for the working indicators — the plain-terminal
+   heartbeat transport.c refreshes and the banner util.c prints (whose
+   round segment the TUI parses into its working border). round_current
+   is the response in flight, 1-based within its turn: the initial
+   request is 1, follow-up k is k+1, the limit's last request is
+   round_limit. 0 means no model round is in flight — the compaction
+   fold's side request clears it so its wait drops the segment, and the
+   turn loop republishes the real round before its next request.
+   round_limit mirrors max_tool_rounds and wrapup_limit wrapup_rounds
+   (0: the wrap-up advisory is off, the wrapup pair is then omitted).
+   All written by ai.c before each request, all main-thread only. */
+extern int round_current;
+extern int round_limit;
+extern int wrapup_limit;
+
 /* Trust list: the session-scoped set of command first words the human
    answered 't' to at the approval prompt. A command whose first word is
    trusted runs without the prompt — the workspace check and the

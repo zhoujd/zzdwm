@@ -75,7 +75,7 @@ static int wait_loop_owns_output;
    endpoint, or a resolver hiccup — has the request inside its retry
    backoff, and cleared once a connection is established again. While it
    holds, the wait loop's heartbeat and the TUI's border status name the
-   wait "reconnecting" instead of "waiting for the model": the model is
+   wait "reconnecting" instead of "working": the model is
    not the thing being waited on. Server-side retries (429, 5xx, an
    empty stream) leave it clear. Plain int like wait_loop_owns_output:
    written by the worker, read by the wait loop. */
@@ -1524,7 +1524,8 @@ run_endpoint_wait (const char *raw_body, size_t raw_length, const char **respons
   {
     time_t heartbeat_start = time (NULL);
     time_t heartbeat_shown = 0;
-    char heartbeat[64];
+    char heartbeat[96];
+    char progress[40];
 
     for (;;)
       {
@@ -1560,11 +1561,14 @@ run_endpoint_wait (const char *raw_body, size_t raw_length, const char **respons
                    above the live steering input on a terminal, in place
                    otherwise. While the worker is between attempts after a
                    network-level failure, the wait is a reconnect, not the
-                   model thinking. */
+                   model thinking. The round/wrap-up segment rides both
+                   wordings from the state ai.c publishes per request. */
+                round_progress_text (progress, sizeof (progress));
                 if (network_reconnecting)
-                  snprintf (heartbeat, sizeof (heartbeat), "[reconnecting... %lds] ", waited);
+                  snprintf (heartbeat, sizeof (heartbeat), "[AI is reconnecting (%lds%s)] ", waited,
+                            progress);
                 else
-                  snprintf (heartbeat, sizeof (heartbeat), "[waiting for the model... %lds] ", waited);
+                  snprintf (heartbeat, sizeof (heartbeat), "[AI is working (%lds%s)] ", waited, progress);
                 live_input_heartbeat (heartbeat);
                 fflush (stdout);
                 heartbeat_shown = waited;

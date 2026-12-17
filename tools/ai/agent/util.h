@@ -162,6 +162,11 @@ void output_drain_deferred (void (*erase) (void), void (*show) (const char *));
    live steering active. */
 void live_steering_prompt (void);
 
+/* Render the round/wrap-up progress segment both working indicators
+   append — ", round 3/128, wrapup 3/16" — from the state ai.c publishes
+   per request, or "" when no model round is in flight. */
+void round_progress_text (char *buffer, size_t capacity);
+
 /* The terminal editor prints its prompts through this so labels keep
    their colors on redraws. */
 void print_editor_prompt (const char *text);

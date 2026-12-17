@@ -77,6 +77,11 @@ static WINDOW *input_window;
 static int live_steering_active;
 static int ai_request_active;
 static time_t ai_request_started;
+/* The round/wrap-up segment each request's banner carries — ", round
+   3/128, wrapup 3/16", empty for the compaction fold's roundless side
+   request — captured verbatim so the working status composes the same
+   text the plain-terminal heartbeat shows. */
+static char ai_round_progress[40];
 /* The backend's network-retry notice ([reconnecting ...) raises this and
    [AI reconnected] — or the request's own end — lowers it, so while the
    endpoint itself is down the border names the wait "reconnecting": the
@@ -638,15 +643,16 @@ working_wait (void)
   return waited < 0 ? 0 : waited;
 }
 
-/* The working status with the elapsed wait folded in: the reasoning phase
-   of a stream emits deltas the scanner discards, so "how long has it been
-   quiet" is the one fact the border can surface. A reconnecting wait says
-   so: the endpoint, not the model, holds it up. */
+/* The working status with the elapsed wait and the banner's round
+   progress folded in: the reasoning phase of a stream emits deltas the
+   scanner discards, so "how long has it been quiet" and "which round is
+   in flight" are the facts the border can surface. A reconnecting wait
+   says so: the endpoint, not the model, holds it up. */
 static const char *
 working_status (char *buffer, size_t capacity)
 {
-  snprintf (buffer, capacity, ai_reconnecting ? " AI is reconnecting (%lds) " : " AI is working (%lds) ",
-            working_wait ());
+  snprintf (buffer, capacity, ai_reconnecting ? " AI is reconnecting (%lds%s) " : " AI is working (%lds%s) ",
+            working_wait (), ai_round_progress);
   return buffer;
 }
 
@@ -681,7 +687,7 @@ status_border_pane (void)
 static void
 draw_pane_status (PaneId pane_id, WINDOW *border, int height, int width)
 {
-  char working[80];
+  char working[96];
   char jobs[128];
   char composed[160];
   const char *status;
@@ -694,9 +700,9 @@ draw_pane_status (PaneId pane_id, WINDOW *border, int height, int width)
          maximizes the thoughts pane the wait the hidden commands border
          carried joins the steering notice on this one border. */
       snprintf (composed, sizeof (composed),
-                ai_reconnecting ? " Live steering - AI is reconnecting (%lds) "
-                                : " Live steering - AI is working (%lds) ",
-                working_wait ());
+                ai_reconnecting ? " Live steering - AI is reconnecting (%lds%s) "
+                                : " Live steering - AI is working (%lds%s) ",
+                working_wait (), ai_round_progress);
       status = composed;
     }
   else if (pane_id == PANE_THOUGHTS && live_steering_active)
@@ -1275,11 +1281,22 @@ display_agent_line (const char *line)
       update_jobs_status (line + 7);
       return;
     }
-  if (strcmp (line, "[AI request active]") == 0)
+  if (strncmp (line, "[AI request active", 18) == 0)
     {
+      size_t length = strlen (line);
+
       state_capture = 0;
       set_input_mode (INPUT_MULTILINE);
       ai_request_started = time (NULL);
+      /* The banner carries the round in flight when one is; capture its
+         segment verbatim so the border composes the same text the
+         plain-terminal heartbeat prints. The roundless form (the
+         compaction fold's side request) leaves the segment empty. */
+      if (length > 18 && line[length - 1] == ']')
+        snprintf (ai_round_progress, sizeof (ai_round_progress), "%.*s", (int)(length - 19),
+                  line + 18);
+      else
+        ai_round_progress[0] = 0;
       set_pane_status (PANE_COMMANDS, 1);
       return;
     }
@@ -1290,6 +1307,7 @@ display_agent_line (const char *line)
          failure never prints [AI reconnected], and neither does an
          interrupt mid-backoff. */
       set_reconnecting_status (0);
+      ai_round_progress[0] = 0;
       set_pane_status (PANE_COMMANDS, 0);
       return;
     }

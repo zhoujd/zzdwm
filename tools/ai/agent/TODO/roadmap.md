@@ -399,6 +399,28 @@ reverts and the partial summary, the deletion-only refusal, journal
 replay on --continue, the pop record's worklog correction, /new
 clearing, the compaction re-log, and the TUI thoughts-pane capture).
 
+Shipped (2026-12-17) as a direct maintainer edit from
+add-working-round-progress.md: every working indicator now names the
+round in flight — the tty heartbeat and the TUI border alike gained
+`, round 3/128, wrapup 3/16` beside the elapsed seconds
+(`AI is working (12s, round 3/128, wrapup 3/16)`). The round state is
+three ints in the shared runtime-state module, published by the turn
+loop at each request site (round k issues response k+1; a retry's
+round-- republishes the same number), and one renderer in util.c
+splices the segment everywhere, so tty and TUI texts are identical by
+construction; the TUI is a separate process, so it parses the segment
+out of the printed per-request banner — the same bargain the `[jobs] `
+segment already makes, and the reparsed banner republishes the border
+each round with no new cross-process state. The wrap-up pair counts
+the same round against AI_WRAPUP_ROUNDS, capped at the limit, and is
+omitted when the advisory is off; the compaction fold's side request
+is not a model round, so its banner and wait keep the roundless text,
+and the turn loop republishes before its next request — pinned by the
+re-pinned pty choreography, a two-round heartbeat test with an
+advisory-off leg, a tmux border test counting round 2/128, the fold
+test asserting the roundless banner, and the doc pair
+(doc/config.md format paragraph, doc/endpoint.md reconnect example).
+
 ## Tier 2 — bigger bets
 
 Shipped (2026-11-23), all three, in the proposed build order:

@@ -46,7 +46,7 @@ static LiveInput live_input;
    an echo-configured terminal it owns the row directly above the steering
    input line; without one it prints in place on the current row. */
 static int heartbeat_row;
-static char heartbeat_text[64];
+static char heartbeat_text[96];
 
 static int
 take_steering (char *buffer, size_t capacity)

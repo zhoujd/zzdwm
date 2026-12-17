@@ -567,10 +567,31 @@ output_drain_deferred (void (*erase) (void), void (*show) (const char *))
     }
 }
 
+/* The round/wrap-up segment the working indicators share: ", round
+   3/128, wrapup 3/16" when a model round is in flight, "" otherwise (the
+   compaction fold's side request), and no wrapup pair when the advisory
+   is off. The wrapup numerator caps at its limit so a run past the
+   advisory reads 16/16 — in the wrap-up zone — rather than 17/16. */
+void
+round_progress_text (char *buffer, size_t capacity)
+{
+  buffer[0] = 0;
+  if (round_current <= 0)
+    return;
+  if (wrapup_limit > 0)
+    snprintf (buffer, capacity, ", round %d/%d, wrapup %d/%d", round_current, round_limit,
+              round_current < wrapup_limit ? round_current : wrapup_limit, wrapup_limit);
+  else
+    snprintf (buffer, capacity, ", round %d/%d", round_current, round_limit);
+}
+
 void
 live_steering_prompt (void)
 {
-  print_formatted ("[AI request active]\n[live steering active]\n");
+  char progress[40];
+
+  round_progress_text (progress, sizeof (progress));
+  print_formatted ("[AI request active%s]\n[live steering active]\n", progress);
 }
 
 void

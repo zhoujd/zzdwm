@@ -27,6 +27,14 @@ defaults. The environment carries the same keys either way:
   result could be read. The wrap-up message names a reading-only stall
   when no `search_replace` has landed yet — endless collecting is the exact
   drift this guard exists for. Default: 16; `0` disables both notices.
+
+  Both limits surface live in the working indicators — the plain-terminal
+  heartbeat and the TUI's working border — as
+  `AI is working (12s, round 3/128, wrapup 3/16)`: the response in flight,
+  1-based within its turn, against the round limit and against the wrap-up
+  advisory (capped at `16/16` once past it; the wrapup pair is omitted when
+  the advisory is off). The compaction fold's side request carries no model
+  round, so its wait shows the elapsed only.
 * `AI_THINKING`: `reasoning_effort` sent with every request — `off`, `low`,
   `high`, or `max` — to bound how deeply the model thinks. `off` sends
   `reasoning_effort: none`, asking the model not to think at all, and an

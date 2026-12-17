@@ -167,9 +167,15 @@ class AgentTests(AgentHarness):
         )
         # The raw tail updates the partial-line flag, so the very next
         # notice steps to a fresh line (pre-fix it glued as
-        # "abcdef[AI request active]").
-        self.assertNotIn("abcdef[AI request active]", result.stdout)
-        self.assertIn("abcdef\n[AI request active]", result.stdout)
+        # "abcdef[AI request active, ...]"): the third request's banner
+        # follows the nearest job-log tail with exactly one newline
+        # between them — never abutting the unterminated tail.
+        banner = result.stdout.find("[AI request active, round 3/128")
+        tail = result.stdout.rfind("abcdef", 0, banner)
+        self.assertGreater(banner, -1)
+        self.assertGreater(tail, -1)
+        self.assertEqual(result.stdout[tail + len("abcdef"):banner], "\n")
+        self.assertIn("[AI request active, round 3/128, wrapup 3/16]", result.stdout)
 
     def test_clean_without_home_sweeps_tmp_only(self):
         home = tempfile.mkdtemp()
@@ -1593,6 +1599,9 @@ class AgentTests(AgentHarness):
         window = result.stdout[folding:compacted]
         self.assertIn("[AI request active]", window)
         self.assertIn("[AI request inactive]", window)
+        # The fold is a side request, not a model round: its banner stays
+        # roundless instead of claiming the turn's current round.
+        self.assertNotIn("[AI request active, round", window)
         # The fold lands between one response's stream and the reprint
         # check, so the response that triggered it must still print
         # exactly once.
