@@ -30,7 +30,7 @@
   "- Never use cat, head, tail, sed, awk, or echo to read or edit workspace "  \
   "files.\n"                                                                   \
   "- Use read_file (with offset/limit instead of sed -n or head; check the "   \
-  "returned line range in case output truncated) and list_dir.\n"              \
+  "returned line range for truncation) and list_dir.\n"                        \
   "- Re-read rather than guess: read all target regions immediately before "   \
   "each search_replace patch (never chain patches to a modified file without " \
   "re-reading) and read headers/callees to verify exact signatures.\n"         \
@@ -49,6 +49,8 @@
   "- Use terminal for short, non-interactive synchronous commands (one per "   \
   "call; set --no-pager or PAGER=cat, limit output, never assume cwd or env "  \
   "persists).\n"                                                               \
+  "- Put scratch files, test binaries, and logs in /tmp (never in the "        \
+  "workspace); remove any temporary files before finishing.\n"                 \
   "- Keep head, tail, awk, or sed in terminal only for piping command "        \
   "output or reading external paths like job logs.\n"                          \
   "- Never launch interactive TUIs/editors or conceal/misrepresent output.\n"  \
