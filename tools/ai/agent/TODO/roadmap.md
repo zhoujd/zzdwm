@@ -426,6 +426,27 @@ carried segment (round 1 between single-round turns, round 11
 mid-turn in a 12-round tool turn), and the doc pair
 (doc/config.md format paragraph, doc/endpoint.md reconnect example).
 
+Shipped (2026-12-17) from surface-read-truncation.md (the read
+window now tells the truth about itself): tool_read_file captures
+whole numbered lines only — a line that will not fit the 64 KiB
+output window is skipped but still counted, the scan runs to the
+file's true total, and the memcpy is gated on a needed size
+computed from the snprintf return instead of clipping mid-line at
+the cap; the status prints the windowed form ("[file read: f,
+lines 1-N of 70000]") whenever the reply is a window — cap
+truncation, a limit, or an offset — reports the overflow case
+explicitly when not even line 1 fits, and keeps the plain
+"%ld line%s" count for a whole file returned in one window, with
+the offset clamped to >= 1 before the status math so "lines 0-..."
+can never print; the ai.c read_file description gained the matching
+clause (a line-range status means the file continues past the last
+returned line — continue reading with offset), so the guidance
+prompt.c already gives is finally answerable; pinned by two
+test_tools.py tests — a 70000-line file whose reply must end on a
+whole line with N under the total, and a 65534-byte single line
+asserting the overflow form — with both existing status pins (the
+plain 3-line reply and the lines 2-3 of 5 offset window) unchanged.
+
 ## Tier 2 — bigger bets
 
 Shipped (2026-11-23), all three, in the proposed build order:

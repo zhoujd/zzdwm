@@ -1,3 +1,7 @@
+Status: done (2026-12-17) — landed as sketched: whole-line capture,
+the windowed status, and the ai.c description clause, pinned by the
+two new test_tools.py tests.
+
 The read ledger pins which files the model has already seen; the
 read tool still misreports how much of each file that was. A
 default full read that fills the 64 KiB capture window reports only

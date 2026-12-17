@@ -109,7 +109,13 @@ tool_read_file (const char *root, const char *path, long offset, long limit, Too
   size_t captured = 0;
   long number = 0;
   long returned = 0;
+  long overflow_line = 0;
   int counting = 0;
+
+  /* The status prints the offset as the first returned line, so a caller
+     passing 0 or less must never surface as "lines 0-...". */
+  if (offset < 1)
+    offset = 1;
 
   result->body = output;
   result->body_length = 0;
@@ -152,21 +158,36 @@ tool_read_file (const char *root, const char *path, long offset, long limit, Too
       if (used >= sizeof (numbered))
         used = sizeof (numbered) - 1;
       if (captured + used > sizeof (output) - 1)
-        used = sizeof (output) - 1 - captured;
+        {
+          /* The window ends on whole numbered lines: a line that would not
+             fit is skipped, never clipped mid-text, so the status range
+             names exactly where the model should continue with offset. */
+          if (returned == 0)
+            overflow_line = number;
+          counting = 1;
+          continue;
+        }
       memcpy (output + captured, numbered, used);
       captured += used;
       returned++;
-      /* Once the window is full, keep scanning so the status can report
-         the true line total instead of where the capture stopped. */
-      if (captured == sizeof (output) - 1 || (limit > 0 && returned == limit))
+      /* Once the window is complete, keep scanning so the status can
+         report the true line total instead of where the capture stopped. */
+      if (limit > 0 && returned == limit)
         counting = 1;
     }
   fclose (file);
   output[captured] = 0;
   result->body_length = captured;
-  if (returned != 0 && (offset > 1 || limit > 0))
+  /* A windowed reply names the line range it actually returned, whether
+     the window came from offset, limit, or the output cap; only a file
+     that fit whole in one reply keeps the plain count. */
+  if (returned != 0 && (offset > 1 || limit > 0 || returned < number - offset + 1))
     snprintf (result->status, sizeof (result->status), "[file read: %s, lines %ld-%ld of %ld]", path, offset,
               offset + returned - 1, number);
+  else if (overflow_line > 0)
+    snprintf (result->status, sizeof (result->status),
+              "[file read: %s, 0 of %ld lines: line %ld is longer than the output window]", path, number,
+              overflow_line);
   else
     snprintf (result->status, sizeof (result->status), "[file read: %s, %ld line%s]", path, returned,
               returned == 1 ? "" : "s");

@@ -804,6 +804,44 @@ class ToolTests(AgentHarness):
         self.assertNotIn("4\tfour", replies[0]["content"])
         self.assertIn("[file read: lines.txt, lines 2-3 of 5]", replies[0]["content"])
 
+    def test_read_file_window_truncation_keeps_whole_lines(self):
+        # A file wider than the 64 KiB output window comes back as whole
+        # numbered lines with a range status, so the model knows exactly
+        # where to resume with offset instead of guessing at a clipped tail.
+        workspace = self.make_workspace({"big.txt": "x\n" * 70000})
+        result, endpoint = self.run_agent(
+            [named_tool_response("read_file", {"path": "big.txt"}), text_response("done")],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint)
+        content = replies[0]["content"]
+        status = content.split("\n", 1)[0]
+        prefix = "[file read: big.txt, lines 1-"
+        self.assertTrue(status.startswith(prefix), status)
+        self.assertTrue(status.endswith(" of 70000]"), status)
+        last = int(status[len(prefix):len(status) - len(" of 70000]")])
+        self.assertLess(last, 70000)
+        # The reply tail carries the last whole returned line and nothing
+        # past it, even though the 64 KiB body itself had to be tailed.
+        self.assertTrue(content.rstrip("\n").endswith("%d\tx" % last))
+        self.assertNotIn("%d\tx" % (last + 1), content)
+
+    def test_read_file_reports_line_longer_than_window(self):
+        # A single line too long for the window returns no clipped text,
+        # just a status naming the line that overflowed.
+        workspace = self.make_workspace({"giant.txt": "z" * 65534 + "\n"})
+        result, endpoint = self.run_agent(
+            [named_tool_response("read_file", {"path": "giant.txt"}), text_response("done")],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn(
+            "[file read: giant.txt, 0 of 1 lines: line 1 is longer than the output window]",
+            replies[0]["content"],
+        )
+
     def test_read_file_reports_missing_file(self):
         result, endpoint = self.run_agent(
             [named_tool_response("read_file", {"path": "absent.txt"}), text_response("done")],
