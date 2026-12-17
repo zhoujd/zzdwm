@@ -36,8 +36,8 @@ Proposal:
   per turn, naming the response in flight), `round_limit`, and
   `wrapup_limit` live in the shared runtime-state module
   (state.h:63, state.c), written only from the main thread: the
-  initial request publishes 1 with both limits (ai.c:2645), loop
-  round k publishes k+1 (ai.c:2731), and a retry's `round--`
+  initial request publishes 1 with both limits (ai.c:1685), loop
+  round k publishes k+1 (ai.c:1771), and a retry's `round--`
   republishes the same number. `round_progress_text`
   (util.c:576) renders the one segment both worlds splice in —
   `, round 3/128` and `, wrapup 3/16` — so tty and TUI texts are

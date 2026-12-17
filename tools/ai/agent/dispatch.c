@@ -1,0 +1,1029 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#define _GNU_SOURCE
+
+#include <errno.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/stat.h>
+
+#include "cli.h"
+#include "def.h"
+#include "jobs.h"
+#include "lisp.h"
+#include "memory.h"
+#include "msg.h"
+#include "run.h"
+#include "session.h"
+#include "state.h"
+#include "steering.h"
+#include "tasks.h"
+#include "tool.h"
+#include "toolcall.h"
+#include "util.h"
+
+/* Run configuration copied once at setup and live-updated on /ask:
+   ai.c owns the originals (environment parsing, flag handling, the
+   banner, build_request's schema gates) and pushes the values here,
+   so the handlers never reach back through an extern. */
+static int command_timeout = 600;
+static int landlock_enabled = 1;
+static int subagent_depth;
+static int ask_user_enabled = 1;
+
+/* Successful search_replace calls this conversation. The wrap-up
+   notice in ai.c reads it through dispatch_patches_applied, and
+   conversation_reset clears it through dispatch_reset_patches. */
+static int patches_applied;
+
+void
+dispatch_configure (int timeout, int landlock, int subagent)
+{
+  command_timeout = timeout;
+  landlock_enabled = landlock;
+  subagent_depth = subagent;
+}
+
+void
+dispatch_set_ask_enabled (int enabled)
+{
+  ask_user_enabled = enabled;
+}
+
+void
+dispatch_reset_patches (void)
+{
+  patches_applied = 0;
+}
+
+int
+dispatch_patches_applied (void)
+{
+  return patches_applied;
+}
+
+/* Read the last `capacity` bytes of a job log for job_status; bytes
+   before that are counted as dropped so the model knows the tail rule. */
+static size_t
+read_log_tail (const char *path, char *buffer, size_t capacity, size_t *dropped)
+{
+  FILE *log = fopen (path, "rb");
+  long size;
+  size_t got = 0;
+
+  *dropped = 0;
+  if (log == NULL)
+    return 0;
+  if (fseek (log, 0, SEEK_END) == 0)
+    {
+      size = ftell (log);
+      if (size > (long)capacity)
+        {
+          *dropped = (size_t)size - capacity;
+          fseek (log, - (long)capacity, SEEK_END);
+        }
+      else
+        fseek (log, 0, SEEK_SET);
+      got = fread (buffer, 1, capacity, log);
+    }
+  fclose (log);
+  return got;
+}
+
+static int
+append_bounded_output (const ToolCall *call, const char *prefix, const char *output, size_t output_length,
+                       size_t dropped)
+{
+  char prefix_text[MAX_LINE];
+  char drop_text[64];
+  size_t tail = MODEL_OUTPUT_SIZE;
+  size_t start;
+  size_t prefix_length;
+
+  if (dropped > 0)
+    snprintf (drop_text, sizeof (drop_text), "[... first %zu bytes dropped]\n", dropped);
+  else
+    drop_text[0] = 0;
+  for (;;)
+    {
+      start = output_length > tail ? output_length - tail : 0;
+      /* A byte-aligned tail cut can split one UTF-8 character in half, and
+         the broken leading byte would then be quoted as \xNN noise even
+         though the output itself is valid UTF-8: step to the next sequence
+         start. */
+      while (start < output_length && ((unsigned char)output[start] & 0xC0) == 0x80)
+        start++;
+      prefix_length = (size_t)snprintf (prefix_text, sizeof (prefix_text), "%s\n%s%s", prefix, drop_text,
+                                        start != 0 ? "[output tail]\n" : "");
+      if (prefix_length >= sizeof (prefix_text))
+        return -1;
+      if (toolcall_append_output (call, prefix_text, output + start, output_length - start) == 0)
+        return 0;
+      if (tail <= 256)
+        return toolcall_append_result (call, "Command output could not be represented within the bounded context.");
+      tail /= 2;
+    }
+}
+
+/* The task_state tool only moves agent-held state, so it needs no
+   command approval; the echo and transcript record keep the human
+   watching. The result carries the committed list back to the model,
+   so a delta update is confirmed without waiting for the next pinned
+   request. */
+static int
+handle_task_state (ToolCall *call, const char *scope_root, char *steer)
+{
+  char error[MAX_LINE];
+  char result[MAX_TASK_RENDER + MAX_LINE];
+  const char *body;
+
+  (void) scope_root;
+  (void) steer;
+  if (tasks_apply (call->task_args, error, sizeof (error)) < 0)
+    {
+      /* The error text names ids and rules, never model text, so it
+         needs no display escape. */
+      print_formatted ("Error: %s\n", error);
+      if (toolcall_append_result (call, error) < 0)
+        return -1;
+      return 0;
+    }
+  if (!tasks_active ())
+    return toolcall_append_result (call, "Task state cleared.") < 0 ? -1 : 0;
+  body = tasks_render_body ();
+  snprintf (result, sizeof (result), "Task state updated; the pinned list now reads:\n%s", body != NULL ? body : "");
+  return toolcall_append_result (call, result) < 0 ? -1 : 0;
+}
+
+/* Echo the patch text so the human can review the exact hunks before
+   deciding; print_formatted handles the pager-style flow control and
+   print_data_line keeps control bytes from reprogramming the terminal. */
+static void
+print_patch_text (const char *patch)
+{
+  const char *line = patch;
+
+  while (*line != 0)
+    {
+      const char *end = strchr (line, '\n');
+      size_t length = end != NULL ? (size_t) (end - line) : strlen (line);
+
+      print_data_line (line, length);
+      if (end == NULL)
+        break;
+      line = end + 1;
+    }
+}
+
+/* One handler per tool kind: each answers a single call and returns 0
+   (the loop moves on to the next call) or -1 (the round aborts). `steer`
+   points into the loop's MAX_COMMAND-byte steering buffer, so the
+   decision prompts, the gated tools, and the post-execution steering
+   all share one capacity by construction; the read-only tools mark it
+   unused. The capture buffer below hoists the loop's old
+   function-static under its own name: command, job, and task tails
+   write here because 64 KiB does not fit on the stack, and nothing
+   persists between calls beyond each user's own bounded copy. */
+typedef int (*ToolHandler) (ToolCall *call, const char *scope_root, char *steer);
+
+static char output[CAPTURE_SIZE + 1];
+
+static int
+handle_read_file (ToolCall *call, const char *scope_root, char *steer)
+{
+  ToolResult tool;
+  (void) steer;
+
+  print_labeled_data ("\n[AI reads file]: ", call->path);
+  if (tool_read_file (scope_root, call->path, call->offset, call->limit, &tool) < 0
+      || tool.failed)
+    {
+      print_data_line (tool.status, strlen (tool.status));
+      if (toolcall_append_result (call, tool.status) < 0)
+        return -1;
+      return 0;
+    }
+  /* The human watches the same numbered lines the model receives,
+     written like live command output — control bytes visible as
+     \xNN, so nothing is concealed and file bytes cannot reprogram
+     the terminal. */
+  write_sanitized (tool.body, tool.body_length);
+  /* The read succeeded, so it joins the pinned ledger before the reply
+     lands: a compaction triggered while appending the reply cannot then
+     drop the fact that this file was read. */
+  msg_note_read (call->path, call->offset, call->limit, 0);
+  if (append_bounded_output (call, tool.status, tool.body, tool.body_length, 0) < 0)
+    return -1;
+  return 0;
+}
+
+static int
+handle_list_dir (ToolCall *call, const char *scope_root, char *steer)
+{
+  ToolResult tool;
+  (void) steer;
+
+  print_labeled_data ("\n[AI lists dir]: ", call->path);
+  if (tool_list_dir (scope_root, call->path, &tool) < 0 || tool.failed)
+    {
+      print_data_line (tool.status, strlen (tool.status));
+      if (toolcall_append_result (call, tool.status) < 0)
+        return -1;
+      return 0;
+    }
+  write_sanitized (tool.body, tool.body_length);
+  /* Listings join the ledger like reads: a compacted model re-lists
+     directories it already listed just as readily as it re-reads files. */
+  msg_note_read (call->path, call->offset, call->limit, 1);
+  if (append_bounded_output (call, tool.status, tool.body, tool.body_length, 0) < 0)
+    return -1;
+  return 0;
+}
+
+static int
+handle_apply_patch (ToolCall *call, const char *scope_root, char *steer)
+{
+  int execute = 0;
+  char result[MAX_LINE];
+  ToolResult tool;
+
+  char offender[PATH_MAX];
+
+  print_formatted ("\n[AI requests patch]\n");
+  print_patch_text (call->patch);
+  {
+    char codex_offender[PATH_MAX];
+
+    if (tool_patch_codex_markers (call->patch, codex_offender, sizeof (codex_offender)) == 1)
+      {
+        char safe[PATH_MAX];
+        char message[PATH_MAX + 320];
+
+        sanitize_data_text (safe, sizeof (safe), codex_offender, strlen (codex_offender));
+        print_formatted ("Patch rejected: the Codex envelope (\"%s\") is not accepted here; "
+                         "resend as SEARCH/REPLACE blocks: a path line relative to the "
+                         "workspace root, '<<<<<<< SEARCH', the exact current lines, '=======', "
+                         "the replacement lines, '>>>>>>> REPLACE'.\n",
+                         safe);
+        snprintf (message, sizeof (message),
+                  "Error: the patch uses the Codex patch format (\"%s\"); this tool applies "
+                  "SEARCH/REPLACE blocks only: a path line relative to the workspace root, "
+                  "'<<<<<<< SEARCH', the exact current lines, '=======', the replacement lines, "
+                  "'>>>>>>> REPLACE'. Resend the change in that form.",
+                  safe);
+        if (toolcall_append_result (call, message) < 0)
+          return -1;
+        return 0;
+      }
+  }
+  if (tool_patch_confined (scope_root, call->patch, offender, sizeof (offender)) < 0)
+    {
+      char safe[PATH_MAX];
+      char message[PATH_MAX + 128];
+
+      sanitize_data_text (safe, sizeof (safe), offender, strlen (offender));
+      print_formatted ("Patch blocked: %s resolves outside the workspace scope %s.\n", safe, scope_root);
+      snprintf (message, sizeof (message), "Error: %s resolves outside the workspace scope %s.",
+                safe, scope_root);
+      if (toolcall_append_result (call, message) < 0)
+        return -1;
+      return 0;
+    }
+  if (steer[0] != 0)
+    execute = 0;
+  else if (full_access)
+    execute = 1;
+  else if (run_patch_decision (&execute, steer, MAX_COMMAND) < 0)
+    return -1;
+  if (execute)
+    {
+      if (tool_apply_patch (scope_root, call->patch, &tool) < 0 || tool.failed)
+        {
+          print_data_line (tool.status, strlen (tool.status));
+          if (toolcall_append_result (call, tool.status) < 0)
+            return -1;
+          if (run_post_execution_steer (steer, MAX_COMMAND) < 0)
+            return -1;
+          return 0;
+        }
+      patches_applied++;
+      print_data_line (tool.status, strlen (tool.status));
+      if (toolcall_append_result (call, tool.status) < 0)
+        return -1;
+      if (run_post_execution_steer (steer, MAX_COMMAND) < 0)
+        return -1;
+    }
+  else
+    {
+      snprintf (result, sizeof (result), "%s",
+                steer[0] != 0 ? "Patch skipped because the human supplied a new direction."
+                              : "Patch refused by the human.");
+      if (toolcall_append_result (call, result) < 0)
+        return -1;
+    }
+  return 0;
+}
+
+static int
+handle_start_job (ToolCall *call, const char *scope_root, char *steer)
+{
+  int execute = 0;
+  char result[MAX_LINE];
+
+  int job_id = 0;
+
+  print_labeled_data ("\n[AI starts job]: ", call->command);
+  if (cli_no_shell ())
+    {
+      if (toolcall_append_result (call, "Error: background jobs are disabled by --no-shell.") < 0)
+        return -1;
+      return 0;
+    }
+  /* Same rule as the terminal tool: a backgrounded commit is still a
+     commit, and full access does not waive the human's history. */
+  if (cli_no_vcs () && run_git_history_command (call->command))
+    {
+      if (toolcall_append_result (call,
+                              "Error: git commit, git tag, and git push are disabled by --no-vcs; "
+                              "leave history to the operator.")
+          < 0)
+        return -1;
+      return 0;
+    }
+  if (run_validate_workspace_command (call->command) < 0)
+    {
+      if (toolcall_append_result (call, "Error: command references a path outside the workspace scope.")
+          < 0)
+        return -1;
+      return 0;
+    }
+  if (steer[0] != 0)
+    execute = 0;
+  else if (full_access)
+    execute = 1;
+  else if (run_command_decision (call, &execute, steer, MAX_COMMAND) < 0)
+    return -1;
+  if (execute)
+    {
+      int spawned = job_spawn (call->command, &job_id, scope_root,
+                               cli_workspace_directory () != NULL && !full_access && !run_shell_direct ()
+                                   && landlock_enabled,
+                               session_name ());
+
+      if (spawned < 0)
+        {
+          snprintf (result, sizeof (result), "%s", spawned == -2
+                      ? "Error: too many jobs are running; stop one with stop_job before starting another."
+                      : "Execution error: cannot start the job.");
+          if (toolcall_append_result (call, result) < 0)
+            return -1;
+          return 0;
+        }
+      print_formatted ("[job %d started] log: %s\n", job_id, job_by_id (job_id)->log_path);
+      print_jobs_status ();
+      snprintf (result, sizeof (result),
+                "[job %d started] Output appends to the job log; it is exempt from the command timeout. "
+                "Poll with job_status %d and stop it with stop_job %d when done.",
+                job_id, job_id, job_id);
+      if (toolcall_append_result (call, result) < 0)
+        return -1;
+      if (run_post_execution_steer (steer, MAX_COMMAND) < 0)
+        return -1;
+    }
+  else
+    {
+      snprintf (result, sizeof (result), "%s",
+                steer[0] != 0 ? "Job skipped because the human supplied a new direction."
+                              : "Job refused by the human.");
+      if (toolcall_append_result (call, result) < 0)
+        return -1;
+    }
+  return 0;
+}
+
+static int
+handle_job_status (ToolCall *call, const char *scope_root, char *steer)
+{
+  char result[MAX_LINE];
+  size_t output_length = 0;
+  size_t dropped_length = 0;
+  (void) scope_root;
+  (void) steer;
+
+  reap_jobs ();
+  if (call->job_id == 0)
+    {
+      char listing[MAX_JOBS * 720 + 64];
+
+      if (jobs_list (listing, sizeof (listing)) == 0)
+        {
+          print_formatted ("[job status] no jobs\n");
+          if (toolcall_append_result (call, "No jobs have been started.") < 0)
+            return -1;
+          return 0;
+        }
+      if (toolcall_append_result (call, listing) < 0)
+        return -1;
+      return 0;
+    }
+  {
+    Job *job = job_by_id (call->job_id);
+
+    if (job == NULL)
+      {
+        snprintf (result, sizeof (result), "Error: no job with id %d; job_status without id lists them.",
+                  call->job_id);
+        print_formatted ("%s\n", result);
+        if (toolcall_append_result (call, result) < 0)
+          return -1;
+        return 0;
+      }
+    {
+      long elapsed = (long)(time (NULL) - job->started);
+      const char *state = job_state_name (job);
+      char label[48];
+
+      snprintf (label, sizeof (label), "[job %d] %s: ", job->id, state);
+      print_labeled_data (label, job->command);
+      if (job->state == JOB_RUNNING)
+        snprintf (result, sizeof (result), "job %d: running, %lds elapsed. Log tail:", job->id, elapsed);
+      else if (job->state == JOB_PAUSED)
+        snprintf (result, sizeof (result),
+                  "job %d: paused by a job-control signal, %lds elapsed, pid %d. "
+                  "Resume with kill -CONT %d, or stop_job %d ends it. Log tail:",
+                  job->id, elapsed, job->pid, job->pid, job->id);
+      else
+        snprintf (result, sizeof (result), "job %d: %s after %lds, exit status %d. Log tail:", job->id, state,
+                  (long)(job->finished - job->started), job->exit_status);
+      output_length = read_log_tail (job->log_path, output, CAPTURE_SIZE, &dropped_length);
+      /* The human watches the same log tail the model receives,
+         written like live command output, control bytes visible,
+         so nothing is concealed. write_sanitized tracks the
+         partial line or later notices would glue to it. Under /quiet
+         the tail stays off screen: outcome and totals stay, the
+         bulk does not. */
+      if (print_quiet ())
+        {
+          char state[64];
+
+          if (job->state == JOB_RUNNING)
+            snprintf (state, sizeof (state), "still running");
+          else if (job->state == JOB_PAUSED)
+            snprintf (state, sizeof (state), "paused");
+          else
+            snprintf (state, sizeof (state), "exit status %d", job->exit_status);
+          print_folded_output (dropped_length + output_length, state);
+        }
+      else
+        write_sanitized (output, output_length);
+      print_line_break ();
+      if (append_bounded_output (call, result, output, output_length, dropped_length) < 0)
+        return -1;
+    }
+  }
+  return 0;
+}
+
+static int
+handle_stop_job (ToolCall *call, const char *scope_root, char *steer)
+{
+  int execute = 0;
+  char result[MAX_LINE];
+  size_t output_length = 0;
+  size_t dropped_length = 0;
+  (void) scope_root;
+
+  Job *job;
+
+  print_formatted ("\n[AI stops job]: %d\n", call->job_id);
+  if (cli_no_shell ())
+    {
+      if (toolcall_append_result (call, "Error: background jobs are disabled by --no-shell.") < 0)
+        return -1;
+      return 0;
+    }
+  if (steer[0] != 0)
+    execute = 0;
+  else if (full_access)
+    execute = 1;
+  else if (run_stop_decision (&execute, steer, MAX_COMMAND) < 0)
+    return -1;
+  if (!execute)
+    {
+      snprintf (result, sizeof (result), "%s",
+                steer[0] != 0 ? "Stop skipped because the human supplied a new direction."
+                              : "Stop refused by the human.");
+      if (toolcall_append_result (call, result) < 0)
+        return -1;
+      return 0;
+    }
+  reap_jobs ();
+  job = job_by_id (call->job_id);
+  if (job == NULL)
+    {
+      snprintf (result, sizeof (result), "Error: no job with id %d; job_status without id lists them.",
+                call->job_id);
+      print_formatted ("%s\n", result);
+      if (toolcall_append_result (call, result) < 0)
+        return -1;
+      return 0;
+    }
+  if (job->state == JOB_RUNNING || job->state == JOB_PAUSED)
+    {
+      job_terminate (job);
+      print_formatted ("[job %d stopped] status %d\n", job->id, job->exit_status);
+      print_jobs_status ();
+      snprintf (result, sizeof (result), "[job %d stopped] exit status %d. Log tail:", job->id,
+                job->exit_status);
+    }
+  else
+    snprintf (result, sizeof (result), "[job %d already %s] exit status %d. Log tail:", job->id,
+              job_state_name (job), job->exit_status);
+  output_length = read_log_tail (job->log_path, output, CAPTURE_SIZE, &dropped_length);
+  if (print_quiet ())
+    {
+      char state[64];
+
+      snprintf (state, sizeof (state), "exit status %d", job->exit_status);
+      print_folded_output (dropped_length + output_length, state);
+    }
+  else
+    write_sanitized (output, output_length);
+  print_line_break ();
+  if (append_bounded_output (call, result, output, output_length, dropped_length) < 0)
+    return -1;
+  if (run_post_execution_steer (steer, MAX_COMMAND) < 0)
+    return -1;
+  return 0;
+}
+
+/* Collect the fanned-out subagents: every settled slot hands its result
+   to the call that spawned it, in spawn order, so the conversation reads
+   the results in the order the model asked for them. One drain offers
+   the human the post-execution steering a sequential delegation offered
+   after each run. */
+static int
+drain_task_slots (char *steer)
+{
+  int drained = 0;
+
+  while (run_task_pending () > 0)
+    {
+      ToolCall *call = NULL;
+      const char *transcript = NULL;
+      size_t output_length = 0;
+      size_t dropped_length = 0;
+      int status = 0;
+      int timed_out = 0;
+      char result[MAX_LINE];
+      /* Just "\nTranscript: " plus one MAX_PATH path, so the combined
+         result provably fits MAX_LINE. */
+      char transcript_note[MAX_PATH + 16];
+
+      if (run_task_wait (&call, output, CAPTURE_SIZE, &output_length, &dropped_length, &status,
+                         &timed_out, &transcript)
+          != 1)
+        break;
+      /* A reserved transcript is the pointer that keeps the delegation's
+         full run findable after this bounded output tail. */
+      transcript_note[0] = 0;
+      if (transcript != NULL)
+        snprintf (transcript_note, sizeof (transcript_note), "\nTranscript: %s", transcript);
+      if (timed_out)
+        snprintf (result, sizeof (result), "Subagent timed out after %d seconds.%s\nOutput tail:",
+                  command_timeout, transcript_note);
+      else
+        snprintf (result, sizeof (result), "Subagent finished, exit status %d.%s\nOutput tail:",
+                  status, transcript_note);
+      if (append_bounded_output (call, result, output, output_length, dropped_length) < 0)
+        return -1;
+      drained++;
+    }
+  if (drained > 0 && run_post_execution_steer (steer, MAX_COMMAND) < 0)
+    return -1;
+  return 0;
+}
+
+static int
+handle_task (ToolCall *call, const char *scope_root, char *steer)
+{
+  int execute = 0;
+  (void) scope_root;
+
+  print_formatted ("\n[AI delegates task]:\n");
+  print_data_line (call->command, strlen (call->command));
+  if (subagent_depth)
+    {
+      if (toolcall_append_result (call,
+                              "Error: delegation is disabled inside subagents; handle the subtask yourself.")
+          < 0)
+        return -1;
+      return 0;
+    }
+  /* Terminal mode needs no gate here: the child's own command
+     approvals reach the human through /dev/tty. Under the TUI they
+     cannot, so an `a` runs the child --no-shell and only `f` (or
+     prior full access) grants it commands without approval. */
+  if (steer[0] != 0)
+    execute = 0;
+  else if (full_access)
+    execute = 1;
+  else if (run_command_decision (call, &execute, steer, MAX_COMMAND) < 0)
+    return -1;
+  if (execute && run_task_slots_free () == 0)
+    {
+      /* The table is bounded but a delegation is never refused: a full
+         table drains here and this call takes the freed slot, so a big
+         fan-out runs in batches instead of failing. */
+      if (drain_task_slots (steer) < 0)
+        return -1;
+      if (steer[0] != 0)
+        execute = 0;
+    }
+  if (execute)
+    {
+      if (run_task_spawn (call, call->command) < 0)
+        {
+          if (toolcall_append_result (call,
+                                  "Error: cannot start the subagent; fork or /proc/self/exe failed.")
+              < 0)
+            return -1;
+          return 0;
+        }
+      /* The result joins the conversation when the table drains at the
+         end of this tool round. */
+    }
+  else
+    {
+      char result[MAX_LINE];
+
+      snprintf (result, sizeof (result), "%s",
+                steer[0] != 0 ? "Task skipped because the human supplied a new direction."
+                              : "Task refused by the human.");
+      if (toolcall_append_result (call, result) < 0)
+        return -1;
+    }
+  return 0;
+}
+
+/* Read-shaped terminal commands join the ledger through the side door
+   the model actually uses: exploration runs through rg/grep/sed/cat at
+   least as readily as through read_file, and a compaction used to cost
+   those reads just the same. Each &&/;/|-chained segment whose first
+   word is a reader notes the workspace files it names - flags, patterns,
+   and programs fall to the stat() check - recording the path and the
+   segment, never the output. */
+static void
+note_command_reads (const char *command, const char *scope_root)
+{
+  static const char *const readers[] = { "sed", "grep", "cat", "head", "tail", "awk", "rg", NULL };
+  /* Command text can reach MAX_COMMAND; the scanner only needs enough
+     to find the reader word and its paths, and the ledger truncates the
+     segment anyway, so a bounded copy keeps the frame small. */
+  char text[1024];
+  char *segment;
+  char *segments;
+
+  snprintf (text, sizeof (text), "%.1000s", command);
+  for (segment = strtok_r (text, "&;|", &segments); segment != NULL;
+       segment = strtok_r (NULL, "&;|", &segments))
+    {
+      char label[256];
+      char *word;
+      char *words;
+      const char *base;
+      size_t index;
+
+      while (*segment == ' ' || *segment == '\t')
+        segment++;
+      /* The scan below splits the segment in place, so the pristine
+         text is copied first; it is what the ledger entry shows. */
+      snprintf (label, sizeof (label), "%.200s", segment);
+      word = strtok_r (segment, " \t", &words);
+      if (word == NULL)
+        continue;
+      base = strrchr (word, '/');
+      base = base != NULL ? base + 1 : word;
+      for (index = 0; readers[index] != NULL && strcmp (base, readers[index]) != 0; index++)
+        ;
+      if (readers[index] == NULL)
+        continue;
+      while ((word = strtok_r (NULL, " \t", &words)) != NULL)
+        {
+          size_t length = strlen (word);
+          const char *relative;
+          char full[PATH_MAX];
+          struct stat info;
+
+          if (word[0] == '-' || length >= MAX_PATH)
+            continue;
+          /* A sed range often arrives quoted; one surrounding pair is
+             stripped so a quoted path still resolves. */
+          if (length >= 2 && (word[0] == '\'' || word[0] == '"') && word[length - 1] == word[0])
+            {
+              word[length - 1] = 0;
+              word++;
+              length -= 2;
+            }
+          if (length == 0)
+            continue;
+          relative = word;
+          if (word[0] == '/')
+            {
+              size_t root_length = strlen (scope_root);
+
+              if (strncmp (word, scope_root, root_length) != 0 || word[root_length] != '/')
+                continue;
+              relative = word + root_length + 1;
+              snprintf (full, sizeof (full), "%s", word);
+            }
+          else
+            {
+              while (relative[0] == '.' && relative[1] == '/')
+                relative += 2;
+              if (relative[0] == 0)
+                continue;
+              snprintf (full, sizeof (full), "%s/%s", scope_root, relative);
+            }
+          if (stat (full, &info) == 0 && S_ISREG (info.st_mode))
+            msg_note_cmd_read (relative, label);
+        }
+    }
+}
+
+static int
+handle_terminal (ToolCall *call, const char *scope_root, char *steer)
+{
+  int execute = 0;
+  int status;
+  int timed_out = 0;
+  size_t output_length = 0;
+  size_t dropped_length = 0;
+  char result[MAX_LINE];
+
+  print_labeled_data ("\n[AI requests command]: ", call->command);
+  if (cli_no_shell ())
+    {
+      if (toolcall_append_result (call,
+                              "Error: the terminal tool is disabled by --no-shell; use read_file, list_dir, "
+                              "search_replace, or task_state.")
+          < 0)
+        return -1;
+      return 0;
+    }
+  /* Ahead of the approval branch on purpose: force mode answers "the
+     machine may act", while this guard encodes "the human still owns
+     history" — full access must not slip a commit through. */
+  if (cli_no_vcs () && run_git_history_command (call->command))
+    {
+      if (toolcall_append_result (call,
+                              "Error: git commit, git tag, and git push are disabled by --no-vcs; "
+                              "leave history to the operator.")
+          < 0)
+        return -1;
+      return 0;
+    }
+  if (run_validate_workspace_command (call->command) < 0)
+    {
+      if (toolcall_append_result (call, "Error: command references a path outside the workspace scope.")
+          < 0)
+        return -1;
+      return 0;
+    }
+  if (steer[0] != 0)
+    execute = 0;
+  else if (full_access)
+    execute = 1;
+  else if (run_command_decision (call, &execute, steer, MAX_COMMAND) < 0)
+    return -1;
+  if (execute)
+    {
+      if (run_command (call->command, output, CAPTURE_SIZE, &output_length, &dropped_length, &status,
+                       &timed_out)
+          < 0)
+        {
+          snprintf (result, sizeof (result), "Execution error: %s", strerror (errno));
+          if (toolcall_append_result (call, result) < 0)
+            return -1;
+          return 0;
+        }
+      if (timed_out)
+        snprintf (result, sizeof (result), "[command timed out after %d seconds] exit status %d. Output:",
+                  command_timeout, status);
+      else
+        {
+          snprintf (result, sizeof (result), "[command completed] exit status %d. Output:", status);
+          /* Reads through the command join the ledger before the reply
+             lands, exactly like the file tools: a compaction triggered
+             by the reply cannot drop the fact of the read. */
+          note_command_reads (call->command, scope_root);
+        }
+      if (append_bounded_output (call, result, output, output_length, dropped_length) < 0)
+        return -1;
+      if (run_post_execution_steer (steer, MAX_COMMAND) < 0)
+        return -1;
+    }
+  else
+    {
+      snprintf (result, sizeof (result), "%s",
+                steer[0] != 0 ? "Execution skipped because the human supplied a new direction."
+                              : "Execution refused by the human.");
+      if (toolcall_append_result (call, result) < 0)
+        return -1;
+    }
+  return 0;
+}
+
+/* A plugin tool call runs the plugin's Lisp function over the raw
+   argument JSON and returns the handler's value as the tool result: a
+   tool call is model-initiated, so its result is its only channel and
+   nothing is steered here. The hosts the handler calls gate themselves
+   exactly as in a /command handler, and a failure rides back to the
+   model as the tool result so the round continues. */
+static int
+handle_lisp_tool (ToolCall *call, const char *scope_root, char *steer)
+{
+  char result[MAX_COMMAND];
+
+  (void) scope_root;
+  (void) steer;
+  /* The label line every other tool prints: without it a plugin handler
+     runs invisibly, and an approval prompt it raises through ai-run
+     would appear with no tool context around it. */
+  print_labeled_data ("\n[AI runs lisp tool]: ", call->name);
+  lisp_run_tool (call->name, call->tool_args, result, sizeof (result));
+  if (toolcall_append_result (call, result) < 0)
+    return -1;
+  return 0;
+}
+
+/* A memory call applies its raw arguments directly: the module validates
+   the schema and enforces the caps, its note becomes the tool result, and
+   the marker echoes to the thoughts pane. Nothing is steered because a
+   durable fact is workspace state, not a host side effect. */
+static int
+handle_memory (ToolCall *call, const char *scope_root, char *steer)
+{
+  char result[MAX_COMMAND];
+
+  (void) scope_root;
+  (void) steer;
+  print_labeled_data ("\n[AI memory tool]: ", call->name);
+  memory_apply (call->task_args, result, sizeof (result));
+  print_formatted ("[memory] %s\n", result);
+  if (toolcall_append_result (call, result) < 0)
+    return -1;
+  return 0;
+}
+
+/* The sanctioned mid-run question channel. The question prints with the
+   label every tool gets, and the answer arrives through the interactive
+   reader the approval prompts share — a terminal, the TUI's stdin pipe,
+   or /dev/tty behind a supervised one-shot — then rides back as the
+   tool result so the round continues with the missing information. The
+   read blocks without a timeout by design: the human is the brake, and
+   a run that wants no questions starts --no-ask. Nobody reachable fails
+   soft — a question no one can answer must not kill the run the way a
+   refused approval aborts it — and a subagent or an ask-disabled run
+   gets a refusal, since neither has a human on this channel. */
+static int
+handle_ask_user (ToolCall *call, const char *scope_root, char *steer)
+{
+  char answer[MAX_COMMAND];
+
+  (void) scope_root;
+  (void) steer;
+  print_labeled_data ("\n[AI asks]: ", call->question);
+  if (subagent_depth || !ask_user_enabled || cli_no_ask ())
+    {
+      if (toolcall_append_result (call,
+                                  "Error: no human is reachable on this channel (ask_user is "
+                                  "disabled for this run, or this is a subagent). Proceed with "
+                                  "your best judgment and report what you could not determine "
+                                  "in your final answer.") < 0)
+        return -1;
+      return 0;
+    }
+  if (steering_read_interactive_line ("[answer]: ", answer, sizeof (answer)) < 0)
+    {
+      if (toolcall_append_result (call,
+                                  "Error: no human is reachable: no terminal is attached to "
+                                  "this run. Proceed with your best judgment and report what "
+                                  "you could not determine.") < 0)
+        return -1;
+      return 0;
+    }
+  if (answer[0] == 0)
+    strcpy (answer, "(The human submitted an empty answer and provided no information.)");
+  print_formatted ("[ask] %s\n", answer);
+  if (toolcall_append_result (call, answer) < 0)
+    return -1;
+  return 0;
+}
+
+static const struct
+{
+  ToolKind kind;
+  ToolHandler handler;
+} tool_handlers[] =
+{
+  {TOOL_TERMINAL, handle_terminal},
+  {TOOL_TASK_STATE, handle_task_state},
+  {TOOL_READ_FILE, handle_read_file},
+  {TOOL_LIST_DIR, handle_list_dir},
+  {TOOL_APPLY_PATCH, handle_apply_patch},
+  {TOOL_START_JOB, handle_start_job},
+  {TOOL_JOB_STATUS, handle_job_status},
+  {TOOL_STOP_JOB, handle_stop_job},
+  {TOOL_TASK, handle_task},
+  {TOOL_LISP, handle_lisp_tool},
+  {TOOL_MEMORY, handle_memory},
+  {TOOL_ASK_USER, handle_ask_user},
+};
+
+int
+dispatch_tool_calls (ToolCall *calls, size_t call_count,
+                     const char *workspace_root, const char *current_directory)
+{
+  char steer[MAX_COMMAND];
+  const char *scope_root = cli_workspace_directory () != NULL ? workspace_root : current_directory;
+  size_t index;
+
+  steer[0] = 0;
+  reap_jobs ();
+  for (index = 0; index < call_count; index++)
+    {
+      ToolCall *call = &calls[index];
+      ToolHandler handler = NULL;
+      size_t entry;
+
+      if (call->valid && call->supported)
+        for (entry = 0; entry < nelem (tool_handlers); entry++)
+          if (tool_handlers[entry].kind == call->kind)
+            {
+              handler = tool_handlers[entry].handler;
+              break;
+            }
+      if (handler != NULL)
+        {
+          if (handler (call, scope_root, steer) < 0)
+            {
+              /* Quit or fatal error: no spawned subagent may outlive
+                 the round that died here. */
+              run_task_cancel ();
+              return -1;
+            }
+          continue;
+        }
+      if (call->overflow)
+        {
+          char message[MAX_NAME + 320];
+
+          /* The transport could not deliver this call's arguments whole:
+             report the tool, the bound, and the recovery, then keep going
+             so the sibling calls and the next round still happen. */
+          snprintf (message, sizeof (message),
+                    "Error: the %s call exceeded the %d byte streamed-argument limit and its arguments "
+                    "were discarded, so nothing ran. Land the change as smaller patches, one file per "
+                    "search_replace call, and read only the range you need.",
+                    call->name, (int) MAX_STREAM_ARGUMENTS);
+          print_formatted ("%s\n", message);
+          if (toolcall_append_result (call, message) < 0)
+            return -1;
+          continue;
+        }
+      if (!call->valid)
+        {
+          print_formatted ("Error: malformed or missing tool arguments.\n");
+          if (toolcall_append_result (call, "Error: malformed or missing tool arguments.") < 0)
+            return -1;
+        }
+      else
+        {
+          if (toolcall_append_result (call,
+                                      "Error: unsupported tool; use run_terminal_command, read_file, list_dir, "
+                                      "search_replace, task_state, task, start_job, job_status, stop_job, "
+                                      "ask_user, or a plugin tool.")
+              < 0)
+            return -1;
+        }
+    }
+  /* Fan-out settles before the next AI request: every spawned subagent
+     hands its result to the call that made it, so no child outlives the
+     round. */
+  if (run_task_pending () > 0 && drain_task_slots (steer) < 0)
+    return -1;
+  if (steering_append (steer, sizeof (steer)) < 0)
+    return -1;
+  if (steer[0] != 0)
+    {
+      char user_message[MAX_COMMAND + 64];
+
+      snprintf (user_message, sizeof (user_message), "HUMAN STEERING DURING TOOL EXECUTION: %s", steer);
+      if (msg_add_text ("user", user_message, 0) < 0)
+        return -1;
+    }
+  return 0;
+}

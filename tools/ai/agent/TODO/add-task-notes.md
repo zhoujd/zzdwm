@@ -35,7 +35,7 @@ Proposal:
   rejects oversize with the MAX_TASK_TITLE-style error naming the task
   and the bound, `tasks_state_json` carries it so transcript restore
   and `--continue` recover it, and `/new` clears it with the rest.
-- The tool description (ai.c:491) gains one clause: notes holds the
+- The tool description (ai.c:534-543) gains one clause: notes holds the
   working detail a later round needs after pruning — insertion points,
   hunk sketches, the test matrix. The system prompt's task_state
   sentence is untouched; the tool's own description is where the model
@@ -64,7 +64,7 @@ Implementation sketch:
   replace/updates paths (the house error style, tasks.c:106); render
   under the task line in tasks_render/tasks_render_body; carry in
   tasks_state_json; accept in tasks_restore.
-- The schema and description clause at ai.c:491-506.
+- The schema and description clause at ai.c:532-543.
 - Tests in test_agent.py: notes round trip through replace and
   updates; an update carrying only notes leaves title and status
   alone; oversize rejected with the bound named; the request pin

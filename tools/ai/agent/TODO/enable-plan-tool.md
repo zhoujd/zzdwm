@@ -32,7 +32,7 @@ Implementation notes:
   tool-call arguments stay a JSON string per the agent convention.
 - `parse_tool_call()` recognizes the `plan` name and parses `checklist`;
   a missing or oversized checklist leaves the call invalid with the name
-  intact. `process_tool_calls()` dispatches plan calls before the
+  intact. `dispatch_tool_calls()` dispatches plan calls before the
   approval path and replies with a normal tool result.
 - `add_assistant_response()` reconstructs stored tool-call arguments via
   `append_tool_call_arguments()`, which escapes the value for the

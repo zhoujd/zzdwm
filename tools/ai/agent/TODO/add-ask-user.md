@@ -85,7 +85,7 @@ runs where a question would only hang.
   unattended run — a detached terminal, a supervised run left alone —
   hangs on a question where a headless run fails safe; `--no-ask` is
   the escape hatch. Interactive sessions toggle at the [You] prompt
-  with `/ask`, the `/force` and `/quiet` shape (ai.c:2296-2313): on
+  with `/ask`, the `/force` and `/quiet` shape (ai.c:1406-1423): on
   and off both ways, since re-enabling when the human returns is the
   useful half, echoing "[ask mode is now ON; the model may ask
   questions]" / "[ask mode is now OFF]" routed by the "[quiet mode"
@@ -100,8 +100,8 @@ runs where a question would only hang.
   absent, "Stop and ask" stays mechanism-neutral: interactive mode can
   still end a turn with a question the next [You] prompt answers.
 - Subagents are refused: the tool is not registered when
-  subagent_depth (the task-tool precedent, ai.c:580-581), and a call
-  that resolves anyway gets the ai.c:1229-1232-style refusal result.
+  subagent_depth (the task-tool precedent, ai.c:645-646), and a call
+  that resolves anyway gets the dispatch.c:617-620-style refusal result.
   The asymmetry with terminal-mode subagent approvals — which do route
   through /dev/tty — is deliberate: an approval guards one specific
   exec the human must see, while a subagent question means the
@@ -127,7 +127,7 @@ runs where a question would only hang.
   (settled with the maintainer, 2026-12-14): two appended addenda —
   ASK_ADDENDUM after the system prompt and ONE_SHOT_ASK_ADDENDUM after
   ONE_SHOT_PROMPT — are concatenated at the request-assembly call site
-  (ai.c:312-315) only when the tool is registered, so "no prompt
+  (ai.c:329-332) only when the tool is registered, so "no prompt
   sentence names a tool the run does not carry" holds by construction.
   The addenda carry the mechanism (ask through ask_user) and the
   carve-out: ask_user is the one sanctioned mid-run question channel,
@@ -162,11 +162,11 @@ runs where a question would only hang.
   parse_ask_arguments shaped like parse_task_arguments
   (toolcall.c:253-266) — one required string, valid when non-empty and
   within the bound.
-- ai.c: the schema entry inside the always-present block (ai.c:448-529
+- ai.c: the schema entry inside the always-present block (ai.c:663-681
   — available under --no-shell, it is in-parent like task_state; not
   registered when subagent_depth); handle_ask_user in the handlers
-  table (ai.c:1462-1478); the unsupported-tool listing gains ask_user
-  (ai.c:1538-1541).
+  table (dispatch.c:892-908); the unsupported-tool listing gains ask_user
+  (dispatch.c:1005-1008).
 - The handler: print "\n[AI asks]: " + question through
   print_labeled_data; answer via steering_read_interactive_line with
   the fixed prompt "[answer]: "; probe headlessness first — one_shot
@@ -185,7 +185,7 @@ runs where a question would only hang.
   (cli.c:49-50); `ai tui` forwards the flag to the backend argv where
   the other flags ride (tui.c:1540-1551). The `/ask` toggle sits in
   the !one_shot command block in the /force and /quiet shape
-  (ai.c:2296-2313).
+  (ai.c:1406-1423).
 - doc/: the tool list, the mode matrix rows, `--no-ask` and `/ask`,
   and the one-shot ask_user fallback (doc/one-shot.md:37-41) — piped
   stdin asks through /dev/tty, and without a terminal the question

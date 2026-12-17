@@ -524,6 +524,45 @@ shifted by exactly the 202 deleted lines), lint OK (237 anchors), full
 suite 8/8 groups green (453 tests), musl publish -Werror clean with
 export.o linked.
 
+### Round two, phase 2 - dispatch.c [DONE]
+
+process_tool_calls moved verbatim except its entry: renamed
+dispatch_tool_calls, it gains workspace_root and current_directory
+parameters so the scope_root line computes unchanged, and the
+ai.c call site passes both roots. Every handle_* function,
+print_patch_text, drain_task_slots, note_command_reads, and the
+dispatch-only helpers (read_log_tail, append_bounded_output, the
+capture buffer) moved verbatim. dispatch.h exposes
+dispatch_tool_calls plus four seam functions; dispatch.o and
+dispatch.h joined the Makefile. ai.c: 2,782 -> 1,822 lines.
+
+Seams, per the no-extern policy: patches_applied is now
+dispatch-private behind dispatch_reset_patches and
+dispatch_patches_applied (conversation_reset and the wrap-up
+notice in ai.c); the fixed run config (command_timeout,
+landlock_enabled, subagent_depth) arrives once at setup through
+dispatch_configure; the /ask toggle mirrors live through
+dispatch_set_ask_enabled, called at setup and at each toggle site;
+full_access needed no seam — it is the state.c extern (state.h),
+so dispatch.c includes state.h. sys/stat.h joined the prologue for
+the stat/S_ISREG uses the span already carried.
+
+Done: three delegated runs stalled identically — a fresh run
+(killed at round 21, zero patches), a --continue steer on it
+(killed at round 3, twelve folds of inherited transcript debt),
+and a fresh run with a forcing directive (killed at round 13) —
+each read the whole 960-line span and folded nearly every round
+without landing a patch, so the supervisor took phase 2 by hand.
+Gates by hand: every ai.c:NNN citation in TODO/ re-pointed at its
+construct — the docs carry their own vintage drift (handle_ask_user
+had drifted from 1462 to 1607 before this move), so each was
+verified against the current tree rather than shifted mechanically;
+14 docs touched, in-span cites re-pointed into dispatch.c (e.g.
+1462-1478 -> dispatch.c:892-908, 1484 -> dispatch.c:769-771),
+above-span cites to the current ai.c lines (2645 -> 1685). Lint OK
+(237 anchors), full suite green, musl publish -Werror clean with
+dispatch.o linked.
+
 ## Shared state strategy
 
 ai.c carries ~200 statics. Policy per phase:

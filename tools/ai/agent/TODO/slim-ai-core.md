@@ -1,10 +1,13 @@
 # Slim the ai core, round two
 
-Status: phase 1 landed — export.c extraction applied by the assigned
-run (session slim-ai-p1) at round 22 of 128; the run then died of
-context exhaustion (compact ×8, empty final response) before its suite
-or bookkeeping, and the supervisor took the gates and bookkeeping
-over. Phases 2-4 unassigned.
+Status: phases 1-2 landed. Phase 1 (export.c) by the assigned run
+slim-ai-p1 at round 22 of 128; that run died of context exhaustion
+at round 27 and the supervisor took its gates and bookkeeping.
+Phase 2 (dispatch.c) by the supervisor by hand after three
+delegated runs — fresh, a --continue steer, and a fresh run with a
+forcing directive — stalled identically (read the whole span, fold
+nearly every round, land no patch) and were killed at rounds 21,
+3, and 13. ai.c is 1,822 lines. Phases 3-4 unassigned.
 
 ## Why
 
@@ -51,7 +54,8 @@ and its closing note named where growth would return. It has: as of
 ## Non-goals
 
 - No feature work, no behavior widenings, no prompt or doc rewording.
-- handle_skill_command and handle_file_command (ai.c lines 180-278)
+- handle_skill_command and handle_file_command (ai.c lines 177-274
+  after the phase-2 move)
   are command-loop handlers: they stay in ai.c unless a phase gives
   them a natural home; forcing them out is not a goal.
 - The REPL loop stays recognizable when phase 4 ends: it splits into
@@ -86,18 +90,22 @@ chosen under the no-extern constraint:
   at the dispatch entry, or register them at setup.
 
 Phase 3 — request.c. Move build_request with its context-pin helpers
-(add_skills_message, add_workspace_message, add_memory_message)
-verbatim. It reads five run-config statics — model, thinking_effort,
+verbatim. Current lines after the phase-2 move: build_request
+(ai.c lines 468-742, 275 lines), add_skills_message (ai.c lines
+122-175), add_workspace_message (ai.c lines 276-292), and
+add_memory_message (ai.c lines 294-310). It reads five run-config
+statics — model, thinking_effort,
 streaming_enabled, subagent_depth, ask_user_enabled — owned by ai.c:
 registered setters at setup, one narrow entry per value, is the house
 pattern. transport_set_request_builder keeps registering the moved
 builder.
 
-Phase 4 — ai_main, in place. Decompose ai_main (596 lines) into
+Phase 4 — ai_main, in place. Decompose ai_main into
 flag-group setup helpers and per-region helpers, each under ~150
-lines, the loop's flow unchanged. process_response (ai.c lines
-1811-1955, 145 lines) and configure_environment stay as they are
-unless a helper extraction falls out naturally.
+lines, the loop's flow unchanged. Current lines after the phase-2
+move: ai_main (ai.c lines 1225-1822, ~596 lines). process_response
+(ai.c lines 846-987, 142 lines) and configure_environment stay as
+they are unless a helper extraction falls out naturally.
 
 ## Bookkeeping
 

@@ -14,7 +14,7 @@ Goal:
 - Several `task` calls in one model response run concurrently instead
   of back to back. One response already carries multiple calls —
   `add_assistant_response` stores them together and
-  `process_tool_calls` walks them in order — but each `handle_task`
+  `dispatch_tool_calls` walks them in order — but each `handle_task`
   blocks inside `run_task` until its child exits, so three delegations
   cost three sequential waits.
 - Bounded blast radius: a small fixed-width table shaped like the jobs
@@ -31,7 +31,7 @@ Implementation sketch:
 - A `Task tasks[MAX_PARALLEL_TASKS]` table (capacity 4 proposed) in
   run.c, managed like `Job jobs[MAX_JOBS]` (jobs.h): slot scan, pid,
   deadline, capture buffer. `handle_task` spawns into a free slot;
-  when `process_tool_calls` has walked every call in the response, it
+  when `dispatch_tool_calls` has walked every call in the response, it
   drains the table before the round loop builds the next request.
 - Results are appended in call position, not finish order, so history
   stays deterministic; a fast child never blocks a slow one's report,
@@ -53,7 +53,7 @@ Implementation sketch:
 
 Open questions:
 
-- Drain point: end of `process_tool_calls` (proposed) or lazily at the
+- Drain point: end of `dispatch_tool_calls` (proposed) or lazily at the
   next request? Effectively the same instant; proposed as stated so
   no tool result can be lost between phases.
 - Should `job_status` see running tasks too? Not bundled — jobs stay

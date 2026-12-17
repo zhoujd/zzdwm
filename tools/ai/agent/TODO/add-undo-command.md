@@ -58,7 +58,7 @@ patch.
   session-scoped remedy.
 - apply_patch is that channel, and it is already the best-instrumented
   mutation the agent makes: whole-line SEARCH/REPLACE with exact-match
-  semantics (ai.c:471-489), rename-atomic saves (tool.c:501), and a
+  semantics (ai.c:514-531), rename-atomic saves (tool.c:501), and a
   worklog ledger recording every applied patch (msg.c:68-76, capped at
   msg.c:56-57). The undo is derivable from the patch itself: swap each
   SEARCH and REPLACE block and the inverse is exact — no snapshots,
@@ -79,7 +79,7 @@ patch.
   it: {edit: inverse blocks swapped} per hunk, {create: path} for
   empty-SEARCH hunks. A create is typed because the inverse of "empty
   SEARCH, content REPLACE" only empties the file — apply_patch never
-  removes files (ai.c:483-485) — so undoing a create is an unlink the
+  removes files (ai.c:526) — so undoing a create is an unlink the
   journal performs itself, provenance the journal owns.
 - Recorded at the apply site inside tool_apply_patch (tool.c:654),
   after the success that make it real, the same moment the worklog
@@ -107,7 +107,7 @@ patch.
     compaction.
   - The model is told, not left to collide with stale context: a user
     message records it, the "HUMAN STEERING DURING TOOL EXECUTION"
-    shape (ai.c:1555-1558) — "HUMAN UNDID: reverted the last <n>
+    shape (dispatch.c:1024-1027) — "HUMAN UNDID: reverted the last <n>
     patches (paths)". The old tool results stay in messages[] as
     history; the corrected pin and the user message carry current
     truth.
@@ -122,7 +122,7 @@ patch.
   already forward; a "[undo" prefix routes to the thoughts pane beside
   the "[force mode" and "[quiet mode" prefixes, tui.c:1221-1229).
   One-shot gets no /undo — every slash command is !one_shot-gated
-  (ai.c:2296-2313 is the block it joins) and a one-shot run rewinding
+  (ai.c:1339-1423 is the block it joins) and a one-shot run rewinding
   itself mid-flight has no human at a [You] prompt to ask.
 - The command's own marker family "[undo" joins the lint MARKERS list
   the day it lands, per the pin-lint growth rule the worklog's "[patch"
@@ -179,8 +179,8 @@ paper, as promised:
 - msg.c: the ledger removal op; the stack render for `/undo list`.
 - session.c: `session_log_undo` beside session_log_patch
   (session.c:591-619) and the replay arm.
-- ai.c: the `/undo` command in the !one_shot block (ai.c:2296-2313),
-  the HUMAN UNDID user message (ai.c:1555-1558 shape), `/new` clearing
+- ai.c: the `/undo` command in the !one_shot block (ai.c:1339-1405),
+  the HUMAN UNDID user message (dispatch.c:1024-1027 shape), `/new` clearing
   the stack.
 - tui.c: the "[undo" prefix routing (tui.c:1221-1229).
 - doc/sessions.md: the command, the channel scope, and the git recommendation

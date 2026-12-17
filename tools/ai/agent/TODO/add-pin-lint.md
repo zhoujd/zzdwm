@@ -14,7 +14,7 @@ Goal:
     against the source before assigning; a brief built on stale line
     numbers wastes the run" — is maintainer discipline, not machinery.
   - Message pins lag C edits. add-lisp-tools.md extended the
-    unsupported-tool list (ai.c:1462) and the test pin followed only
+    unsupported-tool list (dispatch.c:1006-1008) and the test pin followed only
     when the 25-minute suite went red. The C side writes the message as
     adjacent string literals the compiler joins; the pin at
     test_session.py:277 is the same text after the same join — the

@@ -18,7 +18,7 @@ depend on the supervisor winning a race with a monitor expiry.
 
 - The guard is a pre-approval policy refusal at every model-command
   entry point, the exact slot --no-shell occupies: handle_terminal
-  (ai.c:1450-1460), handle_start_job (ai.c:1017-1027), and the ai-run
+  (dispatch.c:767-775), handle_start_job (dispatch.c:338-343), and the ai-run
   Lisp host (lisp.c:583-587) refuse before the approval branch, so
   full access never reaches the fork — force mode answers "the machine
   may act", and the guard encodes "the human still owns history".
@@ -48,7 +48,7 @@ depend on the supervisor winning a race with a monitor expiry.
   test_no_vcs_forwarded_to_subagent.
 - The flag is cli plumbing exactly like --no-shell (parse cli.c:421-422,
   accessor cli.c:581-584, cli.h:42). The one-shot info line carries
-  "; git history guarded (--no-vcs)" when set (ai.c:2232-2241) — the
+  "; git history guarded (--no-vcs)" when set (ai.c:1181-1186) — the
   one visible proof a supervised run passed it. The interactive banner
   is untouched: its height is pinned for the TUI thoughts pane, and an
   interactive human just typed the flag themselves.

@@ -81,30 +81,30 @@ model called its tool.
   flips to `TOOL_UNKNOWN` after it, so the model is told "unsupported
   tool" rather than "malformed arguments" — the arguments were fine, the
   flag is the refusal.
-• `ai.c`: `tool_handlers[]` (ai.c:1341) gains `{TOOL_LISP, handle_lisp_tool}`.
+• `ai.c`: `tool_handlers[]` (dispatch.c:930) gains `{TOOL_LISP, handle_lisp_tool}`.
   The handler parses the captured arguments with cJSON once, parks the values
   for `(ai-tool-arg)`, evaluates `(handler)`, and returns the eval output as
   the tool result through `toolcall_append_result`. A failing tool must not
-  kill the round: mirror the malformed-arguments error path (ai.c:1382) —
+  kill the round: mirror the malformed-arguments error path (dispatch.c:999-1000) —
   `Error: tool <name>: <lisp error text>`.
-• The ESC step hook is already wired (ai.c:2079 passes
+• The ESC step hook is already wired (ai.c:1278-1279 passes
   `interrupt_is_pending`), so a runaway handler stops like any other tool.
 
 ## 3. Schema emission
 
-The request builder's `tools` array (ai.c:448-...) appends registry entries
+The request builder's `tools` array (ai.c:488-...) appends registry entries
 after the built-ins; C generates each entry's JSON from name, description,
 and the parameter list.
 
 ## 4. One-shot loading — the real behavioral change
 
-Plugins auto-load only when `!one_shot` (ai.c:2081): one-shot runs "have no
+Plugins auto-load only when `!one_shot` (ai.c:1280): one-shot runs "have no
 prompt to type a command at." Tools invert the rationale — `-e` runs are
 exactly where the model does tool work — so the auto-load must extend to
 one-shot (and ui) sessions. The load-time tier stays safe-hosts-only, so this
 widens **which files evaluate**, not what they can do at load; still, cloned
 repositories' `.agents/lisp` code would start evaluating in every mode.
-`-l/--load` files are unchanged (already loaded in every mode, ai.c:2085).
+`-l/--load` files are unchanged (already loaded in every mode, ai.c:1291-1292).
 
 ## 5. What it buys — the search case composes
 
@@ -202,7 +202,7 @@ egress IP).
 • [x] Schema append from the registry in the request builder.
 
 ### Phase 3: Loading and flags
-• [x] Extend `lisp_load_plugins` to one-shot and ui sessions (ai.c:2081).
+• [x] Extend `lisp_load_plugins` to one-shot and ui sessions (ai.c:1280).
 • [x] `--no-lisp-tools` to strip registry tools from the schema (mirrors
       `--no-shell`), for runs that want the built-in set only.
 • [x] `/plugins` lists tools beside commands; usage text.
