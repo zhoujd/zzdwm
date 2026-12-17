@@ -124,7 +124,10 @@ Conventions:
   rising fold count means the run is in verify-everything-then-patch
   pathology — steer early with a `--continue` "land the first coherent
   hunk now" instead of waiting for the budget.
-- The full suite needs ~25 minutes; the agent's `timeout 1800` jobs fit.
+- The full suite needs ~38 minutes (446 tests, 2026-12-17; it was ~25
+  min in early December and keeps growing); `timeout 1800` jobs no
+  longer cover it — have the run use `timeout 2700` or the job kills
+  the suite at 30 min and looks like a failure.
 
 ## Review and steering
 
