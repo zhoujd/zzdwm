@@ -24,6 +24,7 @@ OBJ := \
 	utf.o \
 	cli.o \
 	editor.o \
+	export.o \
 	tool.o \
 	skill.o \
 	memory.o \
@@ -44,7 +45,7 @@ OBJ := \
 	lisp.o \
 	tinylisp.o
 
-HEADERS = def.h cli.h execpath.h editor.h tool.h toolcall.h skill.h memory.h msg.h \
+HEADERS = def.h cli.h execpath.h editor.h export.h tool.h toolcall.h skill.h memory.h msg.h \
 	landlock.h config.h util.h json.h jobs.h prompt.h run.h session.h state.h \
 	steering.h transport.h tasks.h lisp.h
 

@@ -497,6 +497,33 @@ constraint on a 2,200-line starting point; further shrinkage would
 mean splitting the REPL loop itself, which is one cohesive function
 by design.
 
+## Round two
+
+The closing prediction held: feature work (jobs, tasks, memory, lisp,
+ask_user, /export, skills, per-request context pins) grew ai.c back
+to 2,986 lines by 2026-12-17, with ai_main at 596 and build_request
+at 276. TODO/slim-ai-core.md drives round two against the same
+definition of done, one supervised run per phase, supervisor-gated.
+
+### Round two, phase 1 - export.c [DONE]
+
+export_copy_capped, export_tool_result, and export_conversation
+moved verbatim; export.h exposes export_conversation only (its one
+caller, the /export command in ai.c), the other two stay static.
+export.o joined the Makefile OBJ list and export.h the HEADERS.
+ai.c: 2,986 -> 2,782 lines.
+
+Done: assigned run slim-ai-p1 landed the move at round 22 (first
+patch after a ~15-round anchor survey: deleting ai.c lines stales
+the ai.c:NNN citations other TODO docs carry, and the pin lint gates
+the suite) and then died of context exhaustion at round 27 (compact
+x8, empty final response, ~23 folds) before its suite or bookkeeping;
+the supervisor took the closeout. Gates by hand: anchor re-points in
+add-working-round-progress.md (2847->2645, 2933->2731, the constructs
+shifted by exactly the 202 deleted lines), lint OK (237 anchors), full
+suite 8/8 groups green (453 tests), musl publish -Werror clean with
+export.o linked.
+
 ## Shared state strategy
 
 ai.c carries ~200 statics. Policy per phase:
