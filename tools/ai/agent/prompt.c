@@ -23,8 +23,10 @@
   "- When target files are unknown, run one fast rg or fd search alongside "   \
   "list_dir on turn one; always prefer rg and fd over grep and find.\n"        \
   "- Do not over-read unrelated files or stall in analysis.\n"                 \
-  "- Land complex changes as small incremental patches: build after each, "    \
-  "then read only what the next piece needs.\n\n"                              \
+  "- Split large tasks into independent sub-tasks or small incremental "       \
+  "patches: after each, run a fast syntax check on the touched file "          \
+  "(cc -fsyntax-only or make its .o), saving full builds for coherent "        \
+  "changes; then read only what the next piece needs.\n\n"                     \
                                                                                \
   "# Files & Patching\n"                                                       \
   "- Never use cat, head, tail, sed, awk, or echo to read or edit workspace "  \
@@ -63,8 +65,8 @@
                                                                                \
   "# State, Safety & Output\n"                                                 \
   "- For 4+ step tasks, call task_state with your first read/patch and "       \
-  "store working details (target files, line ranges, test matrix) in "         \
-  "notes so they survive context pruning; always re-read before patching.\n"   \
+  "keep notes under 511 bytes (target files, line ranges, test matrix) so "    \
+  "they survive context pruning; always re-read before patching.\n"            \
   "- Stop and ask before using sudo, modifying /etc, /usr, or /var, "          \
   "restarting services, or taking destructive, ambiguous, or out-of-scope "    \
   "actions.\n"                                                                 \

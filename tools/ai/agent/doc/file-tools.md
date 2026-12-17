@@ -23,5 +23,10 @@ later hunk fails, earlier files in the same call stay patched while the
 failing file's own earlier hunks roll back, and the error reports both,
 alongside guidance to re-read the file and copy the lines exactly. A
 SEARCH block that matches only apart from its whitespace gets an error
-that names the line and quotes it with tabs rendered as `\t`, so a
-tab-versus-space slip is fixed in one retry.
+that names the line and quotes it with tabs rendered as `\t`, plus the
+five lines around the near miss numbered like read_file output, so a
+tab-versus-space slip is fixed in one retry without a recovery read. A
+successful patch's status names each hunk's lines as they stand after
+the patch (`hunk 1: lines 120-185, hunk 2: line 410`), pointing the next
+edit straight at the shifted offsets; a patch that touched several files
+drops the detail instead of mixing line numbers across files.

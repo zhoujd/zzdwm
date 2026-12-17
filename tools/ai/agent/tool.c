@@ -459,6 +459,170 @@ escape_line (const char *line, size_t length, char *output, size_t capacity)
   output[position] = 0;
 }
 
+/* Line ranges for the hunks of the patch being applied: where each
+   hunk's lines sit in the file once the whole patch has applied, so the
+   status line can point the agent straight back at them. Every later
+   hunk shifts the ranges above which it changes the line count. deleted
+   marks a hunk whose empty REPLACE body removed its lines outright.
+   multi is set when the patch touched more than one file and overflow
+   when the range table filled up; both only silence the status suffix,
+   never the patch itself. */
+typedef struct
+{
+  long first[MAX_HUNK_RANGES];
+  long last[MAX_HUNK_RANGES];
+  int deleted[MAX_HUNK_RANGES];
+  size_t count;
+  int multi;
+  int overflow;
+} HunkRanges;
+
+/* The 1-based line number of the byte at offset: one more than the
+   newlines that precede it. */
+static long
+line_number_at (const char *text, size_t offset)
+{
+  long line = 1;
+  size_t index;
+
+  for (index = 0; index < offset; index++)
+    if (text[index] == '\n')
+      line++;
+  return line;
+}
+
+/* Record one applied hunk's lines, first through last as they stand in
+   the content right now. */
+static void
+record_hunk_range (HunkRanges *ranges, long first, long last, int deleted)
+{
+  if (ranges->count >= MAX_HUNK_RANGES)
+    {
+      ranges->overflow = 1;
+      return;
+    }
+  ranges->first[ranges->count] = first;
+  ranges->last[ranges->count] = last;
+  ranges->deleted[ranges->count] = deleted;
+  ranges->count++;
+}
+
+/* A splice moves every line after it, so ranges already recorded for
+   lines at or past from_line shift by the same delta. A splice that
+   lands inside an earlier range grows that range's tail instead: its
+   first lines stayed put while the rest moved. Deleted ranges never
+   grow; their extent is history, not living lines. */
+static void
+shift_hunk_ranges (HunkRanges *ranges, long from_line, long delta)
+{
+  size_t index;
+
+  if (delta == 0)
+    return;
+  for (index = 0; index < ranges->count; index++)
+    if (ranges->first[index] >= from_line)
+      {
+        ranges->first[index] += delta;
+        ranges->last[index] += delta;
+      }
+    else if (!ranges->deleted[index] && ranges->last[index] >= from_line)
+      ranges->last[index] += delta;
+}
+
+/* The status suffix naming each hunk's lines: " (hunk 1: line 3, hunk 2:
+   lines 7-9, hunk 3: deleted line 12)". Silent when the patch touched
+   several files or the range table overflowed, where bare numbers would
+   mislead more than help. */
+static void
+render_hunk_ranges (const HunkRanges *ranges, char *output, size_t capacity)
+{
+  size_t index;
+  size_t used = 0;
+
+  output[0] = 0;
+  if (ranges->multi || ranges->overflow || ranges->count == 0)
+    return;
+  for (index = 0; index < ranges->count; index++)
+    {
+      /* 64 holds even the widest %ld pair with room for the label. */
+      char span[64];
+      char entry[128];
+      const char *lead = index == 0 ? " (" : ", ";
+      size_t length;
+
+      if (ranges->first[index] == ranges->last[index])
+        snprintf (span, sizeof (span), "line %ld", ranges->first[index]);
+      else
+        snprintf (span, sizeof (span), "lines %ld-%ld", ranges->first[index],
+                  ranges->last[index]);
+      if (ranges->deleted[index])
+        snprintf (entry, sizeof (entry), "%shunk %zu: deleted %s", lead, index + 1, span);
+      else
+        snprintf (entry, sizeof (entry), "%shunk %zu: %s", lead, index + 1, span);
+      length = strlen (entry);
+      if (used + length + 2 > capacity)
+        {
+          output[0] = 0;
+          return;
+        }
+      memcpy (output + used, entry, length);
+      used += length;
+    }
+  output[used++] = ')';
+  output[used] = 0;
+}
+
+/* Five lines around a near-miss, numbered and escaped, joined with a
+   literal \n so a single-line status still shows where each line
+   begins: the agent sees the real whitespace without re-reading. */
+static void
+render_near_snippet (const char *content, int near_line, char *output, size_t capacity)
+{
+  const char *line = content;
+  int number = 1;
+  int shown = 0;
+  size_t used = 0;
+
+  output[0] = 0;
+  while (number < near_line - 2)
+    {
+      const char *end = strchr (line, '\n');
+
+      if (end == NULL)
+        return;
+      line = end + 1;
+      number++;
+    }
+  while (shown < 5 && *line != 0)
+    {
+      const char *end = strchr (line, '\n');
+      size_t length = end != NULL ? (size_t)(end - line) : strlen (line);
+      char rendered[192];
+      char entry[224];
+      size_t entry_length;
+      int written;
+
+      escape_line (line, length, rendered, sizeof (rendered));
+      written = snprintf (entry, sizeof (entry), "%s%d\t%s", shown == 0 ? "" : "\\n", number,
+                          rendered);
+      if (written < 0)
+        return;
+      entry_length = (size_t)written;
+      if (entry_length >= sizeof (entry))
+        entry_length = sizeof (entry) - 1;
+      if (used + entry_length + 1 >= capacity)
+        break;
+      memcpy (output + used, entry, entry_length);
+      used += entry_length;
+      shown++;
+      number++;
+      if (end == NULL)
+        break;
+      line = end + 1;
+    }
+  output[used] = 0;
+}
+
 /* Locate a line that consists of exactly the marker text. */
 static const char *
 find_marker_line (const char *start, const char *marker)
@@ -709,6 +873,7 @@ tool_apply_patch (const char *root, const char *patch, ToolResult *result)
   char persisted[4 * PATH_MAX];
   char first_change[MAX_LEDGER_CMD];
   const char *line = patch;
+  HunkRanges ranges;
   size_t touched_length = 0;
   size_t touched_last = 0;
   size_t persisted_length = 0;
@@ -730,6 +895,9 @@ tool_apply_patch (const char *root, const char *patch, ToolResult *result)
   touched[0] = 0;
   persisted[0] = 0;
   first_change[0] = 0;
+  ranges.count = 0;
+  ranges.multi = 0;
+  ranges.overflow = 0;
   while (*line != 0)
     {
       const char *end = strchr (line, '\n');
@@ -855,6 +1023,11 @@ tool_apply_patch (const char *root, const char *patch, ToolResult *result)
               snprintf (display_path, sizeof (display_path), "%s", current_path);
               loaded = 1;
               dirty = 0;
+              /* A second file is beginning, so the ranges recorded so
+                 far belong to a different file's lines: bare numbers
+                 would mislead, and the status detail bows out. */
+              if (hunks > 0)
+                ranges.multi = 1;
             }
           if (search_length == 0 && replace_length == 0)
             {
@@ -877,6 +1050,9 @@ tool_apply_patch (const char *root, const char *patch, ToolResult *result)
               content[replace_length + 1] = 0;
               loaded_exists = 1;
               dirty = 1;
+              /* The created file is this hunk's whole body, so the hunk
+                 spans it from its first line. */
+              record_hunk_range (&ranges, 1, count_lines (replace, replace_length), 0);
             }
           else
             {
@@ -903,6 +1079,7 @@ tool_apply_patch (const char *root, const char *patch, ToolResult *result)
                                                             : (size_t)(content_end - near);
                       char rendered[96];
                       char message[PATH_MAX + 512];
+                      char snippet[1024];
 
                       escape_line (near, near_length, rendered, sizeof (rendered));
                       snprintf (message, sizeof (message),
@@ -910,6 +1087,15 @@ tool_apply_patch (const char *root, const char *patch, ToolResult *result)
                                 "whitespace: the file has \"%s\" there (a tab appears as \\t). Copy the whitespace "
                                 "exactly, tabs included.",
                                 hunks + 1, current_path, near_line, rendered);
+                      render_near_snippet (content, near_line, snippet, sizeof (snippet));
+                      if (snippet[0] != 0)
+                        {
+                          size_t used = strlen (message);
+
+                          if (used + 1 < sizeof (message))
+                            snprintf (message + used, sizeof (message) - used,
+                                      " The lines there are \"%s\".", snippet);
+                        }
                       copy_status_text (message, result->status, sizeof (result->status));
                     }
                   else
@@ -941,6 +1127,22 @@ tool_apply_patch (const char *root, const char *patch, ToolResult *result)
                   failed = 1;
                   break;
                 }
+              {
+                /* The position still points into the pre-splice content,
+                   so take the line numbers before the copy overwrites
+                   them; the replace block then owns exactly the lines the
+                   search block occupied, and everything below moved by the
+                   difference. */
+                long first_line = line_number_at (content, (size_t)(position - content));
+                long search_lines = count_lines (search, search_length);
+                long replace_lines = count_lines (replace, replace_length);
+
+                shift_hunk_ranges (&ranges, first_line, replace_lines - search_lines);
+                if (replace_length == 0)
+                  record_hunk_range (&ranges, first_line, first_line + search_lines - 1, 1);
+                else
+                  record_hunk_range (&ranges, first_line, first_line + replace_lines - 1, 0);
+              }
               memcpy (content, scratch, strlen (scratch) + 1);
               dirty = 1;
             }
@@ -1008,9 +1210,15 @@ tool_apply_patch (const char *root, const char *patch, ToolResult *result)
     }
   {
     char summary[4 * PATH_MAX + 192];
+    char detail[1024];
 
     snprintf (summary, sizeof (summary), "[patch applied: %zu hunk%s, +%ld -%ld lines] to %s", hunks,
               hunks == 1 ? "" : "s", added, removed, touched);
+    /* The per-hunk line ranges let the next edit aim straight at the
+       post-patch lines instead of re-reading to rediscover them. */
+    render_hunk_ranges (&ranges, detail, sizeof (detail));
+    if (detail[0] != 0)
+      copy_status_text (detail, summary + strlen (summary), sizeof (summary) - strlen (summary));
     copy_status_text (summary, result->status, sizeof (result->status));
   }
   return 0;

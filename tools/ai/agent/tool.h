@@ -33,6 +33,12 @@
    and journaled, but marked not invertible. */
 #define MAX_UNDO_OPS 64
 
+/* Line ranges recorded per hunk while a patch applies, the bound on the
+   range table behind the per-hunk detail in the patch status line. A
+   patch with more hunks still applies; the status just drops the
+   detail. */
+#define MAX_HUNK_RANGES 96
+
 /* One tool call as the model issued it: identity, the parsed fields the
    dispatcher fills in (command, task_state arguments, the ask_user
    question, path, patch, ranges, job id), the resolved kind, and the

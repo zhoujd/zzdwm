@@ -1351,7 +1351,11 @@ class ToolTests(AgentHarness):
             "diagnose\n\na\n\n\n/exit\n\n",
             workspace=workspace,
         )
-        self.assertIn("[patch applied: 1 hunk, +1 -0 lines] to new.txt", result.stdout)
+        # The created file is the hunk's whole body, so the status names
+        # its lines too.
+        self.assertIn(
+            "[patch applied: 1 hunk, +1 -0 lines] to new.txt (hunk 1: line 1)", result.stdout
+        )
         with open(os.path.join(workspace, "new.txt")) as handle:
             self.assertEqual(handle.read(), "created line\n")
 
@@ -1577,6 +1581,121 @@ class ToolTests(AgentHarness):
         with open(os.path.join(workspace, "app.txt")) as handle:
             self.assertEqual(handle.read(), "keep\nALPHA\nBETA\nkeep too\n")
 
+    def test_apply_patch_status_names_post_patch_line_ranges(self):
+        # The success status names each hunk's lines as they stand after the
+        # whole patch: a hunk that changes the line count re-numbers every
+        # hunk below it, so the model aims its next read or patch at the
+        # shifted offsets instead of re-reading to rediscover them.
+        workspace = self.make_workspace(
+            {"app.txt": "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n"}
+        )
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "six\n"
+            "seven\n"
+            "=======\n"
+            "SIX\n"
+            "SEVEN\n"
+            "BONUS\n"
+            ">>>>>>> REPLACE\n"
+            "<<<<<<< SEARCH\n"
+            "two\n"
+            "three\n"
+            "=======\n"
+            "TWO\n"
+            ">>>>>>> REPLACE\n"
+            "<<<<<<< SEARCH\n"
+            "eight\n"
+            "=======\n"
+            "EIGHT\n"
+            "NINE\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("search_replace", {"patch": patch}), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn(
+            "[patch applied: 3 hunks, +6 -5 lines] to app.txt"
+            " (hunk 1: lines 5-7, hunk 2: line 2, hunk 3: lines 8-9)",
+            replies[0]["content"],
+        )
+        with open(os.path.join(workspace, "app.txt")) as handle:
+            self.assertEqual(
+                handle.read(),
+                "one\nTWO\nfour\nfive\nSIX\nSEVEN\nBONUS\nEIGHT\nNINE\n",
+            )
+
+    def test_apply_patch_status_marks_a_deleted_hunk(self):
+        # An empty REPLACE block removes its lines outright, and the status
+        # says so where the removal happened; a hunk below it keeps the
+        # re-numbered offset.
+        workspace = self.make_workspace(
+            {"app.txt": "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta\n"}
+        )
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "beta\n"
+            "=======\n"
+            ">>>>>>> REPLACE\n"
+            "<<<<<<< SEARCH\n"
+            "delta\n"
+            "=======\n"
+            "DELTA\n"
+            "BONUS\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("search_replace", {"patch": patch}), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn(
+            "[patch applied: 2 hunks, +2 -2 lines] to app.txt"
+            " (hunk 1: deleted line 2, hunk 2: lines 3-4)",
+            replies[0]["content"],
+        )
+        with open(os.path.join(workspace, "app.txt")) as handle:
+            self.assertEqual(handle.read(), "alpha\ngamma\nDELTA\nBONUS\nepsilon\nzeta\n")
+
+    def test_apply_patch_status_drops_ranges_across_files(self):
+        # Line numbers name one file's lines, so a patch that touched two
+        # files keeps the plain summary without the per-hunk detail.
+        workspace = self.make_workspace({"a.txt": "one\n", "b.txt": "two\n"})
+        patch = (
+            "a.txt\n"
+            "<<<<<<< SEARCH\n"
+            "one\n"
+            "=======\n"
+            "ONE\n"
+            ">>>>>>> REPLACE\n"
+            "b.txt\n"
+            "<<<<<<< SEARCH\n"
+            "two\n"
+            "=======\n"
+            "TWO\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("search_replace", {"patch": patch}), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn(
+            "[patch applied: 2 hunks, +2 -2 lines] to a.txt, b.txt", replies[0]["content"]
+        )
+        self.assertNotIn("(hunk", replies[0]["content"])
+        with open(os.path.join(workspace, "a.txt")) as handle:
+            self.assertEqual(handle.read(), "ONE\n")
+        with open(os.path.join(workspace, "b.txt")) as handle:
+            self.assertEqual(handle.read(), "TWO\n")
+
     def test_apply_patch_atomic_save_of_shrinking_file(self):
         # A patch whose result is shorter than the original must still land
         # whole: the temp-file plus rename path leaves neither partial
@@ -1742,6 +1861,33 @@ class ToolTests(AgentHarness):
         self.assertIn('the file has "\\tif (x)"', replies[0]["content"])
         with open(os.path.join(workspace, "app.txt")) as handle:
             self.assertEqual(handle.read(), "start\n\tif (x)\n\t\tdo ();\nend\n")
+
+    def test_apply_patch_missing_search_text_shows_nearby_lines(self):
+        # The whitespace hint also carries the five lines around the near
+        # miss, numbered and tab-prefixed like read_file output and joined
+        # with a literal \n, so one status line is enough to retry with the
+        # bytes copied exactly -- no recovery read in between.
+        workspace = self.make_workspace({"app.txt": "alpha\n\tint flag;\nbeta\n"})
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "       int flag;\n"
+            "=======\n"
+            "      int flag = 0;\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("search_replace", {"patch": patch}), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn(
+            'The lines there are "1\talpha\\n2\t\\tint flag;\\n3\tbeta".',
+            replies[0]["content"],
+        )
+        with open(os.path.join(workspace, "app.txt")) as handle:
+            self.assertEqual(handle.read(), "alpha\n\tint flag;\nbeta\n")
 
     def test_apply_patch_reports_ambiguous_search_text(self):
         workspace = self.make_workspace({"dup.txt": "same\nsame\n"})
