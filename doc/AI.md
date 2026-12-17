@@ -23,3 +23,23 @@ $ ai --full-access -e "run make -C tools/ai/agent test and report the result onl
 $ ai -C ~/zzdwm -S undo-p2 --full-access --no-vcs --no-ask -e \
     "$(cat /tmp/undo-p2-task.md)" > /tmp/undo-p2-run.log 2>&1 < /dev/null
 ```
+
+## To add access to extra directories outside the workspace
+
+### Configuration (settings.json)
+
+```
+{
+  "permissions": {
+    "additionalDirectories": [
+      "/tmp",
+      "~/.ai"
+    ]
+  }
+}
+```
+
+### CLI Flag (--add-dir)
+```
+ai --add-dir /tmp --add-dir ../shared-lib
+```
