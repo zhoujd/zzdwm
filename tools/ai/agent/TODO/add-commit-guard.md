@@ -48,7 +48,7 @@ depend on the supervisor winning a race with a monitor expiry.
   test_no_vcs_forwarded_to_subagent.
 - The flag is cli plumbing exactly like --no-shell (parse cli.c:421-422,
   accessor cli.c:581-584, cli.h:42). The one-shot info line carries
-  "; git history guarded (--no-vcs)" when set (ai.c:1181-1186) — the
+  "; git history guarded (--no-vcs)" when set (ai.c:823-828) — the
   one visible proof a supervised run passed it. The interactive banner
   is untouched: its height is pinned for the TUI thoughts pane, and an
   interactive human just typed the flag themselves.

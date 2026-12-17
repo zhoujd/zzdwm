@@ -34,6 +34,7 @@
 #include "transport.h"
 #include "cli.h"
 #include "dispatch.h"
+#include "request.h"
 #include "editor.h"
 #include "lisp.h"
 #include "version.h"
@@ -117,61 +118,6 @@ static int
 interrupt_is_pending (void)
 {
   return interrupted;
-}
-
-static int
-add_skills_message (void)
-{
-  char content[MESSAGE_SIZE];
-  Buffer buffer = { content, sizeof (content), 0 };
-  const char *global_base = NULL;
-  int index;
-
-  if (skill_count () == 0)
-    return 0;
-  for (index = 0; index < skill_count () && global_base == NULL; index++)
-    if (strcmp (skill_at (index)->base, SKILLS_DIR) != 0)
-      global_base = skill_at (index)->base;
-  if (global_base == NULL)
-    {
-      if (buffer_append_string (&buffer, "Skills available under " SKILLS_DIR "/<skill>/SKILL.md:\n") < 0)
-        return -1;
-    }
-  else if (buffer_append_formatted (&buffer, "Skills available under " SKILLS_DIR "/<skill>/SKILL.md "
-                                              "(project) or %s/<skill>/SKILL.md (user):\n",
-                                    global_base)
-           < 0)
-    return -1;
-  for (index = 0; index < skill_count (); index++)
-    {
-      const Skill *skill = skill_at (index);
-
-      if (strcmp (skill->name, skill->directory) == 0)
-        {
-          if (buffer_append_formatted (&buffer, "- %s: %s\n", skill->name, skill->description) < 0)
-            return -1;
-        }
-      else if (buffer_append_formatted (&buffer, "- %s (%s): %s\n", skill->name, skill->directory,
-                                        skill->description)
-               < 0)
-        return -1;
-    }
-  if (global_base != NULL)
-    {
-      if (buffer_append_string (&buffer, "User-level skills live outside a -C workspace; there, ask the "
-                                         "human to run /skill <name> to inject one. ")
-          < 0)
-        return -1;
-    }
-  if (buffer_append_string (&buffer, "When a task matches a skill, read its SKILL.md "
-                                     "with read_file and follow its "
-                                     "instructions before acting.")
-      < 0)
-    return -1;
-  if (buffer.length >= sizeof (content))
-    return -1;
-  content[buffer.length] = 0;
-  return msg_add_text ("system", content, 1);
 }
 
 static void
@@ -271,42 +217,6 @@ handle_file_command (char *path)
   attachment_paths[attachment_count] = slot;
   attachment_count++;
   print_formatted ("[file] %s attached to the next prompt\n", path);
-}
-
-static int
-add_workspace_message (void)
-{
-  const char *directory = cli_workspace_directory () != NULL ? workspace_root : current_directory;
-  char content[PATH_MAX + 128];
-
-  if (cli_workspace_directory () != NULL)
-    snprintf (content, sizeof (content),
-              "Working directory: %s. The workspace is scoped; commands that reference paths outside it are rejected.\n",
-              directory);
-  else
-    snprintf (content, sizeof (content), "Working directory: %s. Commands run from this directory.\n", directory);
-  return msg_add_text ("system", content, 1);
-}
-
-/* The saved-memory listing rides as a system message right after the
-   skills, so every conversation, fresh or resumed, starts knowing which
-   durable facts exist and where their bodies live. */
-static int
-add_memory_message (void)
-{
-  const char *directory = memory_directory ();
-  const char *listing = memory_listing ();
-  char content[MEMORY_LISTING_SIZE + PATH_MAX + 256];
-
-  if (listing[0] == 0 || directory == NULL)
-    return 0;
-  snprintf (content, sizeof (content),
-            "Durable memory for this workspace lives in %s. One fact per line, as - [name](name.md) - "
-            "description:\n%s\nRead a fact's full body with read_file on <name>.md inside that directory; "
-            "it is the only path outside the workspace read_file opens. The memory tool saves and deletes "
-            "these facts.",
-            directory, listing);
-  return msg_add_text ("system", content, 1);
 }
 
 static void
@@ -462,282 +372,6 @@ configure_environment (void)
     landlock_enabled = strcmp (value, "0") != 0;
   run_set_landlock (landlock_enabled);
   subagent_depth = getenv ("AI_SUBAGENT") != NULL;
-  return 0;
-}
-
-static int
-build_request (char *request, size_t capacity, size_t *length)
-{
-  Buffer buffer = { request, capacity, 0 };
-  size_t index;
-
-  if (buffer_append_string (&buffer, "{\"model\":") < 0 || append_json_text (&buffer, model) < 0
-      || buffer_append_string (&buffer, ",\"messages\":[") < 0)
-    return -1;
-  for (index = 0; index < msg_count (); index++)
-    {
-      const Message *message = msg_at (index);
-
-      if (index != 0 && buffer_append_string (&buffer, ",") < 0)
-        return -1;
-      if (buffer_append (&buffer, message->json, message->length) < 0)
-        return -1;
-    }
-  if (msg_append_context (&buffer) < 0)
-    return -1;
-  if (buffer_append_string (&buffer, "],\"tools\":[{\"type\":\"function\",\"function\":{"
-                                     "\"name\":\"read_file\",\"description\":"
-                                     "\"Read one text file inside the workspace and return numbered lines. "
-                                     "Cheaper and safer than cat: no shell quoting and no approval needed. "
-                                     "Files read this session are pinned in the [read this session] ledger "
-                                     "in every request; do not re-read one it lists. A status that reports "
-                                     "a line range means the file continues past the last returned line; "
-                                     "continue reading with offset.\","
-                                     "\"parameters\":{\"type\":\"object\",\"properties\":{"
-                                     "\"path\":{\"type\":\"string\",\"description\":"
-                                     "\"File path relative to the workspace, or absolute inside it.\"},"
-                                     "\"offset\":{\"type\":\"integer\",\"description\":"
-                                     "\"First line to return, 1-based; default 1.\"},"
-                                     "\"limit\":{\"type\":\"integer\",\"description\":"
-                                     "\"Maximum number of lines to return; default unlimited.\"}},"
-                                     "\"required\":[\"path\"]}}},"
-                                     "{\"type\":\"function\",\"function\":{"
-                                     "\"name\":\"list_dir\",\"description\":"
-                                     "\"List one directory inside the workspace: sorted entries with type and size. "
-                                     "Cheaper and safer than ls: no approval needed. Listings join the [read "
-                                     "this session] ledger.\","
-                                     "\"parameters\":{\"type\":\"object\",\"properties\":{"
-                                     "\"path\":{\"type\":\"string\",\"description\":"
-                                     "\"Directory path relative to the workspace, or absolute inside it.\"}},"
-                                     "\"required\":[\"path\"]}}},"
-                                     "{\"type\":\"function\",\"function\":{"
-                                     "\"name\":\"search_replace\",\"description\":"
-                                     "\"Edit files with whole-line SEARCH/REPLACE hunks, for example:\\n"
-                                     "notes.txt\\n"
-                                     "<<<<<<< SEARCH\\n"
-                                     "intro line\\n"
-                                     "=======\\n"
-                                     "introduction line\\n"
-                                     ">>>>>>> REPLACE\\n"
-                                     "Provide the file path on its own line, then blocks of "
-                                     "'<<<<<<< SEARCH', the exact existing lines, '=======', "
-                                     "the replacement lines, '>>>>>>> REPLACE'. Copy the SEARCH lines byte for byte, "
-                                     "indentation included: a tab is not spaces. SEARCH must match exactly one "
-                                     "location; an empty SEARCH block creates a new file; an empty REPLACE block "
-                                     "deletes the matched lines. Several hunks and several files per call are fine.\","
-                                     "\"parameters\":{\"type\":\"object\",\"properties\":{"
-                                     "\"patch\":{\"type\":\"string\",\"description\":"
-                                     "\"The full SEARCH/REPLACE patch text.\"}},"
-                                     "\"required\":[\"patch\"]}}},"
-                                     "{\"type\":\"function\",\"function\":{"
-                                     "\"name\":\"task_state\",\"description\":"
-                                     "\"Maintain the session's structured task list: declare the full list once with "
-                                     "replace, then keep it current with updates as each step starts, completes, or "
-                                     "fails. The agent validates ids, statuses, and dependencies (cycles are "
-                                     "rejected), computes which tasks are blocked, and pins the current list into "
-                                     "every later request, so it survives context pruning across long tasks. Give "
-                                     "exactly one of replace or updates per call: replace swaps the whole list (an "
-                                     "empty array clears it), updates change tasks in order - an existing id edits "
-                                     "the fields given, a fresh id with a title adds a task. A task's optional "
-                                     "notes carry the anchors, function names, and hunk shapes a later round "
-                                     "needs after context pruning - pointers, never file contents.\","
-                                     "\"parameters\":{\"type\":\"object\",\"properties\":{"
-                                     "\"replace\":{\"type\":\"array\",\"description\":"
-                                     "\"The complete task list.\","
-                                     "\"items\":{\"type\":\"object\",\"properties\":{"
-                                     "\"id\":{\"type\":\"integer\",\"description\":"
-                                     "\"Stable task id, 1-9999.\"},"
-                                     "\"title\":{\"type\":\"string\",\"description\":"
-                                     "\"One-line task description.\"},"
-                                     "\"status\":{\"type\":\"string\",\"enum\":[\"pending\",\"in_progress\",\"done\",\"failed\"],"
-                                     "\"description\":\"Initial status; default pending.\"},"
-                                     "\"depends\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},"
-                                     "\"description\":\"Ids of tasks that must be done before this one.\"},"
-                                     "\"notes\":{\"type\":\"string\",\"description\":"
-                                     "\"Optional working notes: anchors, function names, hunk shape - pointers, never file contents.\"}},"
-                                     "\"required\":[\"id\",\"title\"]}},"
-                                     "\"updates\":{\"type\":\"array\",\"description\":"
-                                     "\"Incremental changes applied in order.\","
-                                     "\"items\":{\"type\":\"object\",\"properties\":{"
-                                     "\"id\":{\"type\":\"integer\",\"description\":"
-                                     "\"Existing task id to edit, or a fresh id to add when a title is given.\"},"
-                                     "\"title\":{\"type\":\"string\",\"description\":"
-                                     "\"New title for the task.\"},"
-                                     "\"status\":{\"type\":\"string\",\"enum\":[\"pending\",\"in_progress\",\"done\",\"failed\"]},"
-                                     "\"depends\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},"
-                                     "\"description\":\"Replaces the task's dependencies.\"},"
-                                     "\"notes\":{\"type\":\"string\",\"description\":"
-                                     "\"Replaces the task's notes.\"}},"
-                                     "\"required\":[\"id\"]}}}}}}")
-      < 0)
-    return -1;
-  /* The shell-touching tools disappear under --no-shell, leaving the
-     read-only analyst set. */
-  if (!cli_no_shell ()
-      && buffer_append_string (&buffer, ",{\"type\":\"function\",\"function\":{"
-                                        "\"name\":\"run_terminal_command\",\"description\":"
-                                        "\"Execute one shell command on the user's host and return bounded live "
-                                        "output. Do not use cat, head, tail, sed, awk, or echo to read or write "
-                                        "files in the workspace - use read_file (its offset and limit cover line "
-                                        "ranges) and search_replace instead; head, tail, awk, or sed in a pipe "
-                                        "to bound or reshape another command's output, and reading paths "
-                                        "outside the workspace such as job logs, stay here. Prefer rg and fd "
-                                        "over grep and find.\","
-                                        "\"parameters\":{\"type\":\"object\",\"properties\":{"
-                                        "\"command\":{\"type\":\"string\",\"description\":"
-                                        "\"The complete shell command to execute.\"}},"
-                                        "\"required\":[\"command\"]}}},"
-                                        "{\"type\":\"function\",\"function\":{"
-                                        "\"name\":\"start_job\",\"description\":"
-                                        "\"Start one long-running command (test suite, build) as a background job "
-                                        "and return immediately as job:N started. The job runs in its own session "
-                                        "with stdin at EOF, so it never reads the agent's terminal; output "
-                                        "appends to the job log; poll with job_status. Jobs are exempt from the "
-                                        "command timeout and keep the same approval and workspace rules as "
-                                        "foreground commands.\","
-                                        "\"parameters\":{\"type\":\"object\",\"properties\":{"
-                                        "\"command\":{\"type\":\"string\",\"description\":"
-                                        "\"The complete shell command to run in the background.\"}},"
-                                        "\"required\":[\"command\"]}}},"
-                                        "{\"type\":\"function\",\"function\":{"
-                                        "\"name\":\"job_status\",\"description\":"
-                                        "\"Report background jobs: with no id a one-line-per-job summary plus the "
-                                        "last few log lines of each running job, with id the state (running, "
-                                        "paused, exited, or stopped), elapsed time, and the bounded tail of its "
-                                        "log. Read-only, no approval needed.\","
-                                        "\"parameters\":{\"type\":\"object\",\"properties\":{"
-                                        "\"id\":{\"type\":\"integer\",\"description\":"
-                                        "\"Job id returned by start_job; omit to list all jobs.\"}}}}},"
-                                        "{\"type\":\"function\",\"function\":{"
-                                        "\"name\":\"stop_job\",\"description\":"
-                                        "\"Stop one background job: SIGCONT first so a job-control-stopped child "
-                                        "receives the SIGTERM, then SIGTERM to its process group and SIGKILL "
-                                        "after a grace second. Needs approval, like running a command.\","
-                                        "\"parameters\":{\"type\":\"object\",\"properties\":{"
-                                        "\"id\":{\"type\":\"integer\",\"description\":"
-                                        "\"Job id returned by start_job.\"}},"
-                                        "\"required\":[\"id\"]}}}")
-      < 0)
-    return -1;
-  /* Durable memory stays visible in every run, subagents included: the
-     store is per-workspace, not per-conversation. */
-  if (buffer_append_string (&buffer, ",{\"type\":\"function\",\"function\":{"
-                                        "\"name\":\"memory\",\"description\":"
-                                        "\"Save or delete one durable memory fact for this workspace. "
-                                        "action save takes name (kebab-case, at most 64 bytes), "
-                                        "description (at most 512 bytes), and content (at most 8192 "
-                                        "bytes); action delete takes name. Save durable facts the "
-                                        "workspace will need across conversations, never credentials, "
-                                        "keys, or verbatim output.\","
-                                        "\"parameters\":{\"type\":\"object\",\"properties\":{"
-                                        "\"action\":{\"type\":\"string\",\"description\":"
-                                        "\"save or delete\"},"
-                                        "\"name\":{\"type\":\"string\",\"description\":"
-                                        "\"Kebab-case fact name.\"},"
-                                        "\"description\":{\"type\":\"string\",\"description\":"
-                                        "\"One line naming what the fact covers.\"},"
-                                        "\"content\":{\"type\":\"string\",\"description\":"
-                                        "\"The full fact body, at most 8192 bytes.\"}},"
-                                        "\"required\":[\"action\",\"name\"]}}}")
-      < 0)
-    return -1;
-  /* Delegation never nests: subagents do not see the task tool. */
-  if (!subagent_depth
-      && buffer_append_string (&buffer, ",{\"type\":\"function\",\"function\":{"
-                                        "\"name\":\"task\",\"description\":"
-                                        "\"Delegate one self-contained subtask to a fresh nested agent with its own "
-                                        "empty context. Write the complete brief: goal, constraints, and exactly "
-                                        "what to report back; the subagent cannot see this conversation and its "
-                                        "whole output tail becomes the tool result. Depth is limited to one level "
-                                        "and a delegation costs a full agent run.\","
-                                        "\"parameters\":{\"type\":\"object\",\"properties\":{"
-                                        "\"prompt\":{\"type\":\"string\",\"description\":"
-                                        "\"The complete, self-contained subtask prompt.\"}},"
-                                        "\"required\":[\"prompt\"]}}}")
-      < 0)
-    return -1;
-  /* The human-in-the-loop tool, gated like task: subagents never carry
-     it (the brief they were delegated is their only question channel),
-     and a --no-ask run or an /ask-off session drops it, so the model
-     never plans around a channel nobody answers. */
-  if (!subagent_depth && ask_user_enabled && !cli_no_ask ()
-      && buffer_append_string (&buffer, ",{\"type\":\"function\",\"function\":{"
-                                        "\"name\":\"ask_user\",\"description\":"
-                                        "\"Ask the human user one specific question mid-run, when "
-                                        "blocked on information only the user has. Only call "
-                                        "ask_user when a request has genuine architectural "
-                                        "ambiguity or destructive trade-offs. For clear tasks, "
-                                        "act immediately. Before editing 3+ files, populate "
-                                        "task_state with dependency-ordered steps and put target "
-                                        "files/functions in notes. The answer arrives as the "
-                                        "tool result and the run continues. When the tool "
-                                        "reports no human is reachable, choose the safest "
-                                        "reasonable course and state the assumption. One "
-                                        "question per call, at most 2048 bytes; never bundle "
-                                        "several.\","
-                                        "\"parameters\":{\"type\":\"object\",\"properties\":{"
-                                        "\"question\":{\"type\":\"string\",\"description\":"
-                                        "\"One specific question, at most 2048 bytes.\"}},"
-                                        "\"required\":[\"question\"]}}}")
-      < 0)
-    return -1;
-
-  /* Plugin tools ride the same array: one function entry per registered
-     Lisp tool, with its description and its declared parameters as plain
-     string properties. --no-lisp-tools strips them for runs that want
-     the built-in set only, mirroring --no-shell. */
-  {
-    size_t tool_index;
-
-    for (tool_index = 0; !cli_no_lisp_tools () && tool_index < lisp_tool_count ();
-         tool_index++)
-      {
-        const LispTool *tool = lisp_tool_at (tool_index);
-        size_t parameter_index;
-
-        if (buffer_append_string (&buffer, ",{\"type\":\"function\",\"function\":{") < 0
-            || buffer_append_string (&buffer, "\"name\":") < 0
-            || append_json_text (&buffer, tool->name) < 0
-            || buffer_append_string (&buffer, ",\"description\":") < 0
-            || append_json_text (&buffer, tool->description) < 0
-            || buffer_append_string (&buffer, ",\"parameters\":{\"type\":\"object\",") < 0
-            || buffer_append_string (&buffer, "\"properties\":{") < 0)
-          return -1;
-        for (parameter_index = 0; parameter_index < tool->parameter_count; parameter_index++)
-          {
-            if (buffer_append_string (&buffer, parameter_index > 0 ? "," : "") < 0
-                || append_json_text (&buffer, tool->parameters[parameter_index]) < 0
-                || buffer_append_string (&buffer, ":{\"type\":\"string\"}") < 0)
-              return -1;
-          }
-        if (buffer_append_string (&buffer, "}") < 0)
-          return -1;
-        if (tool->parameter_count > 0)
-          {
-            if (buffer_append_string (&buffer, ",\"required\":[") < 0)
-              return -1;
-            for (parameter_index = 0; parameter_index < tool->parameter_count; parameter_index++)
-              {
-                if (buffer_append_string (&buffer, parameter_index > 0 ? "," : "") < 0
-                    || append_json_text (&buffer, tool->parameters[parameter_index]) < 0)
-                  return -1;
-              }
-            if (buffer_append_string (&buffer, "]") < 0)
-              return -1;
-          }
-        if (buffer_append_string (&buffer, "}}}") < 0)
-          return -1;
-      }
-  }
-  if (buffer_append_string (&buffer, "],\"tool_choice\":\"auto\"") < 0)
-    return -1;
-  if (thinking_effort[0] != 0
-      && (buffer_append_string (&buffer, ",\"reasoning_effort\":") < 0
-          || append_json_text (&buffer, thinking_effort) < 0))
-    return -1;
-  if (buffer_append_string (&buffer, streaming_enabled ? ",\"stream\":true}" : "}") < 0)
-    return -1;
-  *length = buffer.length;
   return 0;
 }
 
@@ -1034,6 +668,7 @@ setup_terminal (void)
      transitions after that. */
   ask_user_enabled = !cli_no_ask ();
   dispatch_set_ask_enabled (ask_user_enabled);
+  request_set_ask_enabled (ask_user_enabled);
   /* A previously run program can leave the terminal with the DEC graphics
      charset selected, and this run's own output would render as line
      drawing. Restore the default state before the first byte: G0 back to
@@ -1102,6 +737,12 @@ setup_runtime (void)
   transport_set_request_builder (build_request);
   run_set_message_sink (shell_message_sink);
   toolcall_set_tool_message_sink (tool_message_sink);
+  /* The request module owns build_request and the context pins: it
+     gets the run configuration once, here, after the environment and
+     workspace have settled. */
+  request_configure (model, thinking_effort, streaming_enabled,
+                     subagent_depth, ask_user_enabled,
+                     workspace_root, current_directory);
   /* The dispatch module runs the tool handlers on ai.c's behalf: it
      gets the run configuration once, here, after the environment and
      flags have settled. */
@@ -1437,6 +1078,7 @@ ai_main (int argc, char **argv)
             {
               ask_user_enabled = !ask_user_enabled;
               dispatch_set_ask_enabled (ask_user_enabled);
+              request_set_ask_enabled (ask_user_enabled);
               print_formatted (ask_user_enabled
                                  ? "[ask mode is now ON; the model may ask you questions]\n"
                                  : "[ask mode is now OFF; the model no longer has the ask_user tool]\n");
@@ -1559,6 +1201,7 @@ ai_main (int argc, char **argv)
             {
               memcpy (model, name, name_length + 1);
               msg_set_model (model);
+              request_set_model (model);
               print_formatted ("[model is now %s]\n", model);
             }
           continue;

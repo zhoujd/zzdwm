@@ -24,7 +24,7 @@ signature in miniature.
 
 ## Proposal (as landed)
 
-- In the no-tool-calls end path (ai.c:960-976): a one-shot run whose
+- In the no-tool-calls end path (ai.c:594-610): a one-shot run whose
   final content is empty — and nothing was stream-printed, the same
   guard the branch already uses — prints
   `error: empty final response, compacted ×%d: the context is likely
@@ -37,11 +37,11 @@ signature in miniature.
   generic failure, 2 startup error, 124 timeout, 130 cancelled, so 3
   names this condition without colliding. The status is only claimed
   when the run was still succeeding (`agent_exit_status ==
-  EXIT_SUCCESS` at ai.c:973): an interrupted or timed-out run keeps
+  EXIT_SUCCESS` at ai.c:607): an interrupted or timed-out run keeps
   the status it already earned.
 - The count rides a new accessor, msg_compaction_count (msg.c:1035,
   msg.h:78), reading the counter the [usage] summary already prints.
-- Interactive mode is unchanged (ai.c:977-978): an empty response
+- Interactive mode is unchanged (ai.c:611-612): an empty response
   re-prompts `[You]` and prints `(empty response)`; the session's
   viability stays a human judgment call there. Only the one-shot exit
   path changes.
@@ -79,7 +79,7 @@ signature in miniature.
   — exit 0; folds alone are not failure.
 
 Refer to: harden-receive-timeout.md for the other leg of
-supervised-run robustness this pairs with, ai.c:960-976 for the
+supervised-run robustness this pairs with, ai.c:594-610 for the
 path being gated, and the split-tests run log
 (/tmp/split-tests-run.log — `(empty response)` after `compacted
 ×31`) for the incident.

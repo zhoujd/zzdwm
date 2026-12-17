@@ -563,6 +563,54 @@ above-span cites to the current ai.c lines (2645 -> 1685). Lint OK
 (237 anchors), full suite green, musl publish -Werror clean with
 dispatch.o linked.
 
+### Round two, phase 3 - request.c [DONE]
+
+build_request, add_skills_message, add_workspace_message, and
+add_memory_message moved verbatim; the only span change is the
+dropped static on the four now-public functions (export.c's
+precedent — conversation_reset in ai.c still calls the three
+context pins on /new, and setup_runtime registers build_request
+with transport_set_request_builder unchanged). request.h exposes
+all four plus the seam pair; request.o and request.h joined the
+Makefile. ai.c: 1,822 -> 1,464 lines, under the round's 1,500 cap
+for the first time since REFACTOR.md round one.
+
+Seams, per the no-extern policy: the run config build_request
+reads (model, thinking_effort, streaming_enabled,
+subagent_depth, ask_user_enabled) and the two roots
+add_workspace_message reads arrive once at setup through
+request_configure — every value settles in configure_environment
+and enter_workspace before setup_runtime calls it, and the
+module's copies are same-named statics so the span stays
+byte-verbatim. The roots are ai.c arrays whose contents never
+change after enter_workspace, so request.c copies the pointers,
+not the storage. Two values mutate live: ask_user_enabled at /ask
+and model at /model, so request_set_ask_enabled and
+request_set_model mirror them at setup and at each command site,
+the dispatch_set_ask_enabled precedent. The /model seam was found
+by the suite, not the audit — the startup-only survey (all five
+statics settle before setup_runtime) missed that /model rewrites
+the array mid-session, and
+test_model_command_switches_model_for_next_request failed on the
+first suite run until the mirror landed; every other seamed value
+(thinking_effort, streaming_enabled, subagent_depth, the roots)
+has no runtime writer.
+
+Done: a fourth delegated run — a fresh one with the anchor
+discipline stated up front — stalled identically (56 rounds,
+compacted ×12, zero patches, died mid-response at the context
+floor after announcing the move it never made), so the supervisor
+took phase 3 by hand; the compiler needed exactly one seam fix
+beyond the designed one (the static drop). Gates by hand: every
+ai.c:NNN citation in TODO/ re-pointed at its construct, 12 docs
+touched, in-span cites re-pointed into request.c (e.g. 514-531 ->
+request.c:189-206, 663-681 -> request.c:338-356), below-span
+cites to the current ai.c lines (1406-1423 -> 1047-1064); the
+arithmetic shift disagreed with the constructs by up to 7 lines
+(the seam insertions), so every cite was grepped, not computed.
+Lint OK (240 anchors), full suite green, musl publish -Werror
+clean with request.o linked.
+
 ## Shared state strategy
 
 ai.c carries ~200 statics. Policy per phase:

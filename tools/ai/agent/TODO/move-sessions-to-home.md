@@ -17,10 +17,10 @@ Evidence (source audit, 2026-12-08):
   1862-1867 realpath + chdir of the -C argument; tui.c 318-323 the
   same for `ai tui`, which the --list/--prune dispatch already relies
   on). The scan (session.c:86, 101), the append-time mkdir
-  (session.c:355-356), the no-previous-session message (ai.c:1218-1219
+  (session.c:355-356), the no-previous-session message (ai.c:859-860
   naming `.ai`), and both help texts (cli.c:50, tui.c:240) assume that
   location.
-- ai.c:1051 resolves -C through realpath into workspace_root before
+- ai.c:686 resolves -C through realpath into workspace_root before
   the chdir, so the absolute workspace path is known at session-open
   time but not at cli parse time, where session_set_name records -S —
   flags parse in argv order, so -S can precede -C.
@@ -56,7 +56,7 @@ Evidence (source audit, 2026-12-08):
   Transcripts are scratch and there are three; a hand move beats
   permanent dual-path code.
 - Help texts (cli.c:50, tui.c:240), the no-previous-session message
-  (ai.c:1218-1219), and the comments naming `.ai/` say the store.
+  (ai.c:859-860), and the comments naming `.ai/` say the store.
 - Trade-off accepted: renaming or moving a project orphans its
   sessions under the old slug (Claude Code has the same property);
   --resume still reaches the files.

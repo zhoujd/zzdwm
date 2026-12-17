@@ -4,7 +4,7 @@ Status: done — implemented 2026-12-16, full suite green (434 tests
 across nine files); the classifier alias was removed the same day at
 the user's call — `apply_patch` is now fully retired, not aliased.
 The wire name is `search_replace` everywhere the model reads it: the
-schema entry (ai.c:514), the run_terminal_command pointer (ai.c:582),
+schema entry (request.c:189), the run_terminal_command pointer (request.c:257),
 the --no-shell refusal (dispatch.c:769-771), the streamed-argument recovery
 (dispatch.c:987-990), the unsupported-tool list (dispatch.c:1006-1008), and the three
 prompt bullets (prompt.c:22, 34, 37). A resumed model imitating an
@@ -40,7 +40,7 @@ in a session retrains the weights.
 - The ask-user run (2026-12-15) proved the prior beats instructions:
   the first patch attempt was a Codex envelope despite
   prompt.c:34-36 ("never '*** Begin Patch' or unified diffs") and
-  the schema's full worked example (ai.c:514-531). Both lost to the
+  the schema's full worked example (request.c:189-206). Both lost to the
   name; the error message won. One channel (the name) fighting the
   other two (schema, prompt) is a design defect, not a flake.
 - The lesson generalizes: never name a tool after a famous tool with
@@ -63,7 +63,7 @@ in a session retrains the weights.
   history. A prior-driven envelope body still gets the content-level
   rejection with the teaching error — the name channel stops being
   adversarial while history stays truthful.
-- The schema advertises only `search_replace` (ai.c:514-531). A test
+- The schema advertises only `search_replace` (request.c:189-206). A test
   pins that the request body's tools array never carries
   `apply_patch`.
 - Internal names stay (TOOL_APPLY_PATCH, handle_apply_patch,
@@ -71,7 +71,7 @@ in a session retrains the weights.
   text change.
 - Model-facing text updates: the prompt.c patch bullets (prompt.c:22,
   26, 34-39), the run_terminal_command schema's "apply_patch instead"
-  sentence (ai.c:582), the --no-shell refusal listing (dispatch.c:769-771),
+  sentence (request.c:257), the --no-shell refusal listing (dispatch.c:769-771),
   the streamed-argument recovery message (dispatch.c:987-990), the
   unsupported-tool listing (dispatch.c:1006-1008), README's patch-tool docs, and
   any test or lint pin naming the tool. The rejection error text
@@ -93,7 +93,7 @@ in a session retrains the weights.
 - toolcall.c: `search_replace` joins the name→kind chain
   (toolcall.c:131) mapping to TOOL_APPLY_PATCH beside the aliased
   `apply_patch` entry (toolcall.c:141).
-- ai.c: the schema name string (ai.c:514); audit every model-facing
+- ai.c: the schema name string (request.c:189); audit every model-facing
   string naming apply_patch and swap to search_replace.
 - prompt.c: the patch-discipline bullets (prompt.c:22, 26, 34-39)
   name search_replace; the joined strings re-verified, not the lines

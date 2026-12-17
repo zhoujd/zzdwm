@@ -26,6 +26,7 @@ OBJ := \
 	editor.o \
 	export.o \
 	dispatch.o \
+	request.o \
 	tool.o \
 	skill.o \
 	memory.o \

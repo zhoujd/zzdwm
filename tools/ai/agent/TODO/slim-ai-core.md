@@ -1,13 +1,20 @@
 # Slim the ai core, round two
 
-Status: phases 1-2 landed. Phase 1 (export.c) by the assigned run
+Status: phases 1-3 landed. Phase 1 (export.c) by the assigned run
 slim-ai-p1 at round 22 of 128; that run died of context exhaustion
 at round 27 and the supervisor took its gates and bookkeeping.
 Phase 2 (dispatch.c) by the supervisor by hand after three
 delegated runs — fresh, a --continue steer, and a fresh run with a
 forcing directive — stalled identically (read the whole span, fold
 nearly every round, land no patch) and were killed at rounds 21,
-3, and 13. ai.c is 1,822 lines. Phases 3-4 unassigned.
+3, and 13. Phase 3 (request.c) also by hand: a fourth delegated
+run, with the anchor discipline stated up front, stalled the same
+way (56 rounds, compacted ×12, zero patches, died mid-response at
+the context floor). ai.c is 1,464 lines; phase 4 is the only
+cap-breaker left (ai_main, ~596). build_request itself is still
+275 lines in request.c — the ~150 cap only binds ai.c under the
+goal's "anywhere it touches" reading, so splitting it is a
+follow-up decision, not this brief's phase 4. Phase 4 unassigned.
 
 ## Why
 
@@ -54,8 +61,8 @@ and its closing note named where growth would return. It has: as of
 ## Non-goals
 
 - No feature work, no behavior widenings, no prompt or doc rewording.
-- handle_skill_command and handle_file_command (ai.c lines 177-274
-  after the phase-2 move)
+- handle_skill_command and handle_file_command (ai.c lines 123-220
+  after the phase-3 move)
   are command-loop handlers: they stay in ai.c unless a phase gives
   them a natural home; forcing them out is not a goal.
 - The REPL loop stays recognizable when phase 4 ends: it splits into
@@ -93,18 +100,28 @@ Phase 3 — request.c. Move build_request with its context-pin helpers
 verbatim. Current lines after the phase-2 move: build_request
 (ai.c lines 468-742, 275 lines), add_skills_message (ai.c lines
 122-175), add_workspace_message (ai.c lines 276-292), and
-add_memory_message (ai.c lines 294-310). It reads five run-config
-statics — model, thinking_effort,
-streaming_enabled, subagent_depth, ask_user_enabled — owned by ai.c:
-registered setters at setup, one narrow entry per value, is the house
-pattern. transport_set_request_builder keeps registering the moved
-builder.
+add_memory_message (ai.c lines 294-310). Seams, verified against the
+tree: build_request reads five run-config statics — model,
+thinking_effort, streaming_enabled, subagent_depth, ask_user_enabled —
+and add_workspace_message reads workspace_root/current_directory
+(request.c:110); all of them settle in configure_environment and
+enter_workspace before setup_runtime, so one request_configure call
+there (mirroring dispatch_configure) plus a live
+request_set_ask_enabled at the /ask toggle (mirroring
+dispatch_set_ask_enabled at setup_terminal and the toggle site)
+covers every read. The three helpers have a second caller that stays
+in ai.c — conversation_reset (ai.c lines 222-249) — so request.h
+exposes them all (the export.h precedent), not just the builder.
+transport_set_request_builder keeps registering the moved builder.
+Landed with one extra seam the audit missed and the suite caught:
+/model rewrites the model array mid-session, so
+request_set_model mirrors the swap at the command site.
 
 Phase 4 — ai_main, in place. Decompose ai_main into
 flag-group setup helpers and per-region helpers, each under ~150
-lines, the loop's flow unchanged. Current lines after the phase-2
-move: ai_main (ai.c lines 1225-1822, ~596 lines). process_response
-(ai.c lines 846-987, 142 lines) and configure_environment stay as
+lines, the loop's flow unchanged. Current lines after the phase-3
+move: ai_main (ai.c lines 866-1465, ~600 lines). process_response
+(ai.c lines 480-621, 142 lines) and configure_environment stay as
 they are unless a helper extraction falls out naturally.
 
 ## Bookkeeping
