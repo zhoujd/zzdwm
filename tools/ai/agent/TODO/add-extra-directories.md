@@ -1,9 +1,23 @@
 # Extra directories and the settings.json config
 
-Status: open (drafted from the repo-root doc/AI.md
-section "To add access to extra directories outside the workspace",
-which specifies the feature ahead of the implementation, and the
-maintainer's decision to move ~/.ai/config to ~/.ai/settings.json).
+Status: done (landed: the registered-roots module (roots.c, roots.h)
+holds the built-in pair — /tmp read-write, ~/.ai/projects read-only —
+plus the operator grants from permissions.additionalDirectories
+(config.c) and --add-dir (cli.c, forwarded by tui.c to the backend it
+re-execs), registered once from ai.c after the -C realpath and before
+the workspace chdir; tool.c's confine (tool_confine_path,
+tool_confine_writable_path), run.c's contains_outside_path, and
+landlock_apply all read the registered list, and the single
+memory-directory exemption is retired; config.c reads
+~/.ai/settings.json with hard errors for malformed JSON, unknown keys,
+and unknown permissions members, keeps the legacy ~/.ai/config working
+with a one-time notice, and --init-config scaffolds live defaults.
+One deviation from the proposal: the banner's Extra directories line
+prints only when an operator grant widens the built-ins — the TUI
+thoughts pane shows only the banner's tail, and an unconditional row
+scrolled the model/timeout line out of view for every run, the same
+height budget the --quiet line already respects. Verified by the
+pinned test clusters; the maintainer reruns the full suite later.)
 
 Goal:
 
