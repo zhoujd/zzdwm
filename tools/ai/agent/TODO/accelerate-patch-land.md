@@ -1,3 +1,18 @@
+# Accelerate Patch Landings
+
+Status: done — proposals 1-3 below landed; proposal 4, already marked
+optional, stays unimplemented by choice. `tool_apply_patch` names each
+hunk's post-patch line range in its success status (hunk 1: line 3,
+hunk 2: lines 7-9 — ranges shifted to reflect every later hunk), a
+SEARCH near-miss quotes the five numbered lines around it through
+`render_near_snippet` in tool.c, and the Workflow prompt sentence sends
+each small patch through a fast syntax check (`cc -fsyntax-only` or the
+file's `.o`) before any full build. The optional read_file window clamp
+is declined: a windowed reply already names the lines it returned of
+the file's true total, so a too-tight read is visible and cheap to
+follow up, and an implicit clamp would blur what the model actually
+asked to see.
+
 To make patches land faster and with fewer failed `search_replace`
 round-trips, the highest-leverage upgrades live in **tool feedback and
 C diagnostics** rather than adding more system prompt text.
