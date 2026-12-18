@@ -1,6 +1,6 @@
 # Mouse Support Scope
 
-## Decision: 2026-10-30
+## Decision
 
 MicroEMACS remains terminal-native and terminal-independent by default. The
 core event model is normalized and protocol-neutral, while mouse reporting
@@ -25,7 +25,7 @@ Native Windows mouse support should remain a separate backend feature. Its
 message loop and window/event API boundary are naturally backend-specific and
 should not complicate the terminal-independent event model.
 
-## Status: 2026-10-31
+## Status
 
 1. Done: `toggle-mouse` enables or disables terminal mouse reporting during
    runtime; positive, negative, and zero prefix arguments explicitly enable,
