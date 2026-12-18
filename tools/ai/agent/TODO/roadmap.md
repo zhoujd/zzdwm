@@ -470,6 +470,38 @@ commands.c extraction or a build_request split is a follow-up
 brief. Full suite green end to end; musl publish clean with
 dispatch.o and request.o linked.
 
+Shipped (2026-12-18) from add-compaction-treadmill-notice.md: the
+compaction treadmill now announces itself rounds before it kills a
+run. Detection keys on recurrence, not the fold counter — a second
+automatic window loss (a fold that succeeded or a plain drop,
+whichever arm paid) inside the COMPACTION_MIN_ROUNDS gap latches a
+one-shot notice the request builder delivers pinned behind the
+summary and ledger it names, at most once per session (msg_clear
+re-arms fresh sessions); a manual /compact folds on purpose, never
+passes through the arm, and never counts — pinned by test. Pinned
+delivery is the review's own catch: the run first landed the notice
+as a turn-loop window message, but the window is full by definition
+when the latch trips, and make test never runs test_ai.py — the
+supervisor's test-ai gate drove the fold worked example to a changed
+outcome, the notice's message slot itself evicting a live read turn
+while the second fold no longer fit the scripted session; pinned
+delivery costs no window slot and the fold arithmetic is untouched.
+The notice names the condition (folds freeing context the next
+rounds immediately refill) and the remedies (trust the pinned
+summary and read ledger, keep tool output small, read narrow
+ranges), and the supervisor line [treadmill notice sent] rides the
+request thread's drain so the trajectory is visible in run logs.
+Recurrence-over-counts is load-bearing: drops increment no counter,
+and slim-ai-p4's terminal error said ×14 while 83 window-overflow
+events had occurred — the existing "compacted ×N" undercounts the
+treadmill more than half the time. Assignment record: attempt 1
+died of an endpoint 503 before any patch; attempt 2 landed the code
+and a green full suite (2679s, test_agent 129 with both new tests)
+but the treadmill ate its own bookkeeping tail — 20 folds + 92
+drops ending in a one-word final response — so the supervisor took
+the Status, roadmap, gates, and the delivery fix; the notice could
+not rescue its own session because the running binary predates it.
+
 ## Tier 2 — bigger bets
 
 Shipped (2026-11-23), all three, in the proposed build order:

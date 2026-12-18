@@ -1581,6 +1581,66 @@ class AgentTests(AgentHarness):
         self.assertNotIn("turn-02", contents)
         self.assertIn("turn-03", contents)
 
+    def test_treadmill_notice_fires_when_window_losses_recur(self):
+        # A fold followed by a drop only a round later: the window is
+        # being lost faster than the folds free it. The notice says so
+        # exactly once, as a pinned user message exactly one request
+        # carries - no window slot is spent, so the fold and drop
+        # arithmetic that triggered it is untouched: the fold still
+        # folds, the drop still drops.
+        responses = [
+            tool_response(f"printf round-{index:02d}", call_id=f"call-{index:02d}")
+            for index in range(1, 17)
+        ]
+        responses.append(text_response("done"))
+        result, endpoint = self.run_agent(
+            responses,
+            "go\n\n/exit\n\n",
+            full_access=True,
+            tool_rounds="40",
+            summarize_response=text_response("folded summary"),
+            timeout=90,
+        )
+        self.assertIn("[context] Compacted", result.stdout)
+        self.assertIn("[context] Dropped the oldest non-system message.", result.stdout)
+        self.assertIn("[treadmill notice sent]", result.stdout)
+        self.assertEqual(result.stdout.count("[treadmill notice sent]"), 1)
+        carrying = [
+            request
+            for request in endpoint.requests
+            if any(
+                message.get("role") == "user"
+                and (message.get("content") or "").startswith("SYSTEM NOTICE")
+                and "treadmill" in (message.get("content") or "")
+                for message in request["messages"]
+            )
+        ]
+        self.assertEqual(len(carrying), 1)
+
+    def test_treadmill_notice_ignores_a_manual_compact(self):
+        # A manual /compact folds on purpose - pacing, not a window loss -
+        # so it never counts toward the recurrence the notice names.
+        result, endpoint = self.run_agent(
+            [
+                text_response("answer-01"),
+                text_response("answer-02"),
+                text_response("folded: goal and decisions"),
+                text_response("answer-03"),
+            ],
+            "turn-01\n\nturn-02\n\n/compact\n\nturn-03\n\n/exit\n\n",
+            timeout=30,
+        )
+        self.assertIn("[context] Compacted 2 message(s)", result.stdout)
+        self.assertNotIn("[treadmill notice sent]", result.stdout)
+        self.assertFalse(
+            any(
+                (message.get("content") or "").startswith("SYSTEM NOTICE")
+                and "treadmill" in (message.get("content") or "")
+                for request in endpoint.requests
+                for message in request["messages"]
+            )
+        )
+
     def test_auto_compaction_fold_is_announced_and_marked(self):
         # The fold's summarize round trip used to block silently between
         # requests: no working indicator, no interrupt, just a stuck

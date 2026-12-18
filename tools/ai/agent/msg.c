@@ -39,6 +39,14 @@ static char context_summary[MAX_SUMMARY];
 static int summary_active;
 static long compaction_round = -COMPACTION_MIN_ROUNDS;
 static int compaction_count;
+/* Round of the last automatic window loss - a fold that succeeded or a
+   plain drop, live turns only; a manual /compact folds on purpose and
+   counts as pacing, not loss. A second loss inside the quiet rounds the
+   rate limit promises means the folds buy no headroom: the run is on a
+   treadmill. Visibility only - this never throttles or widens anything. */
+static long window_loss_round = -1;
+static int treadmill_pending;
+static int treadmill_sent;
 static const char summary_header[] = "CONVERSATION SUMMARY (context compacted from earlier messages of "
                                      "this session; treat it as reliable):\n";
 static const char summarize_prompt[] =
@@ -46,6 +54,17 @@ static const char summarize_prompt[] =
     "conversation fragments into the existing summary. Keep the task goal, decisions made, "
     "files touched, commands with their outcomes, and open threads; drop settled detail. "
     "Reply with only the updated summary, plain text.";
+/* The one-shot treadmill notice, delivered by the request builder as a
+   pinned block behind the summary and ledger it names - never as a
+   window message: the window is full by definition when the latch
+   trips, so a message-slot delivery would itself evict a live turn to
+   announce that turns are being lost. */
+static const char treadmill_notice[] =
+    "SYSTEM NOTICE: the message window overflowed again only a few rounds after "
+    "the last compaction, so the folds are freeing context that the next rounds "
+    "immediately refill - early task context is being lost on a treadmill. Rely "
+    "on the pinned summary and read ledger for what was already seen, keep tool "
+    "output small, and read files in narrow ranges instead of whole files.";
 
 /* The read ledger: one entry per successful read_file and list_dir, plus
    the workspace files a read-shaped terminal command named, the
@@ -173,6 +192,27 @@ quote_undecodable_bytes (const char *line, size_t length, char *output, size_t c
    any user message, HTTP 400), and an assistant tool call is taken together
    with its tool replies so no reply is left orphaned. Returns 0 when
    nothing can be dropped. */
+/* One automatic window loss: a fold that succeeded or a plain drop,
+   live turns only - replays re-add stored history and a manual /compact
+   never passes through here. A loss landing inside the quiet rounds the
+   compaction rate limit promises means the window is being lost faster
+   than the folds free it, so the notice is latched for the request
+   builder to deliver pinned - at most once per session. */
+static void
+note_window_loss (void)
+{
+  if (session_replaying ())
+    return;
+  if (window_loss_round >= 0
+      && response_rounds - window_loss_round < COMPACTION_MIN_ROUNDS)
+    {
+      if (!treadmill_sent)
+        treadmill_pending = 1;
+    }
+  else
+    window_loss_round = response_rounds;
+}
+
 static int
 oldest_drop_range (size_t *start_out, size_t *end_out)
 {
@@ -207,6 +247,7 @@ msg_drop_oldest (void)
 
   if (!oldest_drop_range (&start, &end))
     return;
+  note_window_loss ();
   memmove (messages + start, messages + end, (message_count - end) * sizeof (messages[0]));
   message_count -= end - start;
   /* The drop can fire right after raw mid-line output, like a job_status
@@ -264,8 +305,15 @@ msg_add (const char *json, size_t length, MsgRole role)
 
       if (oldest_drop_range (&start, &end))
         {
+          int folded;
+
           compaction_round = response_rounds;
-          msg_compact (start, end);
+          folded = msg_compact (start, end);
+          /* A successful fold is a loss too: the window overflowed and
+             the summary just paid for it. Recurrence is measured from
+             the loss, not from the quiet rounds the rate limit adds. */
+          if (folded > 0)
+            note_window_loss ();
         }
     }
   while (message_count == MAX_MESSAGES || length > MESSAGE_SIZE)
@@ -1113,6 +1161,9 @@ msg_clear (void)
   tasks_clear ();
   summary_active = 0;
   context_summary[0] = 0;
+  window_loss_round = -1;
+  treadmill_pending = 0;
+  treadmill_sent = 0;
   ledger_count = 0;
   ledger_bytes = 0;
   patch_count = 0;
@@ -1176,6 +1227,24 @@ msg_append_context (Buffer *buffer)
       if (buffer_append (buffer, ledger_json, ledger_buffer.length) < 0)
         return -1;
       appended = 1;
+    }
+  /* The treadmill notice rides exactly one request, pinned behind the
+     summary and ledger it points at. The supervisor line rides the same
+     request thread's drain, so the run log names the trajectory while
+     the round is still in flight. */
+  if (treadmill_pending)
+    {
+      if (appended && buffer_append_string (buffer, ",") < 0)
+        return -1;
+      if (buffer_append_string (buffer, "{\"role\":\"user\",\"content\":\"") < 0
+          || append_json_string_body (buffer, treadmill_notice, sizeof (treadmill_notice) - 1) < 0
+          || buffer_append_string (buffer, "\"}") < 0)
+        return -1;
+      /* Only a complete append spends the latch: a failed build retries
+         on the next request instead of losing the notice. */
+      treadmill_pending = 0;
+      treadmill_sent = 1;
+      print_formatted ("[treadmill notice sent]\n");
     }
   /* The patch worklog rides right behind the read ledger: the model's own
      edits, pinned outside messages[] so a fold cannot lose them. A
