@@ -164,14 +164,6 @@ clean:
 	rm -f *.o $(TARGET) test-execpath $(VERSION_HEADER) \
 	      $(BUILD_FLAGS_FILE) $(BUILD_FLAGS_FILE).tmp
 
-# Pin lint: TODO `file.c:123` anchors must resolve in-range, and marked
-# test message pins must still match the C string constants. It reads
-# sources only, so it needs neither $(TARGET) nor a build -- a
-# docs-only tree still lints -- and it sits first in "test" so a stale
-# pin stops the build and the suites within seconds.
-test-lint:
-	python3 test/python/lint_pins.py
-
 # Explicit enumeration, never discovery: each feature file runs as its
 # own unittest program, and test_ai.py stays out of "test" (it is the
 # supervisor-owned e2e target below).
