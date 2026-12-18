@@ -15,7 +15,7 @@ you can use the following methods:
 
 ## AI agent (tools/ai/agent)
 
-```
+```sh
 $ ai --full-access -e "run make -C tools/ai/agent test and report the result only; \
     do not build, rebuild, clean, or commit anything while it runs" \
     > /tmp/ai-suite-run.log 2>&1
@@ -26,9 +26,19 @@ $ ai -C ~/zzdwm -S undo-p2 --full-access --no-vcs --no-ask -e \
 
 ## To add access to extra directories outside the workspace
 
-### Configuration (settings.json)
+By default, two built-in directories are pre-configured outside the workspace:
 
-```
+- `/tmp` — **read-write** (`read_file`, `list_dir`, `search_replace`)
+- `~/.ai/projects` — **read-only** (`read_file`, `list_dir` only; rejected by
+  `search_replace`)
+
+Additional paths configured via `additionalDirectories` or `--add-dir` are
+granted **read-write** access across file tools, matching workspace root
+permissions.
+
+### Configuration (`settings.json`)
+
+```json
 {
   "permissions": {
     "additionalDirectories": [
@@ -39,7 +49,12 @@ $ ai -C ~/zzdwm -S undo-p2 --full-access --no-vcs --no-ask -e \
 }
 ```
 
-### CLI Flag (--add-dir)
+### CLI Flag (`--add-dir`)
+
+```sh
+ai --add-dir /opt/shared --add-dir ../shared-lib
 ```
-ai --add-dir /tmp --add-dir ../shared-lib
-```
+
+> **Note:** Read-only access exists only for built-in defaults
+> (`~/.ai/projects`); all user-configured entries are read-write, and a
+> per-entry mode knob (`ro`/`rw`) is deferred as a future enhancement.
