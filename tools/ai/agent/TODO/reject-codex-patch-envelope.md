@@ -1,6 +1,6 @@
 # Reject The Codex Patch Envelope By Name
 
-Status: done (2026-12-05) — shipped with one deliberate deviation
+Status: done — shipped with one deliberate deviation
 from the proposal's placement: detection runs in `handle_apply_patch`
 through a grammar-aware scan (`tool_patch_codex_markers` in tool.c)
 before the path preflight, not inside the `tool_apply_patch` parser —
@@ -21,11 +21,11 @@ Goal:
   enough to fix in exactly one round — currently fails for this
   envelope.
 
-Evidence (trusted-commands run, 2026-12-05):
+Evidence (trusted-commands run):
 
 - Round 43 and round 45 sent the same patch starting
   `*** Update File: tools/ai/agent/state.h`. The preflight
-  confinement check (`tool_patch_confined`, dispatch.c:281) printed
+  confinement check (`tool_patch_confined`, dispatch.c) printed
   `Patch blocked: *** Update File: tools/ai/agent/state.h resolves
   outside the workspace scope` — which names a path that *looks*
   workspace-relative to the model, while the actual defect is the
@@ -58,7 +58,7 @@ Evidence (trusted-commands run, 2026-12-05):
    The grammar reference for the Codex side is
    `libexec/python/apply_patch` (kept as a reference only — see
    Non-goals).
-2. Offender in the preflight result (dispatch.c:281): when
+2. Offender in the preflight result (dispatch.c): when
    `tool_patch_confined` blocks, the tool result should carry the
    offending line, not only `references a path outside the
    workspace scope` — the screen already prints it; the model needs

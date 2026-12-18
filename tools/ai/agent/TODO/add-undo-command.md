@@ -1,6 +1,6 @@
 # Add a /undo command
 
-Status: done (2026-12-16) — landed as a supervised split assign, the
+Status: done — landed as a supervised split assign, the
 supervisor taking phases 2 and 3 by hand after both agent runs stalled
 on the compaction treadmill; the p1 engine bug that surfaced during the
 takeover (a success branch not advancing its counters, so a popped slot
@@ -11,7 +11,7 @@ reverted the oldest patch) are the reason to keep an offline smoke and
 an order-pinning test as the gate between every phase, not just the
 suite.
 
-Phase 1 landed 2026-12-16 (supervised split assign): the journal
+Phase 1 landed (supervised split assign): the journal
 engine — MAX_UNDO and the JournalEntry/UndoOp types (def.h, tool.h),
 the record-at-success site with inverse derivation at record time, and
 the reverse-order undo engine riding tool_apply_patch under an
@@ -23,7 +23,7 @@ file), MAX_UNDO_OPS 64 with over-limit patches journaled but marked
 not invertible, and skip-not-truncate for records too wide to
 double-escape.
 
-Phase 2 landed 2026-12-16 (supervisor takeover): the wiring — /undo's
+Phase 2 landed (supervisor takeover): the wiring — /undo's
 command surface in ai.c (bare/<n>/list parse, usage errors, the HUMAN
 UNDID user messages, /new clearing the journal), tool_undo's touched
 paths report, the list bound line and partial-failure summary, the
@@ -39,7 +39,7 @@ now mirror the journal's reach. The ~2.5 MiB .bss the JournalEntry op
 lists add is accepted (untouched pages are not resident); an
 offset-into-entry->patch representation is the possible future shrink.
 
-Phase 3 landed 2026-12-16 (same hand): docs and tests —
+Phase 3 landed (same hand): docs and tests —
 doc/commands.md gained the /undo surface, doc/sessions.md the
 _undo/_undopop persistence story, test_agent.py the nine-test command
 batch, test_session.py the four persistence tests, test_tui.py the
@@ -58,9 +58,9 @@ patch.
   session-scoped remedy.
 - apply_patch is that channel, and it is already the best-instrumented
   mutation the agent makes: whole-line SEARCH/REPLACE with exact-match
-  semantics (request.c:189-206), rename-atomic saves (tool.c:501), and a
-  worklog ledger recording every applied patch (msg.c:68-76, capped at
-  msg.c:56-57). The undo is derivable from the patch itself: swap each
+  semantics (request.c), rename-atomic saves (tool.c), and a
+  worklog ledger recording every applied patch (msg.c, capped at
+  msg.c). The undo is derivable from the patch itself: swap each
   SEARCH and REPLACE block and the inverse is exact — no snapshots,
   no filesystem walking, no new truth to maintain.
 - The scope decision this brief pins: /undo reverts applied patches —
@@ -75,15 +75,15 @@ patch.
 ## Proposal
 
 - Journal: one entry per apply_patch call — the patch text verbatim
-  (bounded by MAX_PATCH, tool.h:23) plus a typed op list derived from
+  (bounded by MAX_PATCH, tool.h) plus a typed op list derived from
   it: {edit: inverse blocks swapped} per hunk, {create: path} for
   empty-SEARCH hunks. A create is typed because the inverse of "empty
   SEARCH, content REPLACE" only empties the file — apply_patch never
-  removes files (request.c:201) — so undoing a create is an unlink the
+  removes files (request.c) — so undoing a create is an unlink the
   journal performs itself, provenance the journal owns.
-- Recorded at the apply site inside tool_apply_patch (tool.c:654),
+- Recorded at the apply site inside tool_apply_patch (tool.c),
   after the success that make it real, the same moment the worklog
-  entry is written (msg.c:238 rides session_log_patch from there).
+  entry is written (msg.c rides session_log_patch from there).
 - Stack: MAX_UNDO 8 entries, no byte eviction (each entry is already
   MAX_PATCH-bounded; 288 KiB of static, beside the existing
   MESSAGE_SIZE-class statics), oldest dropped with depth reported —
@@ -92,49 +92,49 @@ patch.
 - `/undo` at the [You] prompt: bare reverts the newest entry; `/undo
   <n>` the newest n; `/undo list` renders the stack in the worklog
   entry's shape (path, hunks, first line — the format_patch_entry
-  style, msg.c:318). Reverting pops the entries and applies the
+  style, msg.c). Reverting pops the entries and applies the
   inverses in reverse order through the ordinary apply path, so
   confinement (tool_patch_confined), atomic saves, and exact-match
   refusal all come free.
-- No approval gate: the human typed it — the run.c:803 principle for
+- No approval gate: the human typed it — the run.c principle for
   `!` commands. It is a mutation with the strongest possible human
   intent.
 - Truth maintenance, both sides:
   - The worklog must stop claiming what was reverted: patch_ledger
-    (msg.c:86) gains a removal op for the popped entries — today it
-    only ever evicts at the cap (msg.c:374-384) — so the
-    "[patches applied this session]" pin (msg.c:91) stays truthful for
+    (msg.c) gains a removal op for the popped entries — today it
+    only ever evicts at the cap (msg.c) — so the
+    "[patches applied this session]" pin (msg.c) stays truthful for
     compaction.
   - The model is told, not left to collide with stale context: a user
     message records it, the "HUMAN STEERING DURING TOOL EXECUTION"
-    shape (dispatch.c:1024-1027) — "HUMAN UNDID: reverted the last <n>
+    shape (dispatch.c) — "HUMAN UNDID: reverted the last <n>
     patches (paths)". The old tool results stay in messages[] as
     history; the corrected pin and the user message carry current
     truth.
 - Persistence: a `_undo` session record per journal entry carrying the
-  patch text, written beside `_patch` (session.c:591-619) and replayed
+  patch text, written beside `_patch` (session.c) and replayed
   into the stack on `--continue`/`--resume` under the same replay
-  guards (session.c:423-431), so a resumed session can still undo
+  guards (session.c), so a resumed session can still undo
   what landed before the restart. The `_patch` records carry
   summaries, not patch text, so there is nothing to reuse. `/new`
   clears the stack with the rest.
 - Modes: interactive and TUI (a backend slash command, typed lines
   already forward; a "[undo" prefix routes to the thoughts pane beside
-  the "[force mode" and "[quiet mode" prefixes, tui.c:1221-1229).
+  the "[force mode" and "[quiet mode" prefixes, tui.c).
   One-shot gets no /undo — every slash command is !one_shot-gated
-  (ai.c:1462-1575 is the block it joins) and a one-shot run rewinding
+  (ai.c is the block it joins) and a one-shot run rewinding
   itself mid-flight has no human at a [You] prompt to ask.
 - The command's own marker family "[undo" joins the lint MARKERS list
   the day it lands, per the pin-lint growth rule the worklog's "[patch"
-  family already exercised (test/python/lint_pins.py:45-47,
-  TODO/roadmap.md:192-200).
+  family already exercised (test/python/lint_pins.py,
+  TODO/roadmap.md).
 
 ## The snapshot alternative, costed and rejected
 
 The shape the roadmap actually set aside — workspace checkpoints — on
 paper, as promised:
 
-- Store: `<session_store()>/checkpoints/<n>/` (session.c:158), full
+- Store: `<session_store()>/checkpoints/<n>/` (session.c), full
   workspace copy, `.git` excluded (a restore must never rewrite
   history), size-capped (a workspace above ~512 MiB refuses), evicted
   by age and count.
@@ -178,11 +178,11 @@ paper, as promised:
   confinement and atomicity are the patch code's, not a copy.
 - msg.c: the ledger removal op; the stack render for `/undo list`.
 - session.c: `session_log_undo` beside session_log_patch
-  (session.c:591-619) and the replay arm.
-- ai.c: the `/undo` command in the !one_shot block (ai.c:1216-1271),
-  the HUMAN UNDID user message (dispatch.c:1024-1027 shape), `/new` clearing
+  (session.c) and the replay arm.
+- ai.c: the `/undo` command in the !one_shot block (ai.c),
+  the HUMAN UNDID user message (dispatch.c shape), `/new` clearing
   the stack.
-- tui.c: the "[undo" prefix routing (tui.c:1221-1229).
+- tui.c: the "[undo" prefix routing (tui.c).
 - doc/sessions.md: the command, the channel scope, and the git recommendation
   for everything the journal does not own.
 

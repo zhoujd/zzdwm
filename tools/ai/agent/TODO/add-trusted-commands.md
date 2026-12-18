@@ -1,6 +1,6 @@
 # Add Trusted Command Prefixes
 
-Status: done (2026-12-05) — implemented by a supervised agent run
+Status: done — implemented by a supervised agent run
 (six patches, ~275 lines with tests); its own verification was cut
 short when a foreground suite command hit the 600 s timeout and ended
 the one-shot run (TODO/keep-one-shot-alive-after-command-timeout.md),
@@ -26,15 +26,15 @@ Goal:
 Implementation sketch:
 
 - `state.c` gains `trusted_prefix` storage beside `full_access`
-  (state.c:9): a fixed array of 16 entries, first word plus length,
+  (state.c): a fixed array of 16 entries, first word plus length,
   in-memory only. Persistence is deliberately out of scope for the
   first cut — a trust list that survives restarts is a config-file
   feature, not a session feature, and can ride the `~/.ai/config`
   template later.
-- `run_command_decision` (run.c:555) consults the list before printing
+- `run_command_decision` (run.c) consults the list before printing
   the prompt and runs the command immediately with a `[trusted]`
   line, mirroring how full-access commands report today. The
-  workspace validation and the Landlock setup (run.c:140) still run —
+  workspace validation and the Landlock setup (run.c) still run —
   trusted skips the human, never the sandbox.
 - Matching rule: the first whitespace-delimited word equals a trusted
   entry, and the line contains no `;`, `&&`, or `||` — a compound
@@ -42,7 +42,7 @@ Implementation sketch:
   `rm`. Pipes are allowed; a trusted `grep` may still feed `head`.
 - New prompt letter in both frontends: `a allow, e edit, s steer,
   n no, t trust, f force all, q quit` (the run.c prompt and the TUI
-  decision line, tui.c:871). `t` records the first word of the
+  decision line, tui.c). `t` records the first word of the
   command being approved — after an `e` edit, the edited command's
   first word. `t` on an already-trusted word is a no-op allow.
 - `/untrust` with no argument clears the list, `/untrust <word>`

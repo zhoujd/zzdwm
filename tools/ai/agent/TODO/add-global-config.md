@@ -1,6 +1,6 @@
 # Add ~/.ai/config Global Settings [DONE]
 
-Status: done (2026-11-26)
+Status: done
 
 Shipped as a config.c/config.h module (extracted after an inlined
 first draft perturbed ai.c's inlining enough to trip format-truncation

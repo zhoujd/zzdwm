@@ -1,6 +1,6 @@
 # Add ~/.ai/skills Global Skills [DONE]
 
-Status: done (2026-11-26)
+Status: done
 
 Shipped inside ai.c's skills code (no new module): the Skill struct
 carries its base directory, read_skill and /skill re-read through it,

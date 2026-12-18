@@ -1,6 +1,6 @@
 # Add Landlock Enforcement for -C
 
-Status: done (2026-11-18)
+Status: done
 
 Goal:
 

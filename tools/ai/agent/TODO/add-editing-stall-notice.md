@@ -1,6 +1,6 @@
 # Add An Editing-Stall Notice
 
-Status: done (2026-12-07) — implemented proposal 1, scoped to apply_patch
+Status: done — implemented proposal 1, scoped to apply_patch
 only: the patches_applied counter (ai.c) counts successful apply_patch
 calls, and the soft wrap-up notice appends the zero-edits clause (plus a
 `(no patch applied yet)` screen suffix) when it reads zero. Write-shaped
@@ -19,7 +19,7 @@ Goal:
   twenty more rounds in the evidence run; one sentence naming the
   missing edits flipped the model to patching in the next round.
 
-Evidence (supervised --think run, 2026-12-07):
+Evidence (supervised --think run):
 
 - The wrap-up notice fired at 16 tool rounds ("stop collecting more
   information"); roughly 20 further read-only rounds followed over

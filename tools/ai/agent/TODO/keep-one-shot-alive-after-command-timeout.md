@@ -1,6 +1,6 @@
 # Keep One-Shot Runs Alive After A Command Timeout
 
-Status: done (2026-12-05) — shipped as proposed: the command-timeout
+Status: done — shipped as proposed: the command-timeout
 branch in run.c no longer touches `agent_exit_status` (a comment there
 records why, and state.h now documents EXIT_TIMEOUT as the API-timeout
 status only), the one-shot timeout test asserts the recovery — the
@@ -15,7 +15,7 @@ Goal:
   whatever — not as a reason for the process to exit. The model that
   timed out a command is the one positioned to recover from it.
 
-Evidence (trusted-commands run, 2026-12-05):
+Evidence (trusted-commands run):
 
 - Round 53, after landing the whole implementation across six clean
   patches and a green build: `[AI requests command]: make test 2>&1 |
@@ -25,8 +25,8 @@ Evidence (trusted-commands run, 2026-12-05):
   Now the genuinely unfinished steps: the full test suite, then
   binary/whitespace verification." The timeout message was appended
   to the transcript, but no model ever read it.
-- Mechanism: `run.c:255` sets `agent_exit_status = EXIT_TIMEOUT` when
-  the command timeout fires; `ai.c:618-619` returns immediately in
+- Mechanism: `run.c` sets `agent_exit_status = EXIT_TIMEOUT` when
+  the command timeout fires; `ai.c` returns immediately in
   one-shot mode whenever `agent_exit_status != EXIT_SUCCESS`, so the
   recoverable command timeout shares the fatal path reserved for API
   timeouts. `state.h` documents the intent ("EXIT_TIMEOUT after an
@@ -42,9 +42,9 @@ Evidence (trusted-commands run, 2026-12-05):
 ## Proposals
 
 1. Drop `agent_exit_status = EXIT_TIMEOUT` from the command-timeout
-   branch (run.c:255): a command timeout is a normal, recoverable
+   branch (run.c): a command timeout is a normal, recoverable
    tool outcome. Keep EXIT_TIMEOUT for the transport path — five
-   failed API attempts really is fatal — so ai.c:618-619 keeps its
+   failed API attempts really is fatal — so ai.c keeps its
    meaning there. The process exit code on a command-timeout run
    becomes whatever the run actually ends with (0 after a clean
    finish, EXIT_CANCELLED after SIGINT).

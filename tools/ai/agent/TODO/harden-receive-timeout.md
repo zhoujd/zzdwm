@@ -1,6 +1,6 @@
 # Harden the receive timeout into a retry
 
-Status: done (2026-12-15) — the classifier change below landed as
+Status: done — the classifier change below landed as
 designed, with the tests pinned in test_agent.py and test_jobs.py.
 
 ## Observation
@@ -19,7 +19,7 @@ The split-tests run also settled the evidence question this brief
 originally posed — stalls vs. slow streams are different animals:
 
 - The quiet-period timeout is real: `api_timeout` (default 300s,
-  transport.c:757-758) counts silence, not request age, and the
+  transport.c) counts silence, not request age, and the
   deadline refreshes as stream chunks arrive. That run's requests
   routinely waited 400-672s alive and well — trickling streams never
   trip it.
@@ -30,26 +30,26 @@ originally posed — stalls vs. slow streams are different animals:
 
 ## Proposal (as landed)
 
-- At the failure classifier (transport.c:1287-1337): a receive stall
+- At the failure classifier (transport.c): a receive stall
   (`receive_status == -3`) with nothing yet streamed
   (`stream_printed_content == 0`) and not interrupted becomes
   retryable — `*transient = 1`, no `agent_exit_status = EXIT_TIMEOUT`
   on the stall itself — so call_endpoint's existing loop
-  (transport.c:1371-1420) re-issues the request under the same
-  MAX_HTTP_ATTEMPTS 5 budget (transport.c:36) with the 1<<(n-1)
-  backoff capped at MAX_RETRY_AFTER 60 (transport.c:37).
+  (transport.c) re-issues the request under the same
+  MAX_HTTP_ATTEMPTS 5 budget (transport.c) with the 1<<(n-1)
+  backoff capped at MAX_RETRY_AFTER 60 (transport.c).
 - EXIT_TIMEOUT stays the status when the attempt budget exhausts
-  (`!retryable || final_attempt`, transport.c:1317-1319), and
+  (`!retryable || final_attempt`, transport.c), and
   immediately when content already reached the screen — the
-  never-replay-printed-output rule (transport.c:1329-1331) outranks
+  never-replay-printed-output rule (transport.c) outranks
   this retry exactly as it outranks the EPROTO retry.
 - ETIMEDOUT was NOT added to transient_network_error
-  (transport.c:1187-1191): connect and send timeouts stay fatal
-  (transport.c:1233-1237, 1259-1263) — a dead endpoint should fail
+  (transport.c): connect and send timeouts stay fatal
+  (transport.c) — a dead endpoint should fail
   fast; only a mid-generation silence with nothing shown is the flake
   this retries.
 - Output discipline keeps the existing contract (the comment at
-  transport.c:1289-1296): a recovered attempt prints only the retry
+  transport.c): a recovered attempt prints only the retry
   notice ("[retrying in Ns (attempt k/5)]"), the `error:` reason line
   waits for the final failed attempt. The stall is a server-side
   silence, so `network_reconnecting` stays clear and the notice says

@@ -1,6 +1,6 @@
 # Add --think <level> to the ai CLI (backend and tui)
 
-Status: done (2026-12-07) — implemented by the supervised ai session:
+Status: done — implemented by the supervised ai session:
 cli_thinking_level (cli.c) owns the value set so the flag and
 AI_THINKING agree (off maps to "none"; any other value exits 2 before
 the first request); the flag overrides environment and config; the TUI
@@ -22,7 +22,7 @@ Task from the maintainer, verbatim:
 
 ## Settled facts — do not re-derive, do not re-probe
 
-- The wire field is `reasoning_effort` (ai.c build_request, ~567).
+- The wire field is `reasoning_effort` (ai.c build_request).
   The live endpoint rejects the literal string "off" (HTTP 400,
   error code 1210) and its legal set is none, minimal, low, medium,
   high, xhigh, max. `none` was probed and works (200, no reasoning
@@ -35,11 +35,11 @@ Task from the maintainer, verbatim:
   accepted value is lowercased before it is stored or sent.
 - Precedence: the flag overrides AI_THINKING for this run only,
   exactly like `-m` overrides AI_MODEL and `-t` overrides
-  AI_TIMEOUT_SECONDS (ai.c ~324-364). The env/config value applies
+  AI_TIMEOUT_SECONDS (ai.c). The env/config value applies
   only when no flag was given. Nothing is persisted.
 - Invalid or missing value: usage error -> exit code 2 (see the
   usage "Exit status" block), message in the style of the AI_THINKING
-  error at ai.c ~395-405.
+  error at ai.c.
 - AI_THINKING env/config gains the same value set (off/low/high/max,
   case-insensitive, off -> none) so the flag and env agree; update its
   error message to name all four values.
@@ -48,24 +48,22 @@ Task from the maintainer, verbatim:
 
 Backend (`./ai`):
 
-- cli.c: usage text (~38-66), a parse_*_flag helper modeled on
-  parse_cwd_flag (cli.c:197) or parse_timeout_flag (173), the flag
-  dispatch chain (~282-362), and a getter like cli_timeout_override()
-  (~388).
-- ai.c: static `thinking_effort[8]` (~54-57) — its comment says
+- cli.c: usage text, a parse_*_flag helper modeled on
+  parse_cwd_flag or parse_timeout_flag, the flag
+  dispatch chain, and a getter like cli_timeout_override().
+- ai.c: static `thinking_effort[8]` — its comment says
   "always think, so there is no off position", which becomes false:
-  rewrite it. Env validation ~395-405; CLI-over-env precedence
-  ~324-364; request injection ~567-569; banner "thinking: %s"/"auto"
-  ~1817-1818.
+  rewrite it. Env validation; CLI-over-env precedence; request
+  injection; the banner "thinking: %s"/"auto" strings.
 
 TUI (`./ai tui`):
 
-- main.c strips the "tui" token (main.c:38-40) so remaining flags
-  reach tui_main. tui.c has its OWN usage (~222) and
-  parse_arguments (~276): add the flag there too, stored like
-  `model_override` (static const char *, ~113).
+- main.c strips the "tui" token (main.c) so remaining flags
+  reach tui_main. tui.c has its OWN usage and
+  parse_arguments: add the flag there too, stored like
+  `model_override` (static const char *).
 - The TUI forks the backend and forwards overrides in the execv
-  argument array (tui.c:1209-1267; -m at 1254, -t at 1259). Forward
+  argument array (tui.c; -m and -t). Forward
   `--think <level>` the same way, verbatim and unvalidated — the
   backend is the single validation site, same policy as the other
   forwarded flags.
@@ -79,16 +77,16 @@ Tests (test/test_agent.py, 282 tests, must stay green):
 
 - Parsing: `--think low|high|max|off` and case variants reach the
   request body's `reasoning_effort` field, with off -> "none".
-  run_agent already injects `-t <flag>` (test_agent.py ~466); extend
+  run_agent already injects `-t <flag>` (test_agent.py); extend
   that or build commands directly.
 - Precedence: AI_THINKING set in the environment + --think given ->
   the flag wins; AI_THINKING alone still applies.
 - Invalid values (e.g. `--think medium`, `--think sideways`) and a
   missing value (`--think` as the last argument) -> exit 2 with a
   usage-style error on stderr. Model on the invalid-timeout suite at
-  test_agent.py ~3986.
+  test_agent.py.
 - Banner: shows the effective value (and "auto" when unset stays).
-- TUI: the suite drives the real TUI in tmux (test_agent.py ~4777
+- TUI: the suite drives the real TUI in tmux (test_agent.py
   passes `tui -t 17`); add a tui-side case for --think forwarding if
   that harness can observe it, otherwise cover tui parse_arguments
   the way existing tui tests do. Skip only if genuinely unharnessable,
@@ -108,10 +106,10 @@ Tests (test/test_agent.py, 282 tests, must stay green):
 ## Read first (once, surgically)
 
 - tools/ai/agent/cli.c — usage, parse helpers, dispatch, getters
-- tools/ai/agent/ai.c lines 50-60, 320-410, 560-575, 1810-1820
-- tools/ai/agent/tui.c lines 105-125, 222-360, 1200-1270
+- tools/ai/agent/ai.c
+- tools/ai/agent/tui.c
 - tools/ai/agent/main.c — whole file, it is short
-- test/test_agent.py around ~460-470, ~3986, ~4770-4800
+- test/test_agent.py
 - tools/ai/agent/README.md options section
 
 ## Done when

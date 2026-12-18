@@ -1,6 +1,6 @@
 # Add Session Listing and Cleanup
 
-Status: done (2026-12-07)
+Status: done
 
 Goal:
 

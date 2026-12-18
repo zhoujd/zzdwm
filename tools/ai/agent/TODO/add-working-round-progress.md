@@ -1,6 +1,6 @@
 # Show round and wrap-up progress in the working indicators
 
-Status: done (2026-12-17) — landed as a direct maintainer edit. The
+Status: done — landed as a direct maintainer edit. The
 round and wrap-up counters ride every indicator that names a wait:
 the tty heartbeat (both wordings), the TUI border, the F2 steering
 row, and the per-request banner. Revised the same day from live
@@ -16,9 +16,9 @@ Goal:
 
 - A long tool-round run read as an opaque wait. Both working
   indicators named the elapsed seconds and nothing else — the tty
-  heartbeat `[AI is working (Ns)]` (transport.c:1571) and the TUI
-  border ` AI is working (Ns) ` (tui.c:654) — while a turn quietly
-  climbed from round 1 toward `AI_TOOL_ROUNDS` (doc/config.md:17)
+  heartbeat `[AI is working (Ns)]` (transport.c) and the TUI
+  border ` AI is working (Ns) ` (tui.c) — while a turn quietly
+  climbed from round 1 toward `AI_TOOL_ROUNDS` (doc/config.md)
   and, past the advisory, the wrap-up budget. The usage line reports
   the round count only after each round completes (doc/endpoint.md,
   usage reporting), so mid-run the human cannot tell a healthy
@@ -35,11 +35,11 @@ Proposal:
 - One shared segment, one display rule. `round_current` (1-based,
   per turn, naming the response in flight), `round_limit`, and
   `wrapup_limit` live in the shared runtime-state module
-  (state.h:63, state.c), written only from the main thread: the
-  initial request publishes 1 with both limits (ai.c:989), loop
-  round k publishes k+1 (ai.c:1066), and a retry's `round--`
+  (state.h, state.c), written only from the main thread: the
+  initial request publishes 1 with both limits (ai.c), loop
+  round k publishes k+1 (ai.c), and a retry's `round--`
   republishes the same number. `round_progress_text`
-  (util.c:576) renders the one segment both worlds splice in —
+  (util.c) renders the one segment both worlds splice in —
   `, round 3/128` and `, wrapup 3/16` — so tty and TUI texts are
   identical by construction.
 - The wrap-up pair counts the same round number against
@@ -48,8 +48,8 @@ Proposal:
   indicator never implies a wrap-up budget that is not configured.
 - The banner carries the segment so the TUI gets it for free. The
   per-request banner becomes `[AI request active, round 3/128,
-  wrapup 3/16]` (util.c:589), and the TUI's marker scanner parses
-  the bracketed segment out of it (tui.c:1296) into
+  wrapup 3/16]` (util.c), and the TUI's marker scanner parses
+  the bracketed segment out of it (tui.c) into
   `ai_round_progress`, the same banner-parse bargain the `[jobs] `
   segment already makes — the TUI is a separate process and the
   printed line is its only channel. The scan is a prefix match, so
@@ -57,16 +57,16 @@ Proposal:
   session whose window folds before the turn's first request) still
   parses, to an empty segment, rather than being missed.
 - Every indicator splices the same segment: the tty wait heartbeat
-  in both wordings (transport.c:1571, `[AI is working (Ns, round
+  in both wordings (transport.c, `[AI is working (Ns, round
   3/128, wrapup 3/16)]` / `[AI is reconnecting (...)]`, the erase
   width in steering.c widened to match), the TUI working border
-  (tui.c:654) and the F2 composed row
-  ` Live steering - AI is working (Ns, ...) ` (tui.c:704). Because
+  (tui.c) and the F2 composed row
+  ` Live steering - AI is working (Ns, ...) ` (tui.c). Because
   the banner is reparsed per request, the border republishes each
   round without any new cross-process state.
 - The compaction fold runs between the turn's rounds k and k+1, and
   it deliberately leaves the round state as the turn left it
-  (msg.c:1022-1027): the fold's banner and wait keep the segments —
+  (msg.c): the fold's banner and wait keep the segments —
   the counter reads the rounds the turn has consumed, holding at k
   until the loop's next request advances it to k+1. The first
   landing instead zeroed the state for the fold (a side request is

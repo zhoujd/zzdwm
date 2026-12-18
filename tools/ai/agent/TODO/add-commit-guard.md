@@ -1,6 +1,6 @@
 # Add a commit guard for supervised runs
 
-Status: done (2026-12-15) — `--no-vcs` landed as settled below, with
+Status: done — `--no-vcs` landed as settled below, with
 the guard pinned in test_tools.py, test_jobs.py, and test_lisp.py.
 
 ## Observation
@@ -18,14 +18,14 @@ depend on the supervisor winning a race with a monitor expiry.
 
 - The guard is a pre-approval policy refusal at every model-command
   entry point, the exact slot --no-shell occupies: handle_terminal
-  (dispatch.c:767-775), handle_start_job (dispatch.c:338-343), and the ai-run
-  Lisp host (lisp.c:583-587) refuse before the approval branch, so
+  (dispatch.c), handle_start_job (dispatch.c), and the ai-run
+  Lisp host (lisp.c) refuse before the approval branch, so
   full access never reaches the fork — force mode answers "the machine
   may act", and the guard encodes "the human still owns history".
   Pinned by test_tools.py test_no_vcs_guard_survives_full_access: a
   full-access run refuses the commit and still executes an ordinary
   command in the same conversation.
-- The matcher (run_git_history_command, run.c:1148-1192) is the
+- The matcher (run_git_history_command, run.c) is the
   trusted-prefix lexical shape: a whitespace token "git" anywhere in a
   command with commit, tag, or push as a later token of the same
   segment — ';', '&', '|', and a newline start a fresh segment, so
@@ -42,13 +42,13 @@ depend on the supervisor winning a race with a monitor expiry.
 - The `!` human path (run_shell_prompt) is untouched — the human
   typing at the terminal owns their own history; pinned by
   test_no_vcs_leaves_human_bang_git_alone.
-- --no-vcs forwards to subagents in spawn_task_child (run.c:392-396)
+- --no-vcs forwards to subagents in spawn_task_child (run.c)
   independently of full access, so a delegated child inherits the rule
   the parent promised, force mode included; pinned end-to-end by
   test_no_vcs_forwarded_to_subagent.
-- The flag is cli plumbing exactly like --no-shell (parse cli.c:421-422,
-  accessor cli.c:581-584, cli.h:42). The one-shot info line carries
-  "; git history guarded (--no-vcs)" when set (ai.c:823-828) — the
+- The flag is cli plumbing exactly like --no-shell (parse cli.c,
+  accessor cli.c, cli.h). The one-shot info line carries
+  "; git history guarded (--no-vcs)" when set (ai.c) — the
   one visible proof a supervised run passed it. The interactive banner
   is untouched: its height is pinned for the TUI thoughts pane, and an
   interactive human just typed the flag themselves.

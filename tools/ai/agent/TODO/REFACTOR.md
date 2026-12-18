@@ -376,7 +376,7 @@ place, one commit each:
 
 Gate per commit: build + `make test`.
 Done: four commits. (1) "AI: extract the command-line surface into
-cli.c" (ea6de85): usage, valid_session_name, and parse_arguments →
+cli.c": usage, valid_session_name, and parse_arguments →
 cli_parse_arguments moved verbatim behind seven getters
 (cli_workspace_directory, cli_model_override, cli_exec_prompt,
 cli_timeout_override, cli_no_shell, cli_session_continue,
@@ -388,7 +388,7 @@ appends through the registered collector (cli_set_attachment_collector,
 the jobs.c sink pattern); ai_main registers collect_attachment before
 parsing. def.h gained VERSION "1.0". ai.c went 2,346 → 2,122.
 (2) "AI: split process_tool_calls into a per-tool handler table"
-(c7ca35a): a uniform ToolHandler (ToolCall *call, const char
+: a uniform ToolHandler (ToolCall *call, const char
 *scope_root, char *steer), nine handlers whose bodies are the original
 if/else blocks moved verbatim (calls[index]. → call->, &calls[index] →
 call, sizeof (steer) → MAX_COMMAND, continue; → return 0;), the capture
@@ -400,7 +400,7 @@ Dispatch is equivalent by construction: supported is
 kind != TOOL_UNKNOWN, so the table covers exactly the old chain, and
 the terminal tail's dead !valid/!supported branches moved to the loop
 where they were already reachable. (3) "AI: split ai_main startup into
-flag-group helpers" (5a212c5): setup_terminal, enter_workspace,
+flag-group helpers": setup_terminal, enter_workspace,
 build_one_shot_prompt, setup_runtime, print_startup_banner,
 open_session — the original ai_main regions in the original call order
 (seams: return 2/return 1 → return -1 with ai_main mapping back,
@@ -482,7 +482,7 @@ Done: suite 208/208 (one rerun after a mid-suite binary rebuild made
 test_static_nx_and_relro fail on a dynamic ./ai — environmental, all
 behavioral tests passed both runs). Publish build stamped git-300eb13:
 statically linked, RW GNU_STACK, GNU_RELRO; BinaryTests and the
-test_ai.py replay pass against it; `Update libexec/ai/ai` (a5d5463)
+test_ai.py replay pass against it; `Update libexec/ai/ai`
 ships it. README.md describes no module layout, so no update was
 needed; this document stays as the ticked record.
 
@@ -501,7 +501,7 @@ by design.
 
 The closing prediction held: feature work (jobs, tasks, memory, lisp,
 ask_user, /export, skills, per-request context pins) grew ai.c back
-to 2,986 lines by 2026-12-17, with ai_main at 596 and build_request
+to 2,986 lines, with ai_main at 596 and build_request
 at 276. TODO/slim-ai-core.md drives round two against the same
 definition of done, one supervised run per phase, supervisor-gated.
 
@@ -557,9 +557,8 @@ Gates by hand: every ai.c:NNN citation in TODO/ re-pointed at its
 construct — the docs carry their own vintage drift (handle_ask_user
 had drifted from 1462 to 1607 before this move), so each was
 verified against the current tree rather than shifted mechanically;
-14 docs touched, in-span cites re-pointed into dispatch.c (e.g.
-1462-1478 -> dispatch.c:892-908, 1484 -> dispatch.c:769-771),
-above-span cites to the current ai.c lines (2645 -> 1685). Lint OK
+14 docs touched, in-span cites re-pointed into dispatch.c,
+above-span cites re-verified against the current ai.c. Lint OK
 (237 anchors), full suite green, musl publish -Werror clean with
 dispatch.o linked.
 
@@ -603,9 +602,8 @@ floor after announcing the move it never made), so the supervisor
 took phase 3 by hand; the compiler needed exactly one seam fix
 beyond the designed one (the static drop). Gates by hand: every
 ai.c:NNN citation in TODO/ re-pointed at its construct, 12 docs
-touched, in-span cites re-pointed into request.c (e.g. 514-531 ->
-request.c:189-206, 663-681 -> request.c:338-356), below-span
-cites to the current ai.c lines (1406-1423 -> 1047-1064); the
+touched, in-span cites re-pointed into request.c, below-span
+cites re-verified against the current ai.c; the
 arithmetic shift disagreed with the constructs by up to 7 lines
 (the seam insertions), so every cite was grepped, not computed.
 Lint OK (240 anchors), full suite green, musl publish -Werror

@@ -93,7 +93,7 @@ Follow the existing `AI_*` conventions in `~/.ai/config`:
 • `search_google.c` / `search_serpapi.c` / `search_brave.c`: provider adapters
   mapping each API's JSON onto `SearchResult` (cJSON is already vendored).
 • Wire-up points: main.c subcommand dispatch; cli.c usage + exit-status text;
-  ai.c tool schema JSON (~request.c:163) and handler dispatch table (~dispatch.c:930);
+  ai.c tool schema JSON (request.c) and handler dispatch table (dispatch.c);
   config.c allowlist + `--init-config` template.
 
 ## 4. Implementation TODO Checklist

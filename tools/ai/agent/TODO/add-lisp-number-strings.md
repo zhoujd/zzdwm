@@ -1,6 +1,6 @@
 # Add number-string conversion to tinylisp
 
-Status: done (2026-12-10) — shipped as proposed. `number-to-string`
+Status: done — shipped as proposed. `number-to-string`
 prints with "%g" (42 → "42", 42.5 → "42.5") and `string-to-number`
 parses with strtod requiring the whole string to be consumed, so "42x",
 "abc", and "" raise `"<text>" is not a number`. Both take exactly one
@@ -22,10 +22,10 @@ Goal:
   errors. Silent partial parses are how injection-adjacent bugs are
   born; the rejection rides the normal eval exception path like every
   other primitive type error.
-- Printing matches writeObject's number case ("%g", tinylisp.c:802), so
+- Printing matches writeObject's number case ("%g", tinylisp.c), so
   a number that round-trips through number-to-string prints identically
   to itself: 42 stays "42", not "42.000000".
-- Shared embedder: both land in the primitives table (tinylisp.c:1236)
+- Shared embedder: both land in the primitives table (tinylisp.c)
   as 1-1-arity entries; MicroEMACS gets them too, harmlessly —
   string→number is the input-side primitive its own command handlers
   have always lacked.
@@ -33,7 +33,7 @@ Goal:
 Implementation sketch:
 
 - primitiveStringToNumber / primitiveNumberToString in tinylisp.c beside
-  primitiveStringLength (tinylisp.c:986): strtod with the end-pointer
+  primitiveStringLength (tinylisp.c): strtod with the end-pointer
   check, snprintf "%g".
 - Tests in test/test_lisp.py: the round trip, integer and fraction
   forms, the "42x" and "" rejections, and the motivating case — a tool

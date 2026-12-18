@@ -1,6 +1,6 @@
 # Add Context Compaction
 
-Status: done (2026-11-23)
+Status: done
 
 Goal:
 

@@ -1,4 +1,4 @@
-Status: done (2026-12-17) — landed as sketched: whole-line capture,
+Status: done — landed as sketched: whole-line capture,
 the windowed status, and the ai.c description clause, pinned by the
 two new test_tools.py tests.
 
@@ -22,7 +22,7 @@ Goal:
 
 Evidence (patch-landing hot-path review, this session):
 
-- tool.c tool_read_file (~lines 95-174): the loop always scans to
+- tool.c tool_read_file: the loop always scans to
   EOF, so `number` knows the file's true line total — but only
   offset/limit reads print it ("lines %ld-%ld of %ld"). A default
   full read that hits the TOOL_OUTPUT_SIZE cap prints "%ld
@@ -61,7 +61,7 @@ Evidence (patch-landing hot-path review, this session):
    near MAX_TOOL_LINE), say so in the status instead of returning
    an empty body — the model needs "re-read with offset/limit",
    not silence.
-4. ai.c read_file description (~line 491): one clause matching the
+4. ai.c read_file description: one clause matching the
    new behavior — when the status shows a line range, the file
    continues past the last returned line; continue reading with
    offset. prompt.c needs no change: its "check the returned line
@@ -71,7 +71,7 @@ Evidence (patch-landing hot-path review, this session):
 ## Testing
 
 - test/python/test_tools.py, beside
-  test_read_file_honors_offset (~line 773): a file larger than
+  test_read_file_honors_offset: a file larger than
   64 KiB of short lines asserts the "lines 1-N of T" status, that
   line N is returned whole, and that N < T; a single-giant-line
   file asserts the overflow status. Existing pins must stay green

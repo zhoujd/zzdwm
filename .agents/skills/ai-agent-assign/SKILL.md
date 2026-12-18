@@ -132,15 +132,14 @@ Conventions:
 ## Review and steering
 
 1. Gate the work yourself: `./tools/ai/agent/build.sh -p` (the musl
-   -Werror gate catches what local gcc does not), `make -C
-   tools/ai/agent test-ai`, and `python3
-   tools/ai/agent/test/python/lint_pins.py` — the supervisor owns what the
+   -Werror gate catches what local gcc does not) and `make -C
+   tools/ai/agent test-ai` — the supervisor owns what the
    agent's `make test` does not cover: the search-plugin e2e suite,
    `test_ai.py`'s fold worked example (`make test` never runs it, and
    on 2026-12-18 it caught a landing whose window-message delivery
    evicted a live read turn while the run's own green suite watched),
-   and the anchor lint on the final tree, since Status and roadmap
-   edits land after the agent's own suite ran. Read the suite evidence
+   and the Status and roadmap edits that land after the agent's own
+   suite ran. Read the suite evidence
    in the job logs under `~/.ai/jobs/` — the OK line, not the exit
    code alone; test_lisp.py is the agent's, evidenced there, not
    re-run here.
@@ -162,12 +161,10 @@ Conventions:
 
 ## Landing
 
-1. Append a `Shipped (<date>)` paragraph for the brief to
+1. Append a `Shipped` paragraph for the brief to
    `tools/ai/agent/TODO/roadmap.md`'s Done flow, matching the entry
    style there (the brief file itself stays in TODO/ with its Status
-   line set to done), then re-run `python3
-   tools/ai/agent/test/python/lint_pins.py` — the roadmap edit is the
-   last anchor change — before committing.
+   line set to done) before committing.
 2. Commit the sources with the `AI: ` subject prefix, no attribution
    lines. Then publish following the ai-agent-test skill: rerun
    `build.sh -p` after the source commit so `version.h` stamps it,

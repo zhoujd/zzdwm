@@ -1,6 +1,6 @@
 # Loop Guardrails From The Export Run
 
-Status: done (2026-12-05) — evidence from the supervised run that
+Status: done — evidence from the supervised run that
 implemented add-markdown-export.md: 90 model rounds, ~2.5 h wall,
 687k in / 347k out tokens, 5 applied patches, 2 rejected patches,
 20 compactions, and a green 267-test suite afterwards.

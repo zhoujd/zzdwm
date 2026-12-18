@@ -1,6 +1,6 @@
 # Add a compaction-treadmill notice
 
-Status: done (2026-12-18) — implemented through the supervised run
+Status: done — implemented through the supervised run
 add-treadmill-notice-2, delivery reshaped in maintainer review. The
 stated design calls: recurrence is a second automatic window loss
 inside the COMPACTION_MIN_ROUNDS gap (no new constants — the rate
@@ -31,11 +31,11 @@ because the running binary predates the fix.
 Goal:
 
 - The round budget has a wrap-up notice for pacing — add_wrapup_notice
-  (ai.c:446-478) firing behind at-most-once flags at ai.c:1069-1078 —
+  (ai.c) firing behind at-most-once flags at ai.c —
   but context has no analog: nothing signals the fold treadmill until
-  the terminal "error: empty final response, compacted ×%d" (ai.c:625,
+  the terminal "error: empty final response, compacted ×%d" (ai.c,
   in process_response), which fires only when the run is already dead.
-- Six supervised runs (2026-12-17..18), counts from the run logs:
+- Six supervised runs, counts from the run logs:
   slim-ai-p1 folded 8 times over ~27 rounds — the code landed at round
   ~17 and the run still died of context exhaustion before its gates;
   slim-ai-p2 stalled with zero patches (killed round 21; a --continue
@@ -48,17 +48,17 @@ Goal:
   suite and bookkeeping undone. The treadmill kills tails, not only
   whole runs: an early "wrap up now" is exactly what the p1/p4 shape
   needed — code landed, gates lost.
-- The treadmill's mechanics: the fold fires inside msg_add (msg.c:296)
-  whenever the window is full (MAX_MESSAGES 24, msg.c:24) and the rate
-  limit allows (COMPACTION_MIN_ROUNDS 4, msg.c:26); when the rate limit
+- The treadmill's mechanics: the fold fires inside msg_add (msg.c)
+  whenever the window is full (MAX_MESSAGES 24, msg.c) and the rate
+  limit allows (COMPACTION_MIN_ROUNDS 4, msg.c); when the rate limit
   blocks the fold, the same loop plain-drops the oldest turn
-  (msg_drop_oldest, msg.c:245, called at msg.c:324) instead. Heavy
+  (msg_drop_oldest, msg.c, called at msg.c) instead. Heavy
   pinned state — read ledger, task list, pinned summary — leaves each
   fold little headroom, so the window re-saturates within a round or
   two and the overflow fires again at the first opening.
 - A gap the logs exposed: drops are invisible to every counter.
-  compaction_count (msg.c:41) increments only on fold success
-  (msg.c:1117); msg_drop_oldest increments nothing. In slim-ai-p4 the
+  compaction_count (msg.c) increments only on fold success
+  (msg.c); msg_drop_oldest increments nothing. In slim-ai-p4 the
   terminal error said "compacted ×14" while 83 window-overflow events
   had occurred (14 folds + 69 drops); in slim-ai-p3, 12 folds + 48
   drops over 56 rounds. A detector keyed to compaction_count alone
@@ -73,28 +73,28 @@ Proposal:
   a session that folds twice and recovers is not). Cumulative
   compaction_count would fire once per session and never re-arm; the
   detection state must see recency. The round clock is response_rounds
-  (msg.c:114, incremented in msg_record_usage, msg.c:952).
+  (msg.c, incremented in msg_record_usage, msg.c).
 - The detection point is the overflow block itself: msg_add's
-  rate-limited fold (msg.c:302-320) and its plain-drop loop
-  (msg.c:321-327) are the only places an overflow happens. How the
+  rate-limited fold (msg.c) and its plain-drop loop
+  (msg.c) are the only places an overflow happens. How the
   recency state is held (a small ring of recent overflow rounds, a
   count-at-arm baseline, or something cleaner) and whether the
   detector lives in msg.c (which owns the data) or is exposed as a
   narrow predicate the turn loop polls (which owns the precedent) are
   genuine design calls. The accessor style is settled either way:
-  narrow functions in msg.h, msg_compaction_count (msg.h:78) is the
+  narrow functions in msg.h, msg_compaction_count (msg.h) is the
   existing example — never externs.
 - Delivery exactly like the wrap-up notice: one user-role SYSTEM NOTICE
-  via msg_add_text (msg.c:338, declared msg.h:44), wording that names
+  via msg_add_text (msg.c, declared msg.h), wording that names
   the condition (the context refills immediately after every fold;
   pinned reads and survey state leave little headroom) and the remedies
   the terminal error already states — land what is finished now, prefer
   narrow verified steps, the session survives and the supervisor can
   resume with --continue on a narrower task. Plus a print_formatted
   supervisor line (the "[wrap-up notice sent after %d tool rounds]"
-  style, ai.c:471) so monitoring sees the trajectory in the run log
+  style, ai.c) so monitoring sees the trajectory in the run log
   while steering can still help.
-- At-most-once semantics like the wrap-up flags (ai.c:1003-1004):
+- At-most-once semantics like the wrap-up flags (ai.c):
   fire once per crossing. Whether it re-arms — after enough quiet
   rounds, or never within a session — is the run's call, pinned with a
   test either way.
@@ -105,37 +105,37 @@ Residuals, deliberately left:
   rate limit. The fold itself is correct; the missing piece is
   visibility. Widening COMPACTION_MIN_ROUNDS or MAX_MESSAGES is a
   separate experiment with its own evidence bar.
-- The manual /compact command (ai.c:1362-1370, msg_compact then
+- The manual /compact command (ai.c, msg_compact then
   msg_note_compaction) is pacing on purpose — a user asking for a
   fold is not a treadmill. Whether its folds count toward recurrence
   is a small design call; state the choice in the brief's Status when
   done.
-- The terminal error (ai.c:625-627) stays as-is: the notice aims to
+- The terminal error (ai.c) stays as-is: the notice aims to
   fire rounds before it, not replace it. If the notice lands, the
   error remains the uncaught-failure backstop.
 - Counting drops toward recurrence means a drop-heavy but productive
   session could fire the notice. That is acceptable: the remedies are
   advisory, the same bargain the wrap-up stall clause makes
-  (ai.c:456-459).
+  (ai.c).
 
 Implementation sketch:
 
-- Recency state in msg.c beside the existing statics (msg.c:40-41),
+- Recency state in msg.c beside the existing statics (msg.c),
   updated at both overflow arms: the fold-success path
-  (msg_compact's success return, where msg.c:1117 sits) and the
-  plain-drop path (msg_drop_oldest, msg.c:245-259). Expose a
+  (msg_compact's success return, where msg.c sits) and the
+  plain-drop path (msg_drop_oldest, msg.c). Expose a
   predicate and whatever arming state the design needs through msg.h.
 - The notice text and supervisor line in the add_wrapup_notice style
-  (ai.c:446-478): one function, one msg_add_text ("user", message, 0)
+  (ai.c): one function, one msg_add_text ("user", message, 0)
   delivery, one print_formatted line. The firing site mirrors
-  ai.c:1069-1078 if the turn loop polls, or sits in the msg.c arm that
+  ai.c if the turn loop polls, or sits in the msg.c arm that
   detects the crossing.
 - Tests in test_agent.py: the harness already scripts the internal
-  compaction request (harness.py:248-251, a canned reply on a separate
+  compaction request (harness.py, a canned reply on a separate
   hold so script alignment survives the fold) and
   test_read_ledger_carries_multi_file_reads_through_compaction
-  (test_ai.py:276) is the worked example of driving automatic folds —
-  its two-folds-before-session-end shape is at test_ai.py:379-393.
+  (test_ai.py) is the worked example of driving automatic folds —
+  its two-folds-before-session-end shape is at test_ai.py.
   Drive overflow recurrence past the threshold and assert the notice
   text reaches the model, the supervisor line reaches the run log, and
   the at-most-once (and re-arm, if chosen) semantics hold; a

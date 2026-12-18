@@ -1,8 +1,8 @@
 # Add Atomic Patched File Saves
 
-Status: done (2026-12-08) — implemented proposal 1 (temp file + fsync + rename) in `save_patched_file`; tests `test_apply_patch_atomic_save_of_shrinking_file` and `test_apply_patch_atomic_save_failure_keeps_original` cover the shrink case (no temp leftovers) and the read-only-directory failure case (original file byte-for-byte unchanged, skipped as root); maintainer-review decisions are recorded under "Review decisions".
+Status: done — implemented proposal 1 (temp file + fsync + rename) in `save_patched_file`; tests `test_apply_patch_atomic_save_of_shrinking_file` and `test_apply_patch_atomic_save_failure_keeps_original` cover the shrink case (no temp leftovers) and the read-only-directory failure case (original file byte-for-byte unchanged, skipped as root); maintainer-review decisions are recorded under "Review decisions".
 
-## Review decisions (2026-12-08 maintainer review)
+## Review decisions
 
 - Read-only targets are replaceable, by design: rename() needs write
   permission on the target's directory, not on the file, so an
@@ -30,7 +30,7 @@ Goal:
   truncates the very file the tool was editing, destroying data the
   model cannot recover.
 
-Evidence (source audit, 2026-12-08):
+Evidence (source audit):
 
 - tool.c save_patched_file opens the resolved target with
   fopen (resolved, "wb") and writes in place: truncate-on-open, one

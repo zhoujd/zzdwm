@@ -1,6 +1,6 @@
 # Add Subagent Transcripts [DONE]
 
-Status: done (2026-12-12) — implemented as proposed in commit 5651ab1.
+Status: done — implemented as proposed in commit 5651ab1.
   With a session active, every `task` child appends its own transcript
   under `.ai/tasks/<stem>.t<n>.jsonl` (n = next unused index at spawn,
   capped at 1024), the tool result carries a `Transcript: <path>`
@@ -45,7 +45,7 @@ Implementation sketch:
   happen before any fork.
 - The depth guard is untouched: `AI_SUBAGENT=1` still removes the
   `task` tool from the child. Where startup turns that env var into
-  the blanket no-write guard (`session_subagent` in session.c:100), an
+  the blanket no-write guard (`session_subagent` in session.c), an
   explicitly requested `--resume` target wins — the guard exists to
   stop two writers on one file, and an assigned distinct path is
   exactly the opt-out.

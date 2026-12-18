@@ -1,6 +1,6 @@
 # Lead The Patch Guidance With A Worked Example
 
-Status: done (2026-12-07) — implemented proposal 1: the apply_patch tool
+Status: done — implemented proposal 1: the apply_patch tool
 description now leads with a worked example (notes.txt, one
 SEARCH/REPLACE hunk) before the prose rules; the rejection message is
 unchanged. Test: test_patch_guidance_leads_with_a_worked_example;
@@ -16,7 +16,7 @@ Goal:
   turn the conversion costs. A minimal worked example placed before
   the prose gives the prior something concrete to imitate.
 
-Evidence (supervised --think run, 2026-12-07):
+Evidence (supervised --think run):
 
 - The first patching round sent 3 apply_patch calls, all in the
   Codex envelope. reject-codex-patch-envelope.md's design goal —

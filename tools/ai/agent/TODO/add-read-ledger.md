@@ -1,6 +1,6 @@
 # Pin A Read Ledger Against Context Compaction
 
-Status: done (2026-12-07) — evidence from the supervised run on
+Status: done — evidence from the supervised run on
 add-session-listing.md: the first launch spent 105 minutes re-reading
 the repository after every compaction and never wrote a line of code;
 pinning the spec with `-f` fixed the second launch, which read
@@ -16,7 +16,7 @@ Goal:
   model being careless — every pinned channel the agent has today
   (summary, plan, task state) requires the model to choose to use it.
 
-Evidence (session-listing run, 2026-12-05):
+Evidence (session-listing run):
 
 - First launch: 57 rounds, 12 compactions (roughly one per five
   rounds), 612k in / 597k out tokens, 21 exploration commands, zero
@@ -32,7 +32,7 @@ Evidence (session-listing run, 2026-12-05):
   (`sed -n` slices, `grep -rn find_newest_session`) — the spec was
   still there after every compaction, so exploration never restarted.
 - The agent already has three compaction-proof channels —
-  `msg_append_context` (msg.c:485) pins the folded summary, the plan,
+  `msg_append_context` (msg.c) pins the folded summary, the plan,
   and the task state ahead of the window's messages — but all three
   are opt-in for the model. Nothing mechanical records what the model
   has already seen. (`-f` attachments are launcher-side and capped at

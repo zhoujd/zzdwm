@@ -1,6 +1,6 @@
 # Add a notes field to the task state
 
-Status: done (2026-12-11) — the steering round additionally moved
+Status: done — the steering round additionally moved
 the request-side task_json buffer to static storage: 131 KiB on the
 musl worker thread's 128 KiB stack segfaulted every task_state run
 on the published binary, while glibc's 8 MiB secondary stacks hid it
@@ -10,7 +10,7 @@ Goal:
 
 - Compaction folds the working detail behind a pending patch, not just
   the patch history. Observed directly in the json-bridge supervised
-  run (2026-12-10): after each fold the model re-extracted the same
+  run: after each fold the model re-extracted the same
   patch sites for three hours — the exact SEARCH/REPLACE context
   (insertion points named by neighboring functions, hunk sketches, the
   test matrix with what each pins) lived only in messages[]. The
@@ -18,14 +18,14 @@ Goal:
   has landed; nothing pins what is still pending.
 - The task list is already the compaction-proof store the model
   reaches for: pinned whole into every request as the last system
-  message (msg.c:971-986, tasks_render), logged to the transcript as
-  `_tasks` (session.c:541) and restored on `--continue`/`--resume`,
+  message (msg.c, tasks_render), logged to the transcript as
+  `_tasks` (session.c) and restored on `--continue`/`--resume`,
   cleared by `/new`. In the compaction-worklog run the model used
   task_state sixteen times and never wrote the scratch plan file the
   maintainer's prompt suggested — the tool is the natural home for
   this; a parallel mechanism would fight it.
 - What the list carries today is the skeleton — id, title, status,
-  depends (tasks.c:34). One bounded string per task closes the gap.
+  depends (tasks.c). One bounded string per task closes the gap.
 
 Proposal:
 
@@ -35,12 +35,12 @@ Proposal:
   rejects oversize with the MAX_TASK_TITLE-style error naming the task
   and the bound, `tasks_state_json` carries it so transcript restore
   and `--continue` recover it, and `/new` clears it with the rest.
-- The tool description (request.c:209-218) gains one clause: notes holds the
+- The tool description (request.c) gains one clause: notes holds the
   working detail a later round needs after pruning — insertion points,
   hunk sketches, the test matrix. The system prompt's task_state
   sentence is untouched; the tool's own description is where the model
   learns the affordance.
-- The pinned render is bounded (msg.c:964 sizes the request block from
+- The pinned render is bounded (msg.c sizes the request block from
   MAX_TASK_RENDER): either the per-task render truncates notes or the
   bounds are re-sized. A genuine decision for the run — pick one and
   pin it with a test either way.
@@ -59,12 +59,12 @@ Residuals, deliberately left:
 
 Implementation sketch:
 
-- `char notes[MAX_TASK_NOTES]` in TaskEntry (tasks.c:34) with the
+- `char notes[MAX_TASK_NOTES]` in TaskEntry (tasks.c) with the
   bound picked beside MAX_TASK_TITLE; parse and validate in the
-  replace/updates paths (the house error style, tasks.c:106); render
+  replace/updates paths (the house error style, tasks.c); render
   under the task line in tasks_render/tasks_render_body; carry in
   tasks_state_json; accept in tasks_restore.
-- The schema and description clause at request.c:207-218.
+- The schema and description clause at request.c.
 - Tests in test_agent.py: notes round trip through replace and
   updates; an update carrying only notes leaves title and status
   alone; oversize rejected with the bound named; the request pin

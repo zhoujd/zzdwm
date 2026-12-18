@@ -1,8 +1,8 @@
 # Move the README into a doc/ manual
 
-Status: done (2026-12-16) — landed as 696cf41, a docs-only commit,
+Status: done — landed as 696cf41, a docs-only commit,
 after the code queue it was parked behind (add-auto-memory.md,
-add-ask-user.md) cleared; the design settled 2026-12-13 chose the
+add-ask-user.md) cleared; the settled design chose the
 full-split form over a single manual file and over subsectioning in
 place, exactly as proposed above. Landed shape: README.md is the slim
 face (identity, quick start, manual pointer, license), 20 topic pages
@@ -21,7 +21,7 @@ run.
 ## Goal
 
 - README.md is 653 lines and the bloat is structural: `## Build` holds
-  111 lines, `## Run` holds 525 (README lines 119–643) with zero
+  111 lines, `## Run` holds 525 with zero
   subsections — about thirty topics (one-shot, `-C`/Landlock, sessions,
   config, retries, streaming, display escaping, compaction, read
   ledger, approvals, `/quiet`, file tools, task_state, steering, ESC,
@@ -32,7 +32,7 @@ run.
 - The target convention already ships in this repo: MicroEMACS keeps a
   186-line root README beside a 31-line `www/index.md` that is nothing
   but a title and a flat link list, plus 29 kebab-case topic pages of
-  8–385 lines each (3241 lines total). doc/ai.md:1-3 is the stub the
+  8–385 lines each (3241 lines total). doc/ai.md is the stub the
   maintainer started for exactly this — "# AI Manual" with a TODO note
   preferring that index shape.
 - Alternatives, considered and rejected: one doc/ai.md holding all of
@@ -44,7 +44,7 @@ run.
 ## Proposal
 
 - README.md slims to the face, target ~80–100 lines: the identity
-  paragraph stays where it is (README.md:1-6), a quick start of the
+  paragraph stays where it is (README.md), a quick start of the
   three commands that matter first (make, the plain run, the one-shot
   example), one pointer line to doc/ai.md, and the License section at
   the tail.
@@ -84,20 +84,20 @@ run.
   prose. One page of cost; drop it if it duplicates the index too
   closely.
 - A documentation gap the inventory found, fixed during the move: the
-  trusted-commands `t` answer (run.c:895, shipped with
+  trusted-commands `t` answer (run.c, shipped with
   add-trusted-commands.md) and `/untrust` are undocumented — the
   approval paragraph lists only a/e/s/n/f. commands.md carries the
   full key set.
 - Anchor hygiene, the mechanical heart of the move:
   - Exactly one TODO citation points into the README today: the
     one-shot-paragraph citation in TODO/add-ask-user.md's
-    implementation sketch (TODO/add-ask-user.md:182, README lines
+    implementation sketch (TODO/add-ask-user.md, README lines
     134–154). The split
     shrinks README past it, so the split owns the repair: repoint that
     citation at the doc/one-shot.md range carrying the paragraph, and
     update the sketch's "README:" wording to name the page.
   - The other open briefs' "README:" prose mentions
-    (TODO/add-undo-command.md:145-146) get the same wording pass, so
+    (TODO/add-undo-command.md) get the same wording pass, so
     future
     implementers land content in the right file.
   - Post-split, new briefs cite doc/ pages, and anchors get more
@@ -106,7 +106,7 @@ run.
     later anchor in the file.
   - The from-ranges in this brief are deliberately not citations: the
     linter's contract is that red is always a real stale anchor
-    (test/python/lint_pins.py:9-13), and a range the work itself deletes
+    (test/python/lint_pins.py), and a range the work itself deletes
     would break that contract forever after. The pre-flight evidence
     check for this brief is reading the current README against the
     table, not a machine pass.
@@ -139,8 +139,8 @@ run.
   wording.
 - Document the `t`/`/untrust` key set in commands.md.
 - Run `python3 tools/ai/agent/test/python/lint_pins.py` — green is the gate
-  (test/python/lint_pins.py:339-342 scans TODO/*.md;
-  test/python/lint_pins.py:313-319 is the resolver).
+  (test/python/lint_pins.py scans TODO/*.md;
+  test/python/lint_pins.py is the resolver).
 - Commit as a docs-only change — "AI: " subject, no attribution; no
   build.sh, no libexec/ai/ai, none of the publish chain.
 

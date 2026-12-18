@@ -1,6 +1,6 @@
 # Add Parallel Task Fan-Out
 
-Status: done (2026-12-12) — implemented as proposed. The task calls of
+Status: done — implemented as proposed. The task calls of
   one response run concurrently in up to `MAX_PARALLEL_TASKS` = 4
   slots; a full table is drained before the next spawn, so further
   calls queue rather than fail. Results hand off in spawn order and
@@ -59,7 +59,7 @@ Open questions:
 - Should `job_status` see running tasks too? Not bundled — jobs stay
   shells, tasks stay re-execs; two tables, two verbs.
 
-## Evidence (2026-12-05)
+## Evidence
 
 - Endpoint concurrency, measured with minimal one-shot smoke tests: a
   solo trivial request takes ~2.7 s (1.8k tokens in, one round); two

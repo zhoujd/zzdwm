@@ -1,6 +1,6 @@
 # Add Markdown Conversation Export
 
-Status: done (2026-12-05); C implementation, tests, and documentation
+Status: done; C implementation, tests, and documentation
 complete. `/export [file]` walks the in-memory `messages[]` from
 msg.c, so ephemeral no-`-S` runs export too: `## User` / `## Assistant`
 sections, and assistant tool turns render one fenced block per call

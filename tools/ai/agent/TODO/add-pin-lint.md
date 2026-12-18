@@ -1,23 +1,28 @@
 # Add a pin linter wired into make test
 
-Status: done (2026-12-11) — with one maintainer close-out touch: the
+Status: done — with one maintainer close-out touch: the
 marker list gained "[patch" at landing, covering the worklog's 16
 message pins per the brief's own growth rule (the list grows when the
-C adds a label family; run 3 landed one the day before).
+C adds a label family; run 3 landed one the day before). Retired:
+the script and its make-test hook were removed — TODO briefs now
+cite file + symbol, never file:line (the AGENTS.md rule), so anchor
+liveness lost its subject and message-pin freshness returns to the
+suite and review. The body below is the as-written
+record of what shipped and ran for the week it lived.
 
 Goal:
 
 - Two drift classes cost real time this month and both are caught only
   by hand or by the slow suite:
-  - Brief anchors go stale. TODO/*.md cite `file.c:123` against a tree
+  - Brief anchors go stale. TODO/*.md cite `file.c` against a tree
     that keeps moving; the pre-flight skill step — "verify its evidence
     against the source before assigning; a brief built on stale line
     numbers wastes the run" — is maintainer discipline, not machinery.
   - Message pins lag C edits. add-lisp-tools.md extended the
-    unsupported-tool list (dispatch.c:1006-1008) and the test pin followed only
+    unsupported-tool list (dispatch.c) and the test pin followed only
     when the 25-minute suite went red. The C side writes the message as
     adjacent string literals the compiler joins; the pin at
-    test_session.py:277 is the same text after the same join — the
+    test_session.py is the same text after the same join — the
     equivalence is mechanical, so the check can be too.
 - `test/lint_pins.py`, pure stdlib, fast (no binary, no fixtures), run
   by `make test` ahead of test_agent.py — red in seconds, not after a
@@ -25,8 +30,9 @@ Goal:
 
 Check 1 — anchor liveness (zero false positives, hard fail):
 
-- Scan TODO/*.md for citations `name.ext:123` and `name.ext:123-456`;
-  resolve each against the agent directory; fail when the file is
+- Scan TODO/*.md for citations — a file path with a single line
+  number or a line range appended; resolve each against the agent
+  directory; fail when the file is
   missing or the line (or range end) exceeds the file's length.
 - In-range is enough: an anchor past EOF is certainly stale, while a
   shifted-but-in-range anchor still names the right neighborhood. Do

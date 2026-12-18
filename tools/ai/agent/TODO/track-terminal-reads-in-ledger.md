@@ -1,6 +1,6 @@
 # Track Terminal Reads In The Ledger
 
-Status: done (2026-12-07) — implemented proposal 2: note_command_reads in
+Status: done — implemented proposal 2: note_command_reads in
 ai.c scans each &&/;/|-chained segment whose first word is
 sed/grep/cat/head/tail and appends a ledger entry (msg_note_cmd_read)
 for each workspace file it names, rendered `path (cmd: segment)`,
@@ -18,7 +18,7 @@ Goal:
   either capture terminal reads or steer exploration into the file
   tools, or its protection stays optional in practice.
 
-Evidence (supervised --think run, 2026-12-07):
+Evidence (supervised --think run):
 
 - The implementation run explored almost entirely through terminal
   commands: in the pre-compaction window, 10 `run_terminal_command`

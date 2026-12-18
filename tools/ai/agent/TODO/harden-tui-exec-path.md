@@ -14,7 +14,7 @@ Goal:
   must not silently use a truncated path when /proc/self/exe is
   longer than the 4 KiB buffer.
 
-Evidence (source audit, 2026-12-08):
+Evidence (source audit):
 
 - tui.c agent_executable_path (called with executable_path[4096])
   does readlink ("/proc/self/exe", buffer, capacity - 1), sets

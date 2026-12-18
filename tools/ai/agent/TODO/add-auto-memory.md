@@ -1,6 +1,6 @@
 # Add Auto Memory
 
-Status: done — 2026-12-12. Landed in full: memory.c/memory.h
+Status: done — landed in full: memory.c/memory.h
 (load/save/delete/index over ~/.ai/projects/<slug>/memory/, mkdir -p
 semantics on store create), Makefile wiring, a `memory` tool
 (save/delete/list), a read_file memory exemption, a `/memory`

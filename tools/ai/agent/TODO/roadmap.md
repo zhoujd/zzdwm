@@ -190,17 +190,20 @@ and the transport statics derive automatically; pinned by the
 per-call recovery test and the derivation check; implemented by a
 supervised one-shot session).
 
-Shipped (2026-12-11) from the lisp-tools close-out and the
+Shipped from the lisp-tools close-out and the
 supervised-run monitoring: add-pin-lint.md (`test/lint_pins.py`, the
 first prerequisite of `make test` ahead of any compile: TODO
-`file.c:123` anchors must resolve in-range and message pins carrying
+`file.c` anchors must resolve in-range and message pins carrying
 an agent-output marker must still match the C string constants,
 seconds instead of a suite: 94 anchors, 102 message pins, two
 allowlisted syntax examples — the marker list grew to cover the
 worklog's `[patch` family the day it landed, per the brief's own
-growth rule; implemented by a supervised one-shot session).
+growth rule; implemented by a supervised one-shot session). Retired:
+the script and its make-test hook removed — TODO briefs cite file +
+symbol, never file:line, so anchor liveness lost its subject and
+message-pin freshness returned to the suite and review.
 
-Shipped (2026-12-14) from the agent-implements-its-own-roadmap loop:
+Shipped from the agent-implements-its-own-roadmap loop:
 add-auto-memory.md (`memory.c` — a per-workspace store under
 `~/.ai/projects/<slug>/memory/`, one fact per `<name>.md` with a
 `description:`-only frontmatter and a `MEMORY.md` index rewritten
@@ -227,7 +230,7 @@ endpoint timeout cut the first run mid-suite — and steered through
 --continue for the pane routing, the cap tests, the pin, and the
 memory.md page).
 
-Shipped (2026-12-14) as a direct maintainer edit ahead of
+Shipped as a direct maintainer edit ahead of
 add-ask-user.md: the system prompt restructured from one run-on
 string into four markdown sections — Workflow, Files & Patching,
 Shell/Jobs & Delegation, State/Safety & Output — one rule per
@@ -236,15 +239,15 @@ maintainer-supplied verbatim; every load-bearing rule survived the
 compression and one rule gained — a failed apply_patch match
 re-reads the target region with read_file instead of guessing; the
 safety bullet is now mechanism-neutral ("Stop and ask before using
-sudo...", prompt.c:61-63), so the planned ask_user addenda append
+sudo...", prompt.c), so the planned ask_user addenda append
 under tool presence and no base sentence names a tool the run does
 not carry; no test pins the prompt text so the suite gate ran
 unchanged, and add-ask-user.md's anchors were refreshed to the
-post-restructure tree (prompt.c:57-59, 61-63, 70-77); ONE_SHOT_PROMPT
+post-restructure tree (prompt.c); ONE_SHOT_PROMPT
 followed into the same shape — a "# One-shot mode" header and four
 bullets preserving every clause of the old run-on notice.
 
-Shipped (2026-12-14) from the agent-implements-its-own-roadmap loop:
+Shipped from the agent-implements-its-own-roadmap loop:
 split-agent-tests.md (the 10,415-line `test/test_agent.py` split by
 feature into `test/python/` mirroring
 `tools/MicroEMACS/test/python/` — a harness.py module owning the
@@ -260,7 +263,7 @@ the tests, AGENT_DIR gained a dirname level, resolve_target a
 test/python candidate so bare `test_agent.py:NN` cites keep
 resolving, and the self-test's scratch tree moved with TEST_FILES;
 the five stale TODO anchors repathed — add-pin-lint.md's ledger pin
-re-anchored to test_session.py:277 — and the live lint commands in
+re-anchored to test_session.py — and the live lint commands in
 doc/Agent.md and both ai-agent-assign skill copies repathed; the
 supervised run did the split and had the suite green once, then
 degraded through 31 compactions to an empty response with a timeout
@@ -269,7 +272,7 @@ hand; all gates green — lint 174 anchors / 119 message pins / 2
 allowlisted, the full suite per-file OK, build.sh -p static with
 relro and noexecstack, test-ai 4/4).
 
-Shipped (2026-12-15) from the design settled in the brief:
+Shipped from the design settled in the brief:
 harden-receive-timeout.md (a receive stall — the endpoint took the
 request, then fell silent past the quiet-period deadline — is
 retryable like the EPROTO empty stream at the failure classifier:
@@ -290,7 +293,7 @@ split-commit paste error that had every AgentHarness method in
 harness.py twice — the second copy shadowing the first — removed
 while there).
 
-Shipped (2026-12-15) from the design settled in the brief:
+Shipped from the design settled in the brief:
 add-commit-guard.md (--no-vcs, a run-scope flag making git commit,
 git tag, and git push fail with the house error naming the flag —
 the observed failure was a --full-access supervised run committing
@@ -314,7 +317,7 @@ read-only-git-still-runs, subagent forwarding end-to-end, the human
 `!` path untouched, the job tool refusing a push before spawn, and
 ai-run refusing before the approval display).
 
-Shipped (2026-12-15) from the design settled in the brief:
+Shipped from the design settled in the brief:
 surface-context-exhaustion.md (EXIT_EMPTY_RESPONSE, 3 — the
 split-tests run ended its 127-round, ×31-fold one-shot with
 `(empty response)` and exit 0, indistinguishable from success without
@@ -335,7 +338,7 @@ first-response 3 with the error line and a --continue leg proving the
 session survives, the after-tool-round 3, the non-empty exit 0, the
 interactive placeholder staying, and folds-then-good-text exiting 0).
 
-Shipped (2026-12-16) from the design settled in the brief:
+Shipped from the design settled in the brief:
 add-ask-user.md (the ask_user tool: one question string in, 2048
 bytes at most, one line of human answer back as the tool result —
 the model's single sanctioned mid-run question channel, whose
@@ -363,7 +366,7 @@ decline), the /ask toggling both ways, the lock under --no-ask, and
 two tmux TUI legs for the input-pane round trip and the locked
 flag forwarding).
 
-Shipped (2026-12-16) from the design settled in the brief:
+Shipped from the design settled in the brief:
 add-undo-command.md (a /undo command over an inverse-patch journal:
 every applied search_replace patch is recorded verbatim with a typed
 op list derived at record time — edit, create (an unlink on undo), and
@@ -373,7 +376,7 @@ and reverting swaps SEARCH and REPLACE back through the ordinary apply
 path, newest first, one entry per pass so a refusal never wedges the
 run: bare /undo takes the most recent patch, /undo <n> counts back (a
 count past the depth reverts everything the journal holds), /undo
-list renders the stack; no approval gate, the run.c:803 principle —
+list renders the stack; no approval gate, the run.c principle —
 the human typed it; the popped entries are withdrawn from the worklog
 so the "[patches applied this session]" pin stays truthful, the model
 is told through a HUMAN UNDID user message naming the reverted paths
@@ -399,7 +402,7 @@ reverts and the partial summary, the deletion-only refusal, journal
 replay on --continue, the pop record's worklog correction, /new
 clearing, the compaction re-log, and the TUI thoughts-pane capture).
 
-Shipped (2026-12-17) as a direct maintainer edit from
+Shipped as a direct maintainer edit from
 add-working-round-progress.md: every working indicator now names the
 round in flight — the tty heartbeat and the TUI border alike gained
 `, round 3/128, wrapup 3/16` beside the elapsed seconds
@@ -426,7 +429,7 @@ carried segment (round 1 between single-round turns, round 11
 mid-turn in a 12-round tool turn), and the doc pair
 (doc/config.md format paragraph, doc/endpoint.md reconnect example).
 
-Shipped (2026-12-17) from surface-read-truncation.md (the read
+Shipped from surface-read-truncation.md (the read
 window now tells the truth about itself): tool_read_file captures
 whole numbered lines only — a line that will not fit the 64 KiB
 output window is skipped but still counted, the scan runs to the
@@ -447,7 +450,7 @@ whole line with N under the total, and a 65534-byte single line
 asserting the overflow form — with both existing status pins (the
 plain 3-line reply and the lines 2-3 of 5 offset window) unchanged.
 
-Shipped (2026-12-18) from slim-ai-core.md (ai.c 2,986 -> 1,592
+Shipped from slim-ai-core.md (ai.c 2,986 -> 1,592
 lines, verbatim moves, zero behavior change): the /export writer,
 the whole tool-handler family, and the request cluster now live in
 export.c, dispatch.c, and request.c (each with module-private
@@ -470,7 +473,7 @@ commands.c extraction or a build_request split is a follow-up
 brief. Full suite green end to end; musl publish clean with
 dispatch.o and request.o linked.
 
-Shipped (2026-12-18) from add-compaction-treadmill-notice.md: the
+Shipped from add-compaction-treadmill-notice.md: the
 compaction treadmill now announces itself rounds before it kills a
 run. Detection keys on recurrence, not the fold counter — a second
 automatic window loss (a fold that succeeded or a plain drop,
@@ -504,7 +507,7 @@ not rescue its own session because the running binary predates it.
 
 ## Tier 2 — bigger bets
 
-Shipped (2026-11-23), all three, in the proposed build order:
+Shipped, all three, in the proposed build order:
 
 - add-background-jobs.md (done) — `start_job` / `job_status` /
   `stop_job`: approved, landlocked commands that run while the

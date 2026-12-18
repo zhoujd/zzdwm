@@ -1,6 +1,6 @@
 # Slim the ai core, round two
 
-Status: done (2026-12-18). ai.c 2,986 -> 1,592 lines across four
+Status: done. ai.c 2,986 -> 1,592 lines across four
 phases: export.c and dispatch.c and request.c carry the /export
 writer, the tool-handler family, and the request cluster; ai_main
 split in place into two startup stages, one turn engine, and
@@ -25,20 +25,20 @@ construct at each phase.
 
 REFACTOR.md's ten phases landed ai.c at 1,766 lines against a
 definition of done — ai.c under ~1,500 lines, no function over ~150 —
-and its closing note named where growth would return. It has: as of
-2026-12-17 ai.c is 2,986 lines and both caps are broken again.
+and its closing note named where growth would return. It has: ai.c
+is 2,986 lines and both caps are broken again.
 
-- ai_main: ai.c lines 2391-2986, 596 lines.
-- build_request: ai.c lines 471-745, 276 lines, heading the request
-  cluster — add_skills_message (ai.c lines 125-179), add_workspace_message
-  and add_memory_message (ai.c lines 279-314).
+- ai_main (ai.c).
+- build_request (ai.c), heading the request
+  cluster — add_skills_message (ai.c), add_workspace_message
+  and add_memory_message (ai.c).
 - The tool-handler family — read_log_tail, append_bounded_output, the
   capture buffer, every handle_* function, print_patch_text,
-  drain_task_slots, note_command_reads, process_tool_calls (ai.c
-  lines 785-1744, about 960 lines) — accreted back one handler at a
-  time as jobs, tasks, memory, lisp, and ask_user landed.
+  drain_task_slots, note_command_reads, process_tool_calls (ai.c) —
+  accreted back one handler at a time as jobs, tasks, memory, lisp,
+  and ask_user landed.
 - The /export writer — export_copy_capped, export_tool_result,
-  export_conversation (ai.c lines 1986-2188) — landed whole inside
+  export_conversation (ai.c) — landed whole inside
   ai.c.
 
 ## Goals
@@ -66,8 +66,8 @@ and its closing note named where growth would return. It has: as of
 ## Non-goals
 
 - No feature work, no behavior widenings, no prompt or doc rewording.
-- handle_skill_command and handle_file_command (ai.c lines 123-220
-  after the phase-3 move)
+- handle_skill_command and handle_file_command (ai.c, after the
+  phase-3 move)
   are command-loop handlers: they stay in ai.c unless a phase gives
   them a natural home; forcing them out is not a goal.
 - The REPL loop stays recognizable when phase 4 ends: it splits into
@@ -102,20 +102,20 @@ chosen under the no-extern constraint:
   at the dispatch entry, or register them at setup.
 
 Phase 3 — request.c. Move build_request with its context-pin helpers
-verbatim. Current lines after the phase-2 move: build_request
-(ai.c lines 468-742, 275 lines), add_skills_message (ai.c lines
-122-175), add_workspace_message (ai.c lines 276-292), and
-add_memory_message (ai.c lines 294-310). Seams, verified against the
+verbatim. After the phase-2 move: build_request
+(ai.c), add_skills_message (ai.c),
+add_workspace_message (ai.c), and
+add_memory_message (ai.c). Seams, verified against the
 tree: build_request reads five run-config statics — model,
 thinking_effort, streaming_enabled, subagent_depth, ask_user_enabled —
 and add_workspace_message reads workspace_root/current_directory
-(request.c:110); all of them settle in configure_environment and
+(request.c); all of them settle in configure_environment and
 enter_workspace before setup_runtime, so one request_configure call
 there (mirroring dispatch_configure) plus a live
 request_set_ask_enabled at the /ask toggle (mirroring
 dispatch_set_ask_enabled at setup_terminal and the toggle site)
 covers every read. The three helpers have a second caller that stays
-in ai.c — conversation_reset (ai.c lines 222-249) — so request.h
+in ai.c — conversation_reset (ai.c) — so request.h
 exposes them all (the export.h precedent), not just the builder.
 transport_set_request_builder keeps registering the moved builder.
 Landed with one extra seam the audit missed and the suite caught:
@@ -124,9 +124,9 @@ request_set_model mirrors the swap at the command site.
 
 Phase 4 — ai_main, in place. Decompose ai_main into
 flag-group setup helpers and per-region helpers, each under ~150
-lines, the loop's flow unchanged. Current lines after the phase-3
-move: ai_main (ai.c lines 866-1465, ~600 lines). process_response
-(ai.c lines 480-621, 142 lines) and configure_environment stay as
+lines, the loop's flow unchanged. After the phase-3
+move: ai_main (ai.c). process_response
+(ai.c) and configure_environment stay as
 they are unless a helper extraction falls out naturally.
 
 ## Bookkeeping

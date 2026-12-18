@@ -167,7 +167,7 @@ clean:
 # Explicit enumeration, never discovery: each feature file runs as its
 # own unittest program, and test_ai.py stays out of "test" (it is the
 # supervisor-owned e2e target below).
-test: test-lint $(TARGET) test-execpath
+test: $(TARGET) test-execpath
 	python3 test/python/test_agent.py
 	python3 test/python/test_session.py
 	python3 test/python/test_tools.py
@@ -193,4 +193,4 @@ test-ai: $(TARGET)
 
 FORCE:
 
-.PHONY: all clean release test test-lint test-execpath test-ai install FORCE
+.PHONY: all clean release test test-execpath test-ai install FORCE

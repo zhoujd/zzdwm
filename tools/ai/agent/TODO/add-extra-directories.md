@@ -1,6 +1,6 @@
 # Extra directories and the settings.json config
 
-Status: open (proposed 2026-12-18; drafted from the repo-root doc/AI.md
+Status: open (drafted from the repo-root doc/AI.md
 section "To add access to extra directories outside the workspace",
 which specifies the feature ahead of the implementation, and the
 maintainer's decision to move ~/.ai/config to ~/.ai/settings.json).
@@ -8,22 +8,22 @@ maintainer's decision to move ~/.ai/config to ~/.ai/settings.json).
 Goal:
 
 - The workspace scope under -C is closed by four layers, all keyed on
-  one root: the file-tools confine (tool_confine_path, tool.c:58,
-  called from every tool_* with the scope root dispatch.c:951 passes
+  one root: the file-tools confine (tool_confine_path, tool.c,
+  called from every tool_* with the scope root dispatch.c passes
   the handlers), the lexical command filter (contains_outside_path,
-  run.c:1084, enforced by run_validate_workspace_command at
-  run.c:1142), Landlock (landlock_apply, landlock.c:99, applied at
-  run.c:146 and jobs.c:517), and the CLI/config surface that feeds
+  run.c, enforced by run_validate_workspace_command at
+  run.c), Landlock (landlock_apply, landlock.c, applied at
+  run.c and jobs.c), and the CLI/config surface that feeds
   them. Nothing outside the workspace root — except the single
-  read-only memory-directory exemption for read_file (tool.c:123-133)
-  and Landlock's /tmp scratch rights (landlock.c:153) — is reachable
+  read-only memory-directory exemption for read_file (tool.c)
+  and Landlock's /tmp scratch rights (landlock.c) — is reachable
   by the model.
 - The /tmp story shows why that closedness needs an operator-granted
   valve. The system prompt directs the model to "Put scratch files,
   test binaries, and logs in /tmp (never in the workspace)"
-  (prompt.c:54) — but under -C the model cannot name a /tmp path at
+  (prompt.c) — but under -C the model cannot name a /tmp path at
   all: file tools refuse it ("resolves outside the workspace scope",
-  tool.c:134), and the lexical filter blocks any absolute path token
+  tool.c), and the lexical filter blocks any absolute path token
   outside the root (a command like `echo x > /tmp/scratch` never
   runs). Landlock's /tmp grant only serves implicitly created
   temporaries — mktemp without an argument, compiler temporaries —
@@ -33,10 +33,10 @@ Goal:
 - The repo-root doc/AI.md already sketches the feature — a settings
   file with a permissions.additionalDirectories list, plus a repeatable
   --add-dir flag. The config today is ~/.ai/config, KEY=VALUE lines
-  whose keys are exactly the environment names (config.c:1-8, the key
-  config.c:30-33, sixteen-key and 512-value caps, unknown key a hard
+  whose keys are exactly the environment names (config.c, the key
+  config.c, sixteen-key and 512-value caps, unknown key a hard
   error), read as the third of four precedence layers — command line,
-  environment, file, built-in defaults (doc/config.md:5-7), scaffolded
+  environment, file, built-in defaults (doc/config.md), scaffolded
   by --init-config with every key commented out. The settings file
   moves to ~/.ai/settings.json in the JSON shape doc/AI.md sketches;
   cJSON is already vendored (cJSON.c), so no new parser dependency.
@@ -46,13 +46,13 @@ Proposal:
 - Roots carry a mode: read-write or read-only. Two are built in by
   default, both chosen because they align layers that already
   disagree: /tmp is a read-write scratch root (Landlock already
-  grants terminal children exactly that, landlock.c:153 — read-write,
+  grants terminal children exactly that, landlock.c — read-write,
   make/remove, no exec — and the system prompt already directs
-  scratch there, prompt.c:54, so the file tools and the lexical filter
+  scratch there, prompt.c, so the file tools and the lexical filter
   stop being the two dissenting layers; /tmp staying non-exec keeps
   planted binaries unrunnable), and ~/.ai/projects is a read-only root
   (it generalizes today's single read-only memory-dir exemption,
-  tool.c:123-133, to the whole projects tree — transcripts and
+  tool.c, to the whole projects tree — transcripts and
   memories readable — and retires the special case). ~/.ai itself
   stays out: config holds the endpoint URL and is better left beyond
   read_file's reach.
@@ -74,17 +74,17 @@ Proposal:
   scaffold shape (live defaults, empty permissions, or a minimal
   skeleton) is the run's call, pinned with a test.
 - `--add-dir <path>`, repeatable (cli.c, the parse_*_flag pattern at
-  cli.c:467-475), grants read-write and appends to the settings list.
+  cli.c), grants read-write and appends to the settings list.
   Each path is realpath'd at startup exactly the way -C is — against
   the launch directory, before the workspace chdir (enter_workspace
-  ai.c:686-691 realpaths then chdirs), so a relative --add-dir like
+  ai.c realpaths then chdirs), so a relative --add-dir like
   ../shared-lib means the sibling of the launch shell's directory,
   not the sibling of the workspace. An unresolvable path is a
   startup error, not a silent skip. Extra directories only mean
   something under -C: without a workspace scope nothing is confined,
   so the flag is accepted and inert there.
 - The roots ride as registered module state, not new externs — the
-  request_configure precedent (request.c:28-42) is the shape. One
+  request_configure precedent (request.c) is the shape. One
   registration point after enter_workspace settles the realpaths; the
   confine, the lexical filter, and Landlock all read the registered
   list. Which module owns the list (tool.c, run.c, or a small shared
@@ -92,9 +92,9 @@ Proposal:
   externs.
 - tool_confine_path gains multi-root acceptance with the mode
   enforced at the call sites that differ by operation: read paths —
-  read_file (tool.c:123) and list_dir (tool.c:212) — accept every
-  root, write paths — the search_replace hunk parser (tool.c:976) and
-  tool_patch_confined behind dispatch.c:281-302 — accept read-write
+  read_file (tool.c) and list_dir (tool.c) — accept every
+  root, write paths — the search_replace hunk parser (tool.c) and
+  tool_patch_confined behind dispatch.c — accept read-write
   roots only. Workspace root first, then extras, memory exemption
   retired. The refusal error names every granted root with its mode
   so the model can see what it has — the message is the only
@@ -121,10 +121,10 @@ Proposal:
   read-only root is read-only at the file-tools layer and unchanged
   in landlock. jobs.c needs no change: it calls landlock_apply with
   its confine root, and the list rides inside.
-- The block message (run.c:1144) lists the granted roots the same way
-  the refusal error does. The startup banner (ai.c:777) prints the
+- The block message (run.c) lists the granted roots the same way
+  the refusal error does. The startup banner (ai.c) prints the
   extra roots with their modes so the grants are visible, matching
-  the Workspace line's style. prompt.c:54 needs no reword once /tmp
+  the Workspace line's style. prompt.c needs no reword once /tmp
   is a default root — the bullet becomes honest as written.
   doc/config.md is rewritten for the settings.json layer and the
   permissions section; doc/workspace.md documents the defaults and
@@ -139,7 +139,7 @@ Residuals, deliberately left:
   they land with their own validation pass.
 - The lexical filter's `~` blind spot is documented, not fixed:
   contains_outside_path inspects only `/`-absolute and `..` tokens
-  (run.c:1093-1096), so a `~/.ai/...` token passes unchecked and the
+  (run.c), so a `~/.ai/...` token passes unchecked and the
   shell expands it — under --full-access (no landlock) that is how
   $HOME is reachable today, an accident the named-root grants replace
   with an honest path. Whether ~-prefixed tokens join the check is a
@@ -148,7 +148,7 @@ Residuals, deliberately left:
   /tmp/ai-jobs-$USER); recorded, not taken.
 - Execution and device rights stay default-conservative: the
   built-in /tmp root keeps its scratch set (no exec, no device nodes —
-  the reasoning at landlock.c:131-133 stands), while an
+  the reasoning at landlock.c stands), while an
   operator-granted root gets workspace-level rights including
   execution, exactly "matching workspace root permissions" as
   doc/AI.md now states — the /opt/shared shared-library use case
@@ -188,11 +188,9 @@ Implementation sketch:
 
 Bookkeeping:
 
-- This change is additive in every file it touches: inserts shift
-  citations below the insertion point by the insert count.
-  lint_pins.py only fails past-EOF cites, but honest anchors track
-  the construct: re-point citing TODO docs in the same change,
-  old→new shift = inserted-line count.
+- This change is additive in every file it touches; TODO citations
+  name file + symbol (never file:line), so insertions cannot stale
+  them.
 - The maintainer commits and publishes: do not commit, tag, or push,
   and do not run build.sh. Leave every change in the working tree.
   Set the brief's Status line to done with a summary when the suite

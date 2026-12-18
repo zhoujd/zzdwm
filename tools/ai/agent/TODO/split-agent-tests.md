@@ -1,6 +1,6 @@
 # Split the agent test suite into test/python/
 
-Status: done — the split landed 2026-12-14 with every invariant
+Status: done — the split landed with every invariant
 holding: 364 agent tests across the seven feature files (agent 108,
 session 42, tools 95, jobs 25, steering 29, tui 53, memory 12), lisp
 36, ai 4, execpath 18; lint 173 anchors, 119 message pins, 2
@@ -17,7 +17,7 @@ degraded through 31 compactions to an empty response and a timeout
 killed its resume; the maintainer took over and finished the
 touchpoints — lint_pins repaths, Makefile enumeration, citation
 repaths (add-pin-lint.md's ledger pin re-anchored to
-test_session.py:277), scratch-file cleanup — by hand.
+test_session.py), scratch-file cleanup — by hand.
 
 ## Goal
 

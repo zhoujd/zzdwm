@@ -1,6 +1,6 @@
 # Add Named Sessions (-S)
 
-Status: done (2026-11-27)
+Status: done
 
 Goal:
 

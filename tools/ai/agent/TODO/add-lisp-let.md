@@ -1,6 +1,6 @@
 # Add let and let* to tinylisp
 
-Status: done (2026-12-10) — shipped as proposed, with one deviation: `let`
+Status: done — shipped as proposed, with one deviation: `let`
 and `let*` are special forms in tinylisp.c's evaluator (bindLet), not
 compiler macros. The old prelude shipped a shadowing `let` macro that
 bypassed bindLet's validation on the compiled/defun path, so that macro
@@ -42,17 +42,17 @@ Goal:
   reaches the global; shadowing ends with the body. That distinction is
   the point — a handler's temporaries stop being session state.
 - The environment is already an assoc chain (evalSetq walks it,
-  tinylisp.c:1298); a let frame is a list of `(symbol . value)` pairs
+  tinylisp.c); a let frame is a list of `(symbol . value)` pairs
   consed onto the front, so evalExpr's lookup finds the frame before
   the globals.
 - Shared embedder: tinylisp.c is compiled by MicroEMACS too; both
   forms are pure language with no host surface, so both embedders get
-  them. The special-form table (tinylisp.c:1237-1246) and its
+  them. The special-form table (tinylisp.c) and its
   PRIMITIVE_* enum gain two entries each, evalExpr gains two arms.
 
 Implementation sketch:
 
-- Special-form entry beside `progn` (tinylisp.c:1240): min 2 args
+- Special-form entry beside `progn` (tinylisp.c): min 2 args
   (the binding list, one body form), unbounded max (trailing body is
   an implicit progn).
 - evalLet: walk the binding list — each entry a two-element list,
@@ -60,7 +60,7 @@ Implementation sketch:
   environment, cons the pair onto the frame (so bindings are all
   initialized against the env let was called in, not each other), then
   evaluate the body as a progn in the extended environment,
-  tail-calling the last form the way evalProgn does (tinylisp.c:1289).
+  tail-calling the last form the way evalProgn does (tinylisp.c).
 - evalLetStar: the same walk, but each value evaluates against the
   frame built so far — the single pass, and the simpler of the two:
   no pre-built frame, just cons-as-you-go, one environment handed to

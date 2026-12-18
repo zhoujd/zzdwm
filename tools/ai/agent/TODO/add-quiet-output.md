@@ -1,6 +1,6 @@
 # Add Quiet Output
 
-Status: done (2026-12-02); revised same day — the fold hides the output
+Status: done; revised same day — the fold hides the output
 entirely and works in the TUI too.
 
 Goal:
