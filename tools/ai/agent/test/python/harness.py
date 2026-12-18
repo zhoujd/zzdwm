@@ -450,6 +450,12 @@ class AgentHarness(unittest.TestCase):
             command.extend(["-f", source])
         if exec_prompt is not None:
             command.extend(["-exec", exec_prompt])
+        # A fresh session for every run: a piped child that inherits the
+        # runner's controlling terminal would park a one-shot approval or
+        # ask_user prompt on /dev/tty — blocking on the human's live
+        # terminal, leaking the prompt into captured stdout on an idle
+        # one. Without a controlling terminal, /dev/tty fails to open and
+        # the refusal path the tests assert fires instead.
         return subprocess.run(
             command,
             input=stdin,
@@ -459,6 +465,7 @@ class AgentHarness(unittest.TestCase):
             cwd=cwd,
             timeout=timeout,
             check=True,
+            start_new_session=True,
         ), endpoint
 
     def run_agent_raw(self, responses, args, cwd=None, input=b""):
@@ -486,6 +493,8 @@ class AgentHarness(unittest.TestCase):
             cwd=cwd,
             timeout=10,
             check=True,
+            # No inherited controlling terminal; see run_agent.
+            start_new_session=True,
         ), endpoint
 
     def make_workspace(self, entries, base=None):
@@ -535,6 +544,8 @@ class AgentHarness(unittest.TestCase):
             text=True,
             env=settings,
             cwd=scratch.name,
+            # No inherited controlling terminal; see run_agent.
+            start_new_session=True,
         )
         register_reap_cleanup(self, process)
         process.stdin.write("diagnose\n\n")
@@ -562,6 +573,8 @@ class AgentHarness(unittest.TestCase):
             text=True,
             env=env,
             timeout=10,
+            # No inherited controlling terminal; see run_agent.
+            start_new_session=True,
         )
 
     def make_job_log_dirs(self, home):
@@ -649,9 +662,9 @@ class AgentHarness(unittest.TestCase):
     def run_session_verb(self, args, workspace):
         # --list and --prune settle before the endpoint or the TUI is
         # ever touched, so a bare PATH environment is enough besides the
-        # HOME the store derives from. stdin is pinned to /dev/null so a
-        # stray confirmation prompt can never camp on whatever terminal
-        # this suite runs under.
+        # HOME the store derives from. stdin is pinned to /dev/null and
+        # the run takes a fresh session, so a stray confirmation prompt
+        # can never camp on whatever terminal this suite runs under.
         return subprocess.run(
             [EXECUTABLE, "-C", workspace, *args],
             capture_output=True,
@@ -659,6 +672,7 @@ class AgentHarness(unittest.TestCase):
             stdin=subprocess.DEVNULL,
             env={"PATH": os.environ["PATH"], "HOME": self.scratch_home()},
             timeout=10,
+            start_new_session=True,
         )
 
     def make_session_workspace(self, sessions):
