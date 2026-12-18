@@ -13,8 +13,10 @@ saving over a name already held always works. A save lands through a
 temporary file renamed into place, so a failure leaves the previous memory
 intact, and a delete drops the file and rewrites the index. The store lives
 under `$HOME/.ai/projects/` in a per-directory slot — the working path with
-`/` replaced by `-` — so each project's facts stay separate, and
-`read_file` may read it even though it sits outside the workspace. Every
+`/` replaced by `-` — so each project's facts stay separate, and the whole
+projects tree is a built-in read-only root (doc/workspace.md):
+`read_file` reaches it because it is granted, not through a special
+case, and `search_replace` writes there are refused. Every
 run pins the index into the conversation as a system message, so memories
 ride along through context resets and `--continue` without the model
 re-reading the store, and `/memory` prints the same listing for the human.

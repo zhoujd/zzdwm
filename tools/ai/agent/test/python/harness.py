@@ -488,8 +488,11 @@ class AgentHarness(unittest.TestCase):
             check=True,
         ), endpoint
 
-    def make_workspace(self, entries):
-        workspace = tempfile.mkdtemp()
+    def make_workspace(self, entries, base=None):
+        # base parks the workspace outside /tmp when a test needs its
+        # escapes to stay outside the granted roots: /tmp is a read-write
+        # root now, and every default tempdir sits inside it.
+        workspace = tempfile.mkdtemp(dir=base)
         self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
         for name, content in entries.items():
             path = os.path.join(workspace, name)
@@ -609,6 +612,21 @@ class AgentHarness(unittest.TestCase):
         if text is not None:
             os.makedirs(os.path.join(home, ".ai"))
             path = os.path.join(home, ".ai", "config")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.chmod(path, mode)
+        return home
+
+    def make_settings_home(self, text=None, mode=0o600, base=None):
+        # The settings.json writer: same shape as make_home but the file
+        # the config module now reads first. base parks the home outside
+        # /tmp when a test needs ~/.ai/projects to stay outside the
+        # read-write /tmp root.
+        home = tempfile.mkdtemp(dir=base)
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        if text is not None:
+            os.makedirs(os.path.join(home, ".ai"))
+            path = os.path.join(home, ".ai", "settings.json")
             with open(path, "w", encoding="utf-8") as handle:
                 handle.write(text)
             os.chmod(path, mode)

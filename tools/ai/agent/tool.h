@@ -125,10 +125,11 @@ typedef struct
   int invertible;
 } JournalEntry;
 
-/* Every path is confined to `root`: it must resolve inside it, symlinks
-   followed, regardless of --full-access. Reads and listings need no
-   approval; search_replace edits stay behind the human approval boundary
-   in the dispatcher. */
+/* Every path is confined to `root` or to one of the registered extra
+   roots (roots.h): it must resolve inside one of them, symlinks
+   followed, regardless of --full-access. Reads and listings accept
+   every root; search_replace edits stay behind the human approval
+   boundary in the dispatcher and accept the read-write roots only. */
 int tool_read_file (const char *root, const char *path, long offset, long limit, ToolResult *result);
 int tool_list_dir (const char *root, const char *path, ToolResult *result);
 int tool_apply_patch (const char *root, const char *patch, ToolResult *result);
@@ -161,8 +162,13 @@ void tool_undo_restore_pop (const char *touched, size_t hunks, const char *first
 void tool_undo_relog (void);
 void tool_undo_clear (void);
 
-/* Path containment used by the tools and by patch pre-flight checks. */
+/* Path containment used by the tools and by patch pre-flight checks.
+   tool_confine_path accepts every registered root; the writable form
+   accepts the read-write roots only, and is what the write paths —
+   the search_replace hunk parser, the undo unlinks, the patch
+   pre-flight — call. */
 int tool_confine_path (const char *root, const char *path, char *resolved, size_t capacity);
+int tool_confine_writable_path (const char *root, const char *path, char *resolved, size_t capacity);
 
 /* Return 0 when every path named by the patch stays inside root; on -1
    `offender` holds the first escaping path. */

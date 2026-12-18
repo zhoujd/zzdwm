@@ -27,6 +27,7 @@
 #include "jobs.h"
 #include "prompt.h"
 #include "run.h"
+#include "roots.h"
 #include "session.h"
 #include "export.h"
 #include "steering.h"
@@ -688,6 +689,12 @@ enter_workspace (void)
       fprintf (stderr, "error: cannot resolve workspace directory: %s\n", strerror (errno));
       return -1;
     }
+  /* The extra roots register after the -C realpath settles but before
+     the chdir, so a relative --add-dir resolves against the launch
+     directory exactly the way -C does. Unresolvable grants are startup
+     errors, not silent drops. */
+  if (roots_register (cli_workspace_directory () != NULL) < 0)
+    return -1;
   if (cli_workspace_directory () != NULL && chdir (workspace_root) < 0)
     {
       fprintf (stderr, "error: cannot enter %s: %s\n", cli_workspace_directory (), strerror (errno));
@@ -776,6 +783,18 @@ print_startup_banner (void)
   }
   print_formatted ("Workspace: %s (%s)\n", cli_workspace_directory () != NULL ? workspace_root : current_directory,
                    cli_workspace_directory () != NULL ? "scoped" : "unrestricted");
+  {
+    char extras[1024];
+
+    roots_render (extras, sizeof (extras));
+    /* Only when an operator grant widened the built-in pair: the TUI
+       thoughts pane shows just this banner's tail, so an unconditional
+       row would scroll the model/timeout line out of view for every
+       run. The --quiet line below follows the same rule, and the
+       built-ins stay documented in doc/workspace.md. */
+    if (extras[0] != 0 && roots_operator_granted ())
+      print_formatted ("Extra directories: %s\n", extras);
+  }
   if (cli_workspace_directory () != NULL && !full_access)
     {
       if (!landlock_enabled)

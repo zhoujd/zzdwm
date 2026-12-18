@@ -18,6 +18,7 @@
 #include "cli.h"
 #include "def.h"
 #include "landlock.h"
+#include "roots.h"
 #include "run.h"
 #include "session.h"
 #include <string.h>
@@ -1080,6 +1081,40 @@ normalize_scoped_path (const char *path, char *resolved, size_t capacity)
   return 0;
 }
 
+/* Nonzero when `resolved` names `root` itself or something under it;
+   the same containment rule the file-tools confine applies, so a
+   token inside any granted root passes the filter exactly as a
+   workspace-relative one does. */
+static int
+resolved_inside (const char *root, const char *resolved)
+{
+  size_t length = strlen (root);
+
+  if (length == 1 && root[0] == '/')
+    return 1;
+  if (strncmp (resolved, root, length) != 0)
+    return 0;
+  return resolved[length] == 0 || resolved[length] == '/';
+}
+
+static int
+resolved_inside_any_root (const char *resolved)
+{
+  int index;
+
+  for (index = 0; index < roots_count (); index++)
+    if (resolved_inside (roots_path (index), resolved))
+      return 1;
+  return 0;
+}
+
+/* The lexical workspace filter: every `/`-absolute token must resolve
+   inside the workspace root or one of the registered extra roots, and
+   a `..` token must not escape them. The filter is operation-blind by
+   design — it cannot tell `cat` from a redirect — so it grants
+   read-write roots wholesale and leaves the mode split to the
+   file-tools confine; Landlock bounds what an executed tree actually
+   does. */
 static int
 contains_outside_path (const char *command)
 {
@@ -1107,8 +1142,7 @@ contains_outside_path (const char *command)
               memcpy (candidate, start, length);
               candidate[length] = 0;
               if (normalize_scoped_path (candidate, resolved, sizeof (resolved)) == 0
-                  && (strncmp (resolved, workspace_root, strlen (workspace_root)) != 0
-                      || (resolved[strlen (workspace_root)] != 0 && resolved[strlen (workspace_root)] != '/')))
+                  && !resolved_inside (workspace_root, resolved) && !resolved_inside_any_root (resolved))
                 return 1;
             }
           else if (length >= 2 && strncmp (start, "..", 2) == 0)
@@ -1118,8 +1152,7 @@ contains_outside_path (const char *command)
                 return 1;
               if (realpath (candidate, resolved) != NULL)
                 {
-                  if (strncmp (resolved, workspace_root, strlen (workspace_root)) != 0
-                      || (resolved[strlen (workspace_root)] != 0 && resolved[strlen (workspace_root)] != '/'))
+                  if (!resolved_inside (workspace_root, resolved) && !resolved_inside_any_root (resolved))
                     return 1;
                 }
               else
@@ -1139,9 +1172,12 @@ contains_outside_path (const char *command)
 int
 run_validate_workspace_command (const char *command)
 {
+  char granted[1024];
+
   if (workspace_directory == NULL || !contains_outside_path (command))
     return 0;
-  print_formatted ("Command blocked: it references a path outside the workspace scope %s.\n", workspace_root);
+  roots_render_granted (granted, sizeof (granted), workspace_root);
+  print_formatted ("Command blocked: it references a path outside the workspace scope; %s.\n", granted);
   return -1;
 }
 

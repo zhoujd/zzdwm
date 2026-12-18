@@ -47,6 +47,7 @@ usage (FILE *stream)
                    "\n"
                    "Options:\n"
                    "-C, --cwd <dir>      set the workspace directory\n"
+                   "--add-dir <dir>      grant read-write access to a directory outside -C (up to 8)\n"
                    "--full-access        run commands without approval\n"
                    "--no-shell           file tools and task_state only; no terminal or job tools\n"
                    "--no-vcs             git commit, git tag, and git push fail; history stays with the operator\n"
@@ -63,7 +64,7 @@ usage (FILE *stream)
                    "-t, --timeout <sec>  per-command timeout; 0 is unlimited\n"
                    "--think <level>      override AI_THINKING for this run (off, low, high, or max)\n"
                    "-e, -exec <prompt>   run one non-empty one-shot prompt\n"
-                   "--init-config        write a commented ~/.ai/config template and exit\n"
+                   "--init-config        write a ~/.ai/settings.json template and exit\n"
                    "--clean              remove stored job logs and exit\n"
                    "--list               list saved sessions, newest first, and exit\n"
                    "--prune <days>       remove saved sessions older than <days> (e.g. 30d) and exit\n"
@@ -386,6 +387,35 @@ parse_load_flag (int argc, char **argv, int *index)
   return 0;
 }
 
+/* The --add-dir extra-directory grants, in command-line order; each
+   grants one directory read-write outside the -C workspace. The
+   paths point into argv, which outlives parsing; roots_register
+   realpaths them against the launch directory. */
+static const char *add_dir_files[MAX_ADD_DIRECTORIES];
+static int add_dir_file_count;
+
+static int
+parse_add_dir_flag (int argc, char **argv, int *index)
+{
+  if (++*index >= argc || argv[*index][0] == 0)
+    {
+      fprintf (stderr, "error: --add-dir requires a directory\n");
+      return -1;
+    }
+  if (add_dir_file_count == MAX_ADD_DIRECTORIES)
+    {
+      fprintf (stderr, "error: at most %d extra directories may be granted\n", MAX_ADD_DIRECTORIES);
+      return -1;
+    }
+  if (strlen (argv[*index]) >= MAX_PATH)
+    {
+      fprintf (stderr, "error: --add-dir path must be shorter than %d bytes\n", MAX_PATH);
+      return -1;
+    }
+  add_dir_files[add_dir_file_count++] = argv[*index];
+  return 0;
+}
+
 /* -e takes the one-shot prompt; a duplicate is a usage error. */
 static int
 parse_exec_flag (int argc, char **argv, int *index)
@@ -467,6 +497,11 @@ cli_parse_arguments (int argc, char **argv)
       else if (strcmp (argv[index], "-C") == 0 || strcmp (argv[index], "--cwd") == 0)
         {
           if (parse_cwd_flag (argc, argv, &index) < 0)
+            return -1;
+        }
+      else if (strcmp (argv[index], "--add-dir") == 0)
+        {
+          if (parse_add_dir_flag (argc, argv, &index) < 0)
             return -1;
         }
       else if (strcmp (argv[index], "-f") == 0)
@@ -637,4 +672,18 @@ const char *
 cli_load_path (int index)
 {
   return index >= 0 && index < load_file_count ? load_files[index] : NULL;
+}
+
+/* The --add-dir grants in command-line order; NULL past the count.
+   They ride only under -C, where roots_register reads them. */
+int
+cli_add_dir_count (void)
+{
+  return add_dir_file_count;
+}
+
+const char *
+cli_add_dir_path (int index)
+{
+  return index >= 0 && index < add_dir_file_count ? add_dir_files[index] : NULL;
 }

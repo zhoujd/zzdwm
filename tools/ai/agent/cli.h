@@ -30,7 +30,10 @@ int cli_parse_arguments (int argc, char **argv);
    workspace_directory is the -C directory before resolution; the
    session helpers below are unset until parsing finished. The -l/--load
    Lisp startup files keep command-line order; cli_load_path returns
-   NULL past cli_load_count. */
+   NULL past cli_load_count. The --add-dir grants keep the same
+   command-line order; cli_add_dir_path returns NULL past
+   cli_add_dir_count. The grants mean something only under -C, and
+   parsing accepts them either way. */
 const char *cli_workspace_directory (void);
 const char *cli_model_override (void);
 const char *cli_think_override (void);
@@ -54,5 +57,9 @@ int cli_session_verb (void);
 long cli_session_prune_days (void);
 int cli_load_count (void);
 const char *cli_load_path (int index);
+
+/* The --add-dir extra-directory grants, in command-line order. */
+int cli_add_dir_count (void);
+const char *cli_add_dir_path (int index);
 
 #endif

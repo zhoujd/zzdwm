@@ -15,6 +15,7 @@
 #include "lisp.h"
 #include "memory.h"
 #include "msg.h"
+#include "roots.h"
 #include "run.h"
 #include "session.h"
 #include "state.h"
@@ -281,12 +282,13 @@ handle_apply_patch (ToolCall *call, const char *scope_root, char *steer)
   if (tool_patch_confined (scope_root, call->patch, offender, sizeof (offender)) < 0)
     {
       char safe[PATH_MAX];
-      char message[PATH_MAX + 128];
+      char granted[1024];
+      char message[PATH_MAX + 1280];
 
       sanitize_data_text (safe, sizeof (safe), offender, strlen (offender));
-      print_formatted ("Patch blocked: %s resolves outside the workspace scope %s.\n", safe, scope_root);
-      snprintf (message, sizeof (message), "Error: %s resolves outside the workspace scope %s.",
-                safe, scope_root);
+      roots_render_granted (granted, sizeof (granted), scope_root);
+      print_formatted ("Patch blocked: %s resolves outside the workspace scope; %s.\n", safe, granted);
+      snprintf (message, sizeof (message), "Error: %s resolves outside the workspace scope; %s.", safe, granted);
       if (toolcall_append_result (call, message) < 0)
         return -1;
       return 0;
@@ -326,6 +328,22 @@ handle_apply_patch (ToolCall *call, const char *scope_root, char *steer)
   return 0;
 }
 
+/* The tool result a scope-blocked command reports: the granted roots
+   ride along, the same clause every other scope refusal carries,
+   because that clause is the only guidance which survives context
+   compaction. Returns 0, or -1 when the result cannot be appended. */
+static int
+append_scope_blocked_result (ToolCall *call, const char *scope_root)
+{
+  char granted[1024];
+  char message[1216];
+
+  roots_render_granted (granted, sizeof (granted), scope_root);
+  snprintf (message, sizeof (message),
+            "Error: command references a path outside the workspace scope; %s.", granted);
+  return toolcall_append_result (call, message) < 0 ? -1 : 0;
+}
+
 static int
 handle_start_job (ToolCall *call, const char *scope_root, char *steer)
 {
@@ -353,12 +371,7 @@ handle_start_job (ToolCall *call, const char *scope_root, char *steer)
       return 0;
     }
   if (run_validate_workspace_command (call->command) < 0)
-    {
-      if (toolcall_append_result (call, "Error: command references a path outside the workspace scope.")
-          < 0)
-        return -1;
-      return 0;
-    }
+    return append_scope_blocked_result (call, scope_root);
   if (steer[0] != 0)
     execute = 0;
   else if (full_access)
@@ -786,12 +799,7 @@ handle_terminal (ToolCall *call, const char *scope_root, char *steer)
       return 0;
     }
   if (run_validate_workspace_command (call->command) < 0)
-    {
-      if (toolcall_append_result (call, "Error: command references a path outside the workspace scope.")
-          < 0)
-        return -1;
-      return 0;
-    }
+    return append_scope_blocked_result (call, scope_root);
   if (steer[0] != 0)
     execute = 0;
   else if (full_access)

@@ -136,6 +136,11 @@ static int quiet_flag;
    ask_user tool and the /ask toggle, and this flag locks it off. */
 static int no_ask_flag;
 static const char *workspace_directory;
+/* --add-dir <dir>, forwarded verbatim in command-line order: the backend
+   realpaths each grant against the launch directory and refuses what
+   does not resolve, so the TUI only counts and bounds. */
+static const char *add_dir_paths[MAX_ADD_DIRECTORIES];
+static int add_dir_count;
 static const char *model_override;
 static const char *timeout_override;
 /* --think <level>, forwarded verbatim: the backend owns validation, so
@@ -278,6 +283,7 @@ usage (FILE *stream)
                    "\n"
                    "Options:\n"
                    "-C, --cwd <dir>      set the workspace directory\n"
+                   "--add-dir <dir>      grant read-write access to a directory outside -C (up to 8)\n"
                    "--full-access        run commands without approval\n"
                    "--quiet              fold AI command output (same as /quiet)\n"
                    "--no-ask             lock the ask_user tool off for this run\n"
@@ -289,7 +295,7 @@ usage (FILE *stream)
                    "-m, --model <name>   override AI_MODEL for this run\n"
                    "-t, --timeout <sec>  per-command timeout; 0 is unlimited\n"
                    "--think <level>      override AI_THINKING for this run (off, low, high, or max)\n"
-                   "--init-config        write a commented ~/.ai/config template and exit\n"
+                   "--init-config        write a ~/.ai/settings.json template and exit\n"
                    "--clean              remove stored job logs and exit\n"
                    "--list               list saved sessions, newest first, and exit\n"
                    "--prune <days>       remove saved sessions older than <days> (e.g. 30d) and exit\n"
@@ -453,6 +459,25 @@ parse_arguments (int argc, char **argv)
               return -1;
             }
           workspace_directory = argv[index];
+        }
+      else if (strcmp (argv[index], "--add-dir") == 0)
+        {
+          if (++index >= argc || argv[index][0] == 0)
+            {
+              fprintf (stderr, "error: --add-dir requires a directory\n");
+              return -1;
+            }
+          if (add_dir_count == MAX_ADD_DIRECTORIES)
+            {
+              fprintf (stderr, "error: at most %d extra directories may be granted\n", MAX_ADD_DIRECTORIES);
+              return -1;
+            }
+          if (strlen (argv[index]) >= MAX_PATH)
+            {
+              fprintf (stderr, "error: --add-dir path must be shorter than %d bytes\n", MAX_PATH);
+              return -1;
+            }
+          add_dir_paths[add_dir_count++] = argv[index];
         }
       else if (strcmp (argv[index], "-f") == 0)
         {
@@ -1563,7 +1588,7 @@ start_agent (const char *agent_path, int *agent_stdin, int *agent_stdout)
   if (child == 0)
     {
       int index;
-      char *arguments[19 + 2 * MAX_ATTACHMENTS + 2 * MAX_LISP_LOADS];
+      char *arguments[19 + 2 * MAX_ATTACHMENTS + 2 * MAX_LISP_LOADS + 2 * MAX_ADD_DIRECTORIES];
       int count = 0;
 
       dup2 (input_fds[0], STDIN_FILENO);
@@ -1579,6 +1604,11 @@ start_agent (const char *agent_path, int *agent_stdin, int *agent_stdout)
         {
           arguments[count++] = "-C";
           arguments[count++] = (char *)workspace_directory;
+        }
+      for (index = 0; index < add_dir_count; index++)
+        {
+          arguments[count++] = "--add-dir";
+          arguments[count++] = (char *)add_dir_paths[index];
         }
       if (full_access)
         arguments[count++] = "--full-access";

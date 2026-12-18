@@ -1,10 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* ~/.ai/config: user-level settings, KEY=VALUE lines whose keys are
-   exactly the environment names, so the file adds no new settings
-   surface. An unknown key is a hard error because a silently ignored
-   typo is a setting that quietly never applies. AI_SUBAGENT is an
-   internal parent-to-child marker and OPENAI_API_KEY an environment
-   fallback, so neither is accepted here. */
+/* ~/.ai/settings.json: user-level settings. The ten environment-name
+   keys keep their names and string semantics at the top level, so the
+   four-layer precedence carries over unchanged, and the permissions
+   object holds the additionalDirectories grants. An unknown key, an
+   unknown permissions member, or malformed JSON is a hard error
+   because a silently ignored typo is a setting that quietly never
+   applies. AI_SUBAGENT is an internal parent-to-child marker and
+   OPENAI_API_KEY an environment fallback, so neither is accepted
+   here. The legacy ~/.ai/config is still read when the new file is
+   absent, so nothing breaks on upgrade. */
 
 #define _GNU_SOURCE
 
@@ -18,10 +22,16 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include "cJSON.h"
 #include "config.h"
+#include "def.h"
 
 #define MAX_CONFIG_KEYS 16
 #define MAX_CONFIG_VALUE 512
+#define MAX_CONFIG_DIRECTORIES MAX_ADD_DIRECTORIES
+/* Every key and directory fits many times over; a larger file is a
+   mistake, not a configuration. */
+#define MAX_SETTINGS_FILE (32 * 1024)
 
 static const char *const config_keys[] = {
   "AI_API_URL",                  "AI_MODEL",
@@ -38,23 +48,33 @@ static struct
 } config_entries[MAX_CONFIG_KEYS];
 static int config_count;
 
-/* Every key commented out with its default: --init-config scaffolds
-   the file without changing any behavior. */
+/* The permissions.additionalDirectories grants, tilde-expanded at
+   parse; roots_register realpaths them against the launch directory. */
+static char config_directories[MAX_CONFIG_DIRECTORIES][MAX_CONFIG_VALUE];
+static int config_directory_count;
+
+/* Every key with its live default: --init-config scaffolds a file
+   whose values all equal the built-in defaults, so parsing the fresh
+   template changes no behavior. The empty-string values are the
+   neutral form of their unset keys — an empty AI_API_KEY sends no
+   Authorization header and an empty AI_THINKING leaves the depth to
+   the model. */
 static const char config_template[] =
-    "# ai user settings, one KEY=VALUE per line. The keys are the same\n"
-    "# names as the environment variables; the environment and command-line\n"
-    "# flags override this file, and lines starting with # are comments.\n"
-    "#\n"
-    "#AI_API_URL=http://127.0.0.1:8090/v1/chat/completions\n"
-    "#AI_MODEL=glm-5.3\n"
-    "#AI_API_KEY=\n"
-    "#AI_TIMEOUT_SECONDS=300\n"
-    "#AI_COMMAND_TIMEOUT_SECONDS=600\n"
-    "#AI_TOOL_ROUNDS=128\n"
-    "#AI_WRAPUP_ROUNDS=16\n"
-    "#AI_THINKING=\n"
-    "#AI_STREAM=1\n"
-    "#AI_LANDLOCK=1\n";
+    "{\n"
+    "  \"AI_API_URL\": \"" DEFAULT_ENDPOINT "\",\n"
+    "  \"AI_MODEL\": \"glm-5.3\",\n"
+    "  \"AI_API_KEY\": \"\",\n"
+    "  \"AI_TIMEOUT_SECONDS\": \"300\",\n"
+    "  \"AI_COMMAND_TIMEOUT_SECONDS\": \"600\",\n"
+    "  \"AI_TOOL_ROUNDS\": \"128\",\n"
+    "  \"AI_WRAPUP_ROUNDS\": \"16\",\n"
+    "  \"AI_THINKING\": \"\",\n"
+    "  \"AI_STREAM\": \"1\",\n"
+    "  \"AI_LANDLOCK\": \"1\",\n"
+    "  \"permissions\": {\n"
+    "    \"additionalDirectories\": []\n"
+    "  }\n"
+    "}\n";
 
 static void
 trim_spaces (char *text)
@@ -100,6 +120,18 @@ config_value (const char *key)
   return NULL;
 }
 
+int
+config_additional_directory_count (void)
+{
+  return config_directory_count;
+}
+
+const char *
+config_additional_directory (int index)
+{
+  return index >= 0 && index < config_directory_count ? config_directories[index] : NULL;
+}
+
 static int
 config_known (const char *key)
 {
@@ -134,21 +166,234 @@ config_store (const char *key, const char *value)
   return 0;
 }
 
-int
-config_load (void)
+/* ~ expansion against $HOME, as the additionalDirectories example
+   specifies: "~" alone is the home directory, "~/rest" joins it, and
+   any other spelling stays literal. */
+static int
+expand_tilde (const char *path, char *output, size_t capacity, const char *home)
 {
+  const char *rest = NULL;
+
+  if (path[0] == '~')
+    {
+      if (path[1] == 0)
+        rest = "";
+      else if (path[1] == '/')
+        rest = path + 1;
+    }
+  if (rest == NULL)
+    {
+      if (strlen (path) >= capacity)
+        return -1;
+      strcpy (output, path);
+      return 0;
+    }
+  if (home == NULL || home[0] == 0)
+    return -1;
+  if ((size_t)snprintf (output, capacity, "%s%s", home, rest) >= capacity)
+    return -1;
+  return 0;
+}
+
+/* One additionalDirectories entry: a string, tilde-expanded against
+   $HOME, stored for roots_register to resolve. */
+static int
+store_directory (const cJSON *item, const char *path, const char *home)
+{
+  char expanded[MAX_CONFIG_VALUE];
+
+  if (!cJSON_IsString (item))
+    {
+      fprintf (stderr, "error: every additionalDirectories entry in ~/.ai/settings.json must be a string\n");
+      return -1;
+    }
+  if (config_directory_count == MAX_CONFIG_DIRECTORIES)
+    {
+      fprintf (stderr, "error: too many additionalDirectories entries in ~/.ai/settings.json (at most %d)\n",
+               MAX_CONFIG_DIRECTORIES);
+      return -1;
+    }
+  if (expand_tilde (path, expanded, sizeof (expanded), home) < 0)
+    {
+      fprintf (stderr, "error: additionalDirectories entry %s in ~/.ai/settings.json is too long or names ~ without HOME\n",
+               path);
+      return -1;
+    }
+  strcpy (config_directories[config_directory_count], expanded);
+  config_directory_count++;
+  return 0;
+}
+
+/* The permissions object: every member must be known, so a typo in a
+   permission name is the same hard error a typo in a key is. */
+static int
+load_permissions (const cJSON *permissions, const char *home)
+{
+  const cJSON *member;
+
+  cJSON_ArrayForEach (member, permissions)
+    {
+      if (strcmp (member->string, "additionalDirectories") == 0)
+        {
+          const cJSON *entry;
+
+          if (!cJSON_IsArray (member))
+            {
+              fprintf (stderr, "error: additionalDirectories in ~/.ai/settings.json must be an array\n");
+              return -1;
+            }
+          cJSON_ArrayForEach (entry, member)
+            if (store_directory (entry, cJSON_GetStringValue (entry), home) < 0)
+              return -1;
+        }
+      else
+        {
+          fprintf (stderr, "error: unknown permissions member %s in ~/.ai/settings.json\n", member->string);
+          return -1;
+        }
+    }
+  return 0;
+}
+
+/* The whole settings file, parsed with the vendored cJSON: top-level
+   strings land in the same store the legacy reader fills, so every
+   validation and precedence rule downstream is unchanged. Duplicate
+   keys keep the last one, the same way duplicate lines did. */
+static int
+load_settings (const char *path)
+{
+  const cJSON *item;
   const char *home = getenv ("HOME");
-  char path[PATH_MAX];
+  char *text;
+  struct stat info;
+  FILE *file;
+  cJSON *root;
+
+  file = fopen (path, "rb");
+  if (file == NULL)
+    return 0; /* absent or unreadable: the environment and defaults stand */
+  if (fstat (fileno (file), &info) != 0)
+    {
+      fclose (file);
+      return 0;
+    }
+  if (!S_ISREG (info.st_mode))
+    {
+      fclose (file);
+      return 0;
+    }
+  if (info.st_size > MAX_SETTINGS_FILE)
+    {
+      fclose (file);
+      fprintf (stderr, "error: %s is too large to be a settings file\n", path);
+      return -1;
+    }
+  text = malloc ((size_t)info.st_size + 1);
+  if (text == NULL)
+    {
+      fclose (file);
+      fprintf (stderr, "error: out of memory while reading %s\n", path);
+      return -1;
+    }
+  if (fread (text, 1, (size_t)info.st_size, file) != (size_t)info.st_size)
+    {
+      free (text);
+      fclose (file);
+      fprintf (stderr, "error: cannot read %s\n", path);
+      return -1;
+    }
+  text[info.st_size] = 0;
+  fclose (file);
+  /* require_null_terminated rejects trailing garbage: a file that
+     stops parsing early is malformed, not half-read. */
+  root = cJSON_ParseWithOpts (text, NULL, 1);
+  free (text);
+  if (root == NULL)
+    {
+      fprintf (stderr, "error: malformed JSON in %s\n", path);
+      return -1;
+    }
+  if (!cJSON_IsObject (root))
+    {
+      fprintf (stderr, "error: %s must hold a JSON object of settings keys\n", path);
+      cJSON_Delete (root);
+      return -1;
+    }
+  cJSON_ArrayForEach (item, root)
+    {
+      if (strcmp (item->string, "permissions") == 0)
+        {
+          if (!cJSON_IsObject (item))
+            {
+              fprintf (stderr, "error: permissions in %s must be an object\n", path);
+              cJSON_Delete (root);
+              return -1;
+            }
+          if (load_permissions (item, home) < 0)
+            {
+              cJSON_Delete (root);
+              return -1;
+            }
+          continue;
+        }
+      if (!config_known (item->string))
+        {
+          fprintf (stderr, "error: unknown key %s in %s\n", item->string, path);
+          cJSON_Delete (root);
+          return -1;
+        }
+      if (!cJSON_IsString (item))
+        {
+          fprintf (stderr, "error: value for %s in %s must be a string\n", item->string, path);
+          cJSON_Delete (root);
+          return -1;
+        }
+      if (strlen (cJSON_GetStringValue (item)) >= MAX_CONFIG_VALUE)
+        {
+          fprintf (stderr, "error: value for %s in %s is too long\n", item->string, path);
+          cJSON_Delete (root);
+          return -1;
+        }
+      if (config_store (item->string, cJSON_GetStringValue (item)) < 0)
+        {
+          fprintf (stderr, "error: cannot store setting %s from %s\n", item->string, path);
+          cJSON_Delete (root);
+          return -1;
+        }
+    }
+  cJSON_Delete (root);
+  return 1;
+}
+
+/* The file can carry the API key in plaintext; say so when the
+   permissions let others read it. The empty value the scaffold writes
+   carries no key, so only a non-empty one warns. */
+static void
+warn_if_key_readable (const char *path)
+{
+  const char *key = config_value ("AI_API_KEY");
+  struct stat info;
+
+  if (key == NULL || key[0] == 0 || getenv ("AI_API_KEY") != NULL)
+    return;
+  if (stat (path, &info) == 0 && (info.st_mode & (S_IRGRP | S_IROTH)) != 0)
+    fprintf (stderr, "warning: %s is group- or world-readable and holds the API key; chmod 600 it\n", path);
+}
+
+/* The legacy ~/.ai/config reader: KEY=VALUE lines with # comments,
+   kept verbatim for the upgrade path. */
+static int
+load_legacy (const char *path)
+{
   char line[1024];
   FILE *file;
 
-  if (home == NULL || home[0] == 0)
-    return 0;
-  if (snprintf (path, sizeof (path), "%s/.ai/config", home) >= (int)sizeof (path))
-    return 0;
   file = fopen (path, "r");
   if (file == NULL)
     return 0;
+  fprintf (stderr, "note: reading the legacy ~/.ai/config; the settings now live in ~/.ai/settings.json — "
+                   "move them there (JSON object of the same keys, permissions.additionalDirectories "
+                   "lists extra directories)\n");
   while (fgets (line, sizeof (line), file) != NULL)
     {
       char *equals;
@@ -187,16 +432,31 @@ config_load (void)
         }
     }
   fclose (file);
-  /* The file can carry the API key in plaintext; say so when the
-     permissions let others read it. */
-  if (config_value ("AI_API_KEY") != NULL && getenv ("AI_API_KEY") == NULL)
-    {
-      struct stat info;
-
-      if (stat (path, &info) == 0 && (info.st_mode & (S_IRGRP | S_IROTH)) != 0)
-        fprintf (stderr, "warning: ~/.ai/config is group- or world-readable and holds the API key; chmod 600 it\n");
-    }
+  warn_if_key_readable (path);
   return 0;
+}
+
+int
+config_load (void)
+{
+  const char *home = getenv ("HOME");
+  char settings[PATH_MAX];
+  char legacy[PATH_MAX];
+  int loaded;
+
+  if (home == NULL || home[0] == 0)
+    return 0;
+  if (snprintf (settings, sizeof (settings), "%s/.ai/settings.json", home) >= (int)sizeof (settings)
+      || snprintf (legacy, sizeof (legacy), "%s/.ai/config", home) >= (int)sizeof (legacy))
+    return 0;
+  loaded = load_settings (settings);
+  if (loaded != 0)
+    {
+      if (loaded > 0)
+        warn_if_key_readable (settings);
+      return loaded < 0 ? -1 : 0;
+    }
+  return load_legacy (legacy);
 }
 
 int
@@ -210,13 +470,13 @@ config_init (void)
 
   if (home == NULL || home[0] == 0)
     {
-      fprintf (stderr, "error: HOME is not set; cannot create ~/.ai/config\n");
+      fprintf (stderr, "error: HOME is not set; cannot create ~/.ai/settings.json\n");
       return -1;
     }
   if (snprintf (directory, sizeof (directory), "%s/.ai", home) >= (int)sizeof (directory)
-      || snprintf (path, sizeof (path), "%s/.ai/config", home) >= (int)sizeof (path))
+      || snprintf (path, sizeof (path), "%s/.ai/settings.json", home) >= (int)sizeof (path))
     {
-      fprintf (stderr, "error: HOME is too long for ~/.ai/config\n");
+      fprintf (stderr, "error: HOME is too long for ~/.ai/settings.json\n");
       return -1;
     }
   if (mkdir (directory, 0700) < 0 && errno != EEXIST)

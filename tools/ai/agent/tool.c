@@ -21,7 +21,7 @@
 
 #include "msg.h"
 #include "tool.h"
-#include "memory.h"
+#include "roots.h"
 
 /* Lines longer than this are split and numbered as two lines; files with
    such lines are better patched through the terminal tool anyway. */
@@ -49,18 +49,16 @@ path_under_root (const char *root, size_t root_length, const char *resolved)
   return resolved[root_length] == 0 || resolved[root_length] == '/' ? 0 : -1;
 }
 
-/* File tools take a validated path instead of a shell line, so scope
-   enforcement is containment here: the target must resolve inside the
-   workspace root, symlinked or not. This bound holds regardless of
-   --full-access; the terminal tool stays the wider escape hatch with its
-   own approval. */
-int
-tool_confine_path (const char *root, const char *path, char *resolved, size_t capacity)
+/* Resolve `path` to an absolute canonical path against the launch root,
+   symlinked or not: a relative path means the workspace (the process
+   cwd) and an absolute one stands on its own. A leaf that does not
+   exist yet (a new file) resolves its directory and keeps the leaf. */
+static int
+resolve_against_root (const char *root, const char *path, char *resolved, size_t capacity)
 {
   char absolute[PATH_MAX];
   char directory[PATH_MAX];
   char *slash;
-  size_t root_length = strlen (root);
 
   if (path[0] == '/')
     {
@@ -71,8 +69,8 @@ tool_confine_path (const char *root, const char *path, char *resolved, size_t ca
   else if (snprintf (absolute, sizeof (absolute), "%s/%s", root, path) >= (int)sizeof (absolute))
     return -1;
   if (realpath (absolute, resolved) != NULL)
-    return path_under_root (root, root_length, resolved);
-  /* The leaf does not exist yet (a new file); confine its directory. */
+    return 0;
+  /* The leaf does not exist yet (a new file); resolve its directory. */
   slash = strrchr (absolute, '/');
   if (slash == NULL)
     return -1;
@@ -87,8 +85,6 @@ tool_confine_path (const char *root, const char *path, char *resolved, size_t ca
     }
   if (realpath (directory, resolved) == NULL)
     return -1;
-  if (path_under_root (root, root_length, resolved) < 0)
-    return -1;
   {
     size_t resolved_length = strlen (resolved);
     size_t remaining = capacity - resolved_length;
@@ -97,6 +93,69 @@ tool_confine_path (const char *root, const char *path, char *resolved, size_t ca
       return -1;
   }
   return 0;
+}
+
+/* The multi-root walk behind both public confines: the path resolves
+   once against the launch root and the result must land inside the
+   workspace root or one of the registered extra roots (/tmp
+   read-write, ~/.ai/projects read-only, the operator grants) — a
+   relative path is never re-joined against each extra root, which
+   would grant a phantom /tmp/leak.txt for what the symlink walk had
+   already chased out of the workspace. `need_write` skips the
+   read-only roots, so reads reach every grant while writes reach only
+   the read-write ones — transcript integrity under ~/.ai/projects is
+   protected here, at the model's tool calls. */
+static int
+confine_any_root (const char *root, const char *path, char *resolved, size_t capacity, int need_write)
+{
+  int index;
+
+  if (resolve_against_root (root, path, resolved, capacity) < 0)
+    return -1;
+  if (path_under_root (root, strlen (root), resolved) == 0)
+    return 0;
+  for (index = 0; index < roots_count (); index++)
+    {
+      const char *root_path = roots_path (index);
+
+      if (need_write && !roots_read_write (index))
+        continue;
+      if (path_under_root (root_path, strlen (root_path), resolved) == 0)
+        return 0;
+    }
+  return -1;
+}
+
+/* File tools take a validated path instead of a shell line, so scope
+   enforcement is containment here: the target must resolve inside the
+   workspace root or one of the registered extra roots, symlinked or
+   not. This bound holds regardless of --full-access; the terminal tool
+   stays the wider escape hatch with its own approval. */
+int
+tool_confine_path (const char *root, const char *path, char *resolved, size_t capacity)
+{
+  return confine_any_root (root, path, resolved, capacity, 0);
+}
+
+/* The write-path form: read_file and list_dir accept every root, while
+   the search_replace hunk parser, the undo unlinks, and the patch
+   preflight accept the read-write roots only. */
+int
+tool_confine_writable_path (const char *root, const char *path, char *resolved, size_t capacity)
+{
+  return confine_any_root (root, path, resolved, capacity, 1);
+}
+
+/* The refusal every confine failure reports: the granted roots with
+   their modes ride along, because that clause is the only guidance
+   which survives context compaction. */
+static void
+confine_refusal (const char *path, const char *root, char *status, size_t capacity)
+{
+  char granted[1024];
+
+  roots_render_granted (granted, sizeof (granted), root);
+  snprintf (status, capacity, "Error: %s resolves outside the workspace scope; %s.", path, granted);
 }
 
 int
@@ -122,19 +181,12 @@ tool_read_file (const char *root, const char *path, long offset, long limit, Too
   result->failed = 0;
   if (tool_confine_path (root, path, resolved, sizeof (resolved)) < 0)
     {
-      /* Memory bodies live outside the workspace by design, so read_file
-         gets exactly one read-only exemption: a path that confines to the
-         memory directory opens, and every other outside path stays
-         rejected. */
-      const char *memory_root = memory_directory ();
-
-      if (memory_root == NULL
-          || tool_confine_path (memory_root, path, resolved, sizeof (resolved)) < 0)
-        {
-          snprintf (result->status, sizeof (result->status), "Error: %s resolves outside the workspace scope.", path);
-          result->failed = 1;
-          return 0;
-        }
+      /* Memory bodies and transcripts live under the read-only
+         ~/.ai/projects root, so read_file reaches them through the
+         registered-roots walk like any other grant. */
+      confine_refusal (path, root, result->status, sizeof (result->status));
+      result->failed = 1;
+      return 0;
     }
   file = fopen (resolved, "rb");
   if (file == NULL)
@@ -211,7 +263,7 @@ tool_list_dir (const char *root, const char *path, ToolResult *result)
   result->failed = 0;
   if (tool_confine_path (root, path, resolved, sizeof (resolved)) < 0)
     {
-      snprintf (result->status, sizeof (result->status), "Error: %s resolves outside the workspace scope.", path);
+      confine_refusal (path, root, result->status, sizeof (result->status));
       result->failed = 1;
       return 0;
     }
@@ -970,10 +1022,9 @@ tool_apply_patch (const char *root, const char *patch, ToolResult *result)
               failed = 1;
               break;
             }
-          if (tool_confine_path (root, current_path, resolved, sizeof (resolved)) < 0)
+          if (tool_confine_writable_path (root, current_path, resolved, sizeof (resolved)) < 0)
             {
-              snprintf (result->status, sizeof (result->status),
-                        "Error: %s resolves outside the workspace scope.", current_path);
+              confine_refusal (current_path, root, result->status, sizeof (result->status));
               failed = 1;
               break;
             }
@@ -1643,7 +1694,7 @@ tool_undo (const char *root, long count, char *report, size_t report_capacity, c
           {
             char resolved[PATH_MAX];
 
-            if (tool_confine_path (root, entry->ops[op].path, resolved, sizeof (resolved)) < 0)
+            if (tool_confine_writable_path (root, entry->ops[op].path, resolved, sizeof (resolved)) < 0)
               {
                 snprintf (line, sizeof (line),
                           "[undo] entry %zu could not delete %s: the path resolves outside the workspace scope.\n",
@@ -1949,7 +2000,7 @@ tool_patch_confined (const char *root, const char *patch, char *offender, size_t
                 length = offender_capacity - 1;
               memcpy (offender, line, length);
               offender[length] = 0;
-              if (tool_confine_path (root, offender, resolved, sizeof (resolved)) < 0)
+              if (tool_confine_writable_path (root, offender, resolved, sizeof (resolved)) < 0)
                 return -1;
             }
           line = end != NULL ? end + 1 : line + length;

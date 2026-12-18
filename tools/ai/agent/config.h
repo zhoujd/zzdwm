@@ -2,13 +2,18 @@
 #ifndef AI_CONFIG_H
 #define AI_CONFIG_H
 
-/* Load ~/.ai/config once: KEY=VALUE lines with # comments and blank
-   lines, keys exactly the environment names (AI_API_URL, AI_MODEL,
-   AI_API_KEY, AI_TIMEOUT_SECONDS, AI_COMMAND_TIMEOUT_SECONDS,
-   AI_TOOL_ROUNDS, AI_STREAM, AI_LANDLOCK); a duplicate key's last line
-   wins. A missing HOME or an unreadable file is not an error — the
-   environment and defaults stand. An unknown key, malformed line, or
-   oversized value is reported on stderr and returns -1. */
+/* Load the user-level settings once. ~/.ai/settings.json is the file:
+   the ten environment-name keys at the top level with string values
+   that parse exactly as the old KEY=VALUE lines did, and a
+   permissions object whose additionalDirectories array lists
+   directories granted read-write outside the -C workspace, with ~
+   expanded against $HOME. An unknown key, an unknown permissions
+   member, a non-string value, malformed JSON, an oversized value, or
+   an oversized file is reported on stderr and returns -1. When the
+   new file is absent but the legacy ~/.ai/config exists, the old
+   KEY=VALUE file is read as before and a notice names the migration;
+   a missing HOME or an unreadable file is not an error — the
+   environment and defaults stand. */
 int config_load (void);
 
 /* Environment first, then the loaded file: the environment is
@@ -16,9 +21,16 @@ int config_load (void);
    neither carries the key. */
 const char *config_value (const char *key);
 
-/* Write ~/.ai/config as a commented-out template of every key with its
-   default, mode 600 inside a mode 700 ~/.ai, so the file that may hold
-   the API key is private by construction. Prints where it wrote on
+/* The permissions.additionalDirectories list, tilde-expanded at parse:
+   count first, then each path, NULL past the count. */
+int config_additional_directory_count (void);
+const char *config_additional_directory (int index);
+
+/* Write ~/.ai/settings.json as a JSON template of every key with its
+   live default and an empty permissions list, mode 600 inside a mode
+   700 ~/.ai, so the file that may hold the API key is private by
+   construction. Every default value equals the built-in default, so
+   the fresh template changes no behavior. Prints where it wrote on
    stdout and returns 0. Returns -1 with a stderr message when HOME is
    unset, the path cannot be built or written, or the file already
    exists — an existing file is never overwritten. */

@@ -458,6 +458,69 @@ class TuiTests(AgentHarness):
                 time.sleep(0.2)
             self.assertTrue(found, f"workspace path not shown in TUI:\n{output}")
 
+    def test_tui_add_dir_flag_is_forwarded(self):
+        # The TUI re-execs the backend with reconstructed arguments, so a
+        # grant typed on the TUI's own command line must ride along: the
+        # cat below would be scope-blocked without the forwarded grant.
+        # The granted directory sits under the real home, outside every
+        # default root.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI add-dir forwarding")
+        outer = tempfile.mkdtemp(prefix=".ai-tui-add-", dir=os.path.expanduser("~"))
+        self.addCleanup(shutil.rmtree, outer, True)
+        with open(os.path.join(outer, "notes.txt"), "w") as handle:
+            handle.write("tui-grant-ok\n")
+        with tempfile.TemporaryDirectory() as workspace:
+            endpoint = Endpoint([tool_response(f"cat {outer}/notes.txt"), text_response("done")])
+            self.addCleanup(endpoint.thread.join, timeout=2)
+            self.addCleanup(endpoint.close)
+            server = f"ai-tui-add-dir-{os.getpid()}"
+            quiet_tmux_kill_server()
+            self.addCleanup(quiet_tmux_kill_server)
+            environment = os.environ.copy()
+            environment.update(
+                {
+                    "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                    "AI_TIMEOUT_SECONDS": "2",
+                    "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                    "PATH": os.environ["PATH"],
+                }
+            )
+            subprocess.run(
+                [
+                    "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                    "-n", server, TUI_EXECUTABLE, "tui", "-C", workspace,
+                    "--full-access", "--add-dir", outer,
+                ],
+                env=environment,
+                check=True,
+                timeout=5,
+            )
+            self.addCleanup(
+                quiet_tmux_kill_session, server
+            )
+            time.sleep(0.5)
+            subprocess.run(["tmux", "send-keys", "-t", server, "go"], check=True)
+            subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+            time.sleep(0.5)
+            deadline = time.monotonic() + 5
+            output = ""
+            found = False
+            while time.monotonic() < deadline:
+                output = subprocess.run(
+                    ["tmux", "capture-pane", "-p", "-t", server],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                ).stdout
+                if "tui-grant-ok" in output:
+                    found = True
+                    break
+                time.sleep(0.2)
+            self.assertTrue(found, f"granted-root read not shown in TUI:\n{output}")
+            self.assertNotIn("Command blocked", output)
+
     def test_tui_timeout_flag_is_forwarded(self):
         if shutil.which("tmux") is None:
             self.skipTest("tmux is required for TUI timeout forwarding")
@@ -2187,16 +2250,17 @@ class TuiTests(AgentHarness):
         )
         self.assertEqual(process.returncode, 0)
         self.assertIn("wrote", process.stdout)
-        path = os.path.join(home, ".ai", "config")
+        path = os.path.join(home, ".ai", "settings.json")
         with open(path, encoding="utf-8") as handle:
             content = handle.read()
-        self.assertIn("#AI_MODEL=glm-5.3", content)
-        self.assertTrue(content.startswith("#"))
+        self.assertIn('"AI_MODEL": "glm-5.3"', content)
+        self.assertTrue(content.startswith("{"))
+        self.assertIsInstance(json.loads(content), dict)
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
         self.assertEqual(os.stat(os.path.join(home, ".ai")).st_mode & 0o777, 0o700)
 
     def test_tui_init_config_refuses_overwrite(self):
-        home = self.make_home("AI_MODEL=keep\n")
+        home = self.make_settings_home('{\n  "AI_MODEL": "keep"\n}\n')
         process = subprocess.run(
             [EXECUTABLE, "tui", "--init-config"],
             text=True,
@@ -2206,8 +2270,8 @@ class TuiTests(AgentHarness):
         )
         self.assertEqual(process.returncode, 1)
         self.assertIn("already exists", process.stderr)
-        with open(os.path.join(home, ".ai", "config"), encoding="utf-8") as handle:
-            self.assertEqual(handle.read(), "AI_MODEL=keep\n")
+        with open(os.path.join(home, ".ai", "settings.json"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), '{\n  "AI_MODEL": "keep"\n}\n')
 
     def run_tui_session_verb(self, args, workspace):
         # The TUI parses its own flag set, so the verbs settle there too

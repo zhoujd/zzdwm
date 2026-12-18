@@ -2145,6 +2145,156 @@ class AgentTests(AgentHarness):
         result, _ = self.run_config_agent(home)
         self.assertNotIn("world-readable", result.stderr)
 
+    # -- ~/.ai/settings.json ----------------------------------------------
+
+    def test_settings_file_supplies_settings(self):
+        home = self.make_settings_home(
+            '{\n  "AI_MODEL": "json model",\n  "AI_TOOL_ROUNDS": "9"\n}\n'
+        )
+        result, _ = self.run_config_agent(home)
+        self.assertIn("Model: json model", result.stdout)
+        self.assertIn("tool rounds: 9", result.stdout)
+        self.assertNotIn("legacy", result.stderr)
+
+    def test_settings_file_tilde_directory_grant(self):
+        # additionalDirectories expands ~ against $HOME at parse and
+        # realpaths at startup, so the banner shows the expanded path
+        # with its mode.
+        home = self.make_settings_home(
+            "{\n"
+            '  "permissions": {\n'
+            '    "additionalDirectories": ["~/shared"]\n'
+            "  }\n"
+            "}\n"
+        )
+        granted = os.path.join(home, "shared")
+        os.mkdir(granted)
+        workspace = self.make_workspace({})
+        result, _ = self.run_agent(
+            [text_response("done")],
+            "diagnose\n\n/exit\n\n",
+            workspace=workspace,
+            extra_env={"HOME": home},
+        )
+        self.assertIn("Extra directories: /tmp (read-write)", result.stdout)
+        self.assertIn(f"{granted} (read-write)", result.stdout)
+
+    def test_settings_file_malformed_is_rejected(self):
+        home = self.make_settings_home("{ not json\n")
+        process = subprocess.run(
+            [EXECUTABLE],
+            input="diagnose\n\n/exit\n\n",
+            text=True,
+            capture_output=True,
+            env={
+                "AI_API_URL": "http://127.0.0.1:1/v1",
+                "PATH": os.environ["PATH"],
+                "HOME": home,
+            },
+            timeout=5,
+        )
+        self.assertEqual(process.returncode, 2)
+        self.assertIn("malformed JSON", process.stderr)
+
+    def test_settings_file_unknown_key_is_rejected(self):
+        home = self.make_settings_home('{\n  "AI_MODELL": "x"\n}\n')
+        process = subprocess.run(
+            [EXECUTABLE],
+            input="diagnose\n\n/exit\n\n",
+            text=True,
+            capture_output=True,
+            env={
+                "AI_API_URL": "http://127.0.0.1:1/v1",
+                "PATH": os.environ["PATH"],
+                "HOME": home,
+            },
+            timeout=5,
+        )
+        self.assertEqual(process.returncode, 2)
+        self.assertIn("unknown key AI_MODELL", process.stderr)
+
+    def test_settings_file_unknown_permissions_member_is_rejected(self):
+        home = self.make_settings_home(
+            '{\n  "permissions": {\n    "extraDirectories": []\n  }\n}\n'
+        )
+        process = subprocess.run(
+            [EXECUTABLE],
+            input="diagnose\n\n/exit\n\n",
+            text=True,
+            capture_output=True,
+            env={
+                "AI_API_URL": "http://127.0.0.1:1/v1",
+                "PATH": os.environ["PATH"],
+                "HOME": home,
+            },
+            timeout=5,
+        )
+        self.assertEqual(process.returncode, 2)
+        self.assertIn("unknown permissions member", process.stderr)
+
+    def test_settings_file_non_string_value_is_rejected(self):
+        home = self.make_settings_home('{\n  "AI_MODEL": 5\n}\n')
+        process = subprocess.run(
+            [EXECUTABLE],
+            input="diagnose\n\n/exit\n\n",
+            text=True,
+            capture_output=True,
+            env={
+                "AI_API_URL": "http://127.0.0.1:1/v1",
+                "PATH": os.environ["PATH"],
+                "HOME": home,
+            },
+            timeout=5,
+        )
+        self.assertEqual(process.returncode, 2)
+        self.assertIn("value for AI_MODEL", process.stderr)
+        self.assertIn("must be a string", process.stderr)
+
+    def test_settings_file_wins_over_legacy_config(self):
+        home = self.make_home("AI_MODEL=legacy-model\n")
+        os.makedirs(os.path.join(home, ".ai"), exist_ok=True)
+        with open(os.path.join(home, ".ai", "settings.json"), "w") as handle:
+            handle.write('{\n  "AI_MODEL": "json-model"\n}\n')
+        result, _ = self.run_config_agent(home)
+        self.assertIn("Model: json-model", result.stdout)
+        self.assertNotIn("legacy-model", result.stdout)
+        self.assertNotIn("legacy", result.stderr)
+
+    def test_legacy_config_notice_names_the_new_file(self):
+        home = self.make_home("AI_MODEL=legacy-model\n")
+        result, _ = self.run_config_agent(home)
+        self.assertIn("Model: legacy-model", result.stdout)
+        self.assertIn("settings.json", result.stderr)
+
+    def test_add_dir_appends_to_the_settings_grants(self):
+        # Both grant sources ride one run: the settings list registers
+        # first, then --add-dir, so the banner shows the pair.
+        home = self.make_settings_home(
+            "{\n"
+            '  "permissions": {\n'
+            '    "additionalDirectories": ["~/from-settings"]\n'
+            "  }\n"
+            "}\n"
+        )
+        from_settings = os.path.join(home, "from-settings")
+        os.mkdir(from_settings)
+        from_flag = os.path.join(home, "from-flag")
+        os.mkdir(from_flag)
+        workspace = self.make_workspace({})
+        result, _ = self.run_agent(
+            [text_response("done")],
+            "diagnose\n\n/exit\n\n",
+            workspace=workspace,
+            extra_env={"HOME": home},
+            flags=("--add-dir", from_flag),
+        )
+        self.assertIn(f"{from_settings} (read-write)", result.stdout)
+        self.assertIn(f"{from_flag} (read-write)", result.stdout)
+        self.assertLess(
+            result.stdout.index(f"{from_settings} (read-write)"),
+            result.stdout.index(f"{from_flag} (read-write)"),
+        )
+
     def test_init_config_writes_private_template(self):
         home = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, home, ignore_errors=True)
@@ -2157,15 +2307,18 @@ class AgentTests(AgentHarness):
         )
         self.assertEqual(process.returncode, 0)
         self.assertIn("wrote", process.stdout)
-        path = os.path.join(home, ".ai", "config")
+        path = os.path.join(home, ".ai", "settings.json")
         with open(path, encoding="utf-8") as handle:
             content = handle.read()
-        self.assertIn("#AI_MODEL=glm-5.3", content)
-        self.assertTrue(content.startswith("#"))
+        self.assertIn('"AI_MODEL": "glm-5.3"', content)
+        self.assertTrue(content.startswith("{"))
+        # The scaffold is real JSON, so it round-trips through a parser.
+        settings = json.loads(content)
+        self.assertEqual(settings["permissions"]["additionalDirectories"], [])
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
         self.assertEqual(os.stat(os.path.join(home, ".ai")).st_mode & 0o777, 0o700)
-        # Every template line is commented, so running against the fresh
-        # file leaves every default in place.
+        # Every scaffold value is the built-in default, so running against
+        # the fresh file leaves every default in place.
         result, _ = self.run_agent(
             [text_response("done")],
             "diagnose\n\n/exit\n\n",
@@ -2174,7 +2327,7 @@ class AgentTests(AgentHarness):
         self.assertIn("tool rounds: 128", result.stdout)
 
     def test_init_config_refuses_overwrite(self):
-        home = self.make_home("AI_MODEL=keep\n")
+        home = self.make_settings_home('{\n  "AI_MODEL": "keep"\n}\n')
         process = subprocess.run(
             [EXECUTABLE, "--init-config"],
             text=True,
@@ -2184,8 +2337,8 @@ class AgentTests(AgentHarness):
         )
         self.assertEqual(process.returncode, 1)
         self.assertIn("already exists", process.stderr)
-        with open(os.path.join(home, ".ai", "config"), encoding="utf-8") as handle:
-            self.assertEqual(handle.read(), "AI_MODEL=keep\n")
+        with open(os.path.join(home, ".ai", "settings.json"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), '{\n  "AI_MODEL": "keep"\n}\n')
 
     def test_init_config_requires_home(self):
         process = subprocess.run(

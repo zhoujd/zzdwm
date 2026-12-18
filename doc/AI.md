@@ -33,27 +33,40 @@ By default, two built-in directories are pre-configured outside the workspace:
   `search_replace`)
 
 Additional paths configured via `additionalDirectories` or `--add-dir` are
-granted **read-write** access across file tools, matching workspace root
-permissions.
+granted **read-write** access across every layer — file tools, command
+validation, and Landlock — matching workspace root permissions, execution
+included. Each path is realpath'd at startup the way `-C` is, against the
+launch directory, and an unresolvable path is a startup error. The grants
+apply under `-C`; without a workspace scope they are accepted and inert.
+The startup banner lists every granted root with its mode whenever an
+operator grant joins the built-ins; a default run keeps the banner's
+height (the TUI shows only the banner's tail).
 
-### Configuration (`settings.json`)
+### Configuration (`~/.ai/settings.json`)
 
 ```json
 {
   "permissions": {
     "additionalDirectories": [
-      "/tmp",
-      "~/.ai"
+      "/opt/shared",
+      "~/scratch"
     ]
   }
 }
 ```
 
+`~` alone or an `~/` prefix expands against `$HOME`. The ten environment
+keys share the file's top level; the full shape is in
+`tools/ai/agent/doc/config.md`.
+
 ### CLI Flag (`--add-dir`)
 
 ```sh
-ai --add-dir /opt/shared --add-dir ../shared-lib
+ai -C ~/proj --add-dir /opt/shared --add-dir ../shared-lib
 ```
+
+Both entry points accept the flag: `ai tui -C ~/proj --add-dir /opt/shared`
+forwards its grants to the backend session the interface launches.
 
 > **Note:** Read-only access exists only for built-in defaults
 > (`~/.ai/projects`); all user-configured entries are read-write, and a

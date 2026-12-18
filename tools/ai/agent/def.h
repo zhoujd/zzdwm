@@ -40,6 +40,11 @@ typedef unsigned long ulong;
 #define MAX_MODEL 128
 #define MAX_ATTACHMENTS 8
 #define MAX_LISP_LOADS 8
+/* Extra directories one run may grant outside the -C workspace, per
+   source: the --add-dir flags and the settings.json
+   permissions.additionalDirectories list each hold at most this many.
+   The registered-roots table sizes itself from both. */
+#define MAX_ADD_DIRECTORIES 8
 #define MAX_COMMAND 8192
 /* The ask_user tool's question text — model prose addressed to the
    human, so tighter than a command. An oversize question fails with

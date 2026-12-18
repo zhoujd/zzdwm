@@ -17,7 +17,11 @@ anything runs, then the choice is `a` allow, `s` steer without applying,
 `n` refuse, or `f` allow and enable full access for the rest of the session
 (`--full-access` skips the prompt). Every file-tool path — reads included —
 is resolved against the workspace root with symlinks followed and must stay
-inside it, regardless of `--full-access`; a patch is scope-checked before
+inside it or inside one of the granted extra roots (doc/workspace.md:
+`/tmp` read-write, `~/.ai/projects` read-only, plus the operator grants),
+regardless of `--full-access`; reads and listings accept every root, while
+`search_replace` accepts the read-write roots only, and a refusal names
+every granted root with its mode. A patch is scope-checked before
 the approval prompt, so a violating patch is never half-applied. When a
 later hunk fails, earlier files in the same call stay patched while the
 failing file's own earlier hunks roll back, and the error reports both,

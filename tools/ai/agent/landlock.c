@@ -8,14 +8,24 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
 #include "landlock.h"
+#include "roots.h"
+
+/* The Makefile hands every header to the compiler on its own, where
+   musl hides PATH_MAX from a bare -std=c11 unit; glibc always defines
+   it. */
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 
 #ifndef SYS_landlock_create_ruleset
 #define SYS_landlock_create_ruleset 444
@@ -165,6 +175,76 @@ landlock_apply (const char *root)
         }
       return -1;
     }
+  /* ~/.ai read and ~/.ai/projects scratch: a re-exec'd child ai is a
+     trusted process that reads its settings at startup and writes its
+     own session under projects. Landlock inheritance makes this
+     load-bearing — restrictions persist across fork+exec and can never
+     be widened by the child — so a scoped supervisor launching
+     supervised runs through its terminal hands every child exactly
+     these rights forever. The file-tools layer grants projects
+     read-only instead, because it bounds the model's tool calls, not
+     processes. */
+  {
+    const char *home = getenv ("HOME");
+
+    if (home != NULL && home[0] != 0)
+      {
+        char home_path[PATH_MAX];
+
+        if (snprintf (home_path, sizeof (home_path), "%s/.ai", home) < (int)sizeof (home_path)
+            && add_path_rule (ruleset_fd, home_path, READ_ONLY) < 0)
+          {
+            close (ruleset_fd);
+            if (!warned)
+              {
+                warned = 1;
+                fprintf (stderr, "warning: Landlock rule setup failed (%s); "
+                                 "the workspace scope stays a lexical filter\n",
+                         strerror (errno));
+              }
+            return -1;
+          }
+        if (snprintf (home_path, sizeof (home_path), "%s/.ai/projects", home) < (int)sizeof (home_path)
+            && add_path_rule (ruleset_fd, home_path, scratch) < 0)
+          {
+            close (ruleset_fd);
+            if (!warned)
+              {
+                warned = 1;
+                fprintf (stderr, "warning: Landlock rule setup failed (%s); "
+                                 "the workspace scope stays a lexical filter\n",
+                         strerror (errno));
+              }
+            return -1;
+          }
+      }
+  }
+  /* One rule per operator-granted root, workspace-level rights
+     including execution: ld.so maps libraries PROT_EXEC, so an extra
+     root without exec breaks dynamic linking from it. The built-ins
+     are skipped — /tmp keeps the no-exec scratch grant above and
+     never widens because an operator happened to list it. */
+  {
+    int root_index;
+
+    for (root_index = 0; root_index < roots_count (); root_index++)
+      {
+        if (roots_builtin (root_index))
+          continue;
+        if (add_path_rule (ruleset_fd, roots_path (root_index), handled) < 0)
+          {
+            close (ruleset_fd);
+            if (!warned)
+              {
+                warned = 1;
+                fprintf (stderr, "warning: Landlock rule setup failed (%s); "
+                                 "the workspace scope stays a lexical filter\n",
+                         strerror (errno));
+              }
+            return -1;
+          }
+      }
+  }
   for (index = 0; index < sizeof (read_only_trees) / sizeof (read_only_trees[0]); index++)
     {
       if (add_path_rule (ruleset_fd, read_only_trees[index], READ_ONLY) < 0)

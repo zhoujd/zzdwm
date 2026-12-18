@@ -1,10 +1,10 @@
 # Configuration
 
-Configuration layers, environment keys, and `~/.ai/config`.
+Configuration layers, environment keys, and `~/.ai/settings.json`.
 
 Configuration is read from four layers in decreasing precedence:
-command-line flags, the environment, `~/.ai/config`, and built-in
-defaults. The environment carries the same keys either way:
+command-line flags, the environment, `~/.ai/settings.json`, and
+built-in defaults. The environment carries the same keys either way:
 
 * `AI_API_URL`: HTTP endpoint or base URL. Default:
   `http://127.0.0.1:8090/v1/chat/completions`.
@@ -49,21 +49,42 @@ defaults. The environment carries the same keys either way:
   commands under `-C`. Default: on; set `AI_LANDLOCK=0` to rely on the
   lexical path filter alone.
 
-The same keys can live in `~/.ai/config`, one `KEY=VALUE` per line
-(quotes optional, `#` comments and blank lines allowed), so a machine
-points every `ai` at its endpoint and model without shell-profile
-exports; a duplicate key's last line wins. The environment is
-per-invocation and outranks the file, and flags outrank both. A missing
-`HOME` or an unreadable file is silently ignored — cron, daemons, and
-fresh installs behave as before — while an unknown key, a malformed
-line, or an oversized value is a startup error naming the key. The file
-can hold `AI_API_KEY` in plaintext, so create it mode 600; the agent
-warns when it carries the key and is group- or world-readable.
+The same keys can live in `~/.ai/settings.json` — a JSON object whose
+top-level members are the ten environment names above with string
+values that parse exactly the same way — so a machine points every
+`ai` at its endpoint and model without shell-profile exports; a
+duplicate key keeps its last one. The environment is per-invocation
+and outranks the file, and flags outrank both. A `permissions` object
+holds `additionalDirectories`: an array of path strings, each granted
+read-write outside the `-C` workspace for the run (see
+doc/workspace.md); `~` alone or an `~/` prefix expands against
+`$HOME`, any other spelling stays literal. A missing `HOME` or an
+absent file is silently ignored — cron, daemons, and fresh installs
+behave as before — while anything else is a startup error naming the
+key or member: malformed JSON, an unknown key, an unknown
+`permissions` member, a non-string value, a non-array
+`additionalDirectories`, or an oversized value or file. An
+`additionalDirectories` entry that fails to resolve at startup is the
+same hard exit, described in doc/workspace.md. The file can hold
+`AI_API_KEY` in plaintext, so create it mode 600; the agent warns when
+it carries a non-empty key and is group- or world-readable.
 `OPENAI_API_KEY` (a compatibility fallback) and `AI_SUBAGENT` (an
 internal parent-to-child marker) are environment-only and never read
-from the file. `ai --init-config` writes the file as a fully
-commented template of every key with its default — mode 600 inside a
-mode 700 `~/.ai`, private by construction — and exits; it refuses to
-overwrite an existing file, and because every line is commented the
-fresh template changes no behavior. `ai tui --init-config` does the
-same before the interface starts, so it needs no terminal.
+from the file.
+
+`ai --init-config` writes `~/.ai/settings.json` as a template — every
+key with its built-in default value and an empty
+`permissions.additionalDirectories`, mode 600 inside a mode 700
+`~/.ai`, private by construction — and exits; it refuses to overwrite
+an existing file, and because every default value is the built-in
+default the fresh template changes no behavior. `ai tui
+--init-config` does the same before the interface starts, so it needs
+no terminal.
+
+The legacy `~/.ai/config` — one `KEY=VALUE` per line, quotes
+optional, `#` comments and blank lines allowed — is still read when
+`~/.ai/settings.json` does not exist, so nothing breaks on upgrade;
+the run prints a notice naming the new file, and the scaffold above
+is the migration's first step. The legacy reader keeps its own hard
+errors (unknown key, malformed line, oversized value), and the
+API-key readability warning covers both files.

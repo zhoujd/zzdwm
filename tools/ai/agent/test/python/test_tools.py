@@ -136,10 +136,15 @@ class ToolTests(AgentHarness):
             self.assertFalse(os.path.exists(marker))
 
     def test_workspace_scope_blocks_outside_absolute_path(self):
+        # The outside target must sit outside every granted root, so it
+        # lives under the real home — /tmp is a read-write root now and
+        # every test tempdir is inside it.
+        outside = tempfile.mkdtemp(prefix=".ai-outside-", dir=os.path.expanduser("~"))
+        self.addCleanup(shutil.rmtree, outside, True)
         with tempfile.TemporaryDirectory() as workspace:
             result, endpoint = self.run_agent(
                 [
-                    tool_response(f"touch {workspace}/outside"),
+                    tool_response(f"touch {outside}/outside"),
                     text_response("done"),
                 ],
                 full_access=True,
@@ -147,11 +152,132 @@ class ToolTests(AgentHarness):
                 workspace=".",
             )
             self.assertIn("references a path outside the workspace scope", result.stdout)
-            self.assertFalse(os.path.exists(os.path.join(workspace, "outside")))
+            # The block message names the granted roots so the model can
+            # see what it has.
+            self.assertIn("granted roots:", result.stdout)
+            self.assertIn("/tmp (read-write)", result.stdout)
+            self.assertFalse(os.path.exists(os.path.join(outside, "outside")))
             self.assertIn(
                 "outside the workspace scope",
                 endpoint.requests[1]["messages"][-1]["content"],
             )
+
+    # -- Extra-directory roots (roots.c) ----------------------------------
+
+    def real_home_dir(self, prefix):
+        # Every default tempdir sits inside the read-write /tmp root, so
+        # an "outside" grant target must live under the real home.
+        directory = tempfile.mkdtemp(prefix=prefix, dir=os.path.expanduser("~"))
+        self.addCleanup(shutil.rmtree, directory, True)
+        return directory
+
+    def test_command_naming_tmp_path_passes_validation(self):
+        # /tmp is a read-write root, so a command may name a path there
+        # by spelling it out — the prompt's scratch bullet is honest now.
+        workspace = self.make_workspace({})
+        scratch = f"/tmp/ai-root-probe-{os.getpid()}"
+        self.addCleanup(lambda: os.path.exists(scratch) and os.unlink(scratch))
+        result, _ = self.run_agent(
+            [
+                tool_response(f'printf named > {scratch} && cat {scratch} && rm -f {scratch}'),
+                text_response("done"),
+            ],
+            "go\n\na\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        self.assertIn("named", result.stdout)
+        self.assertFalse(os.path.exists(scratch))
+
+    def test_startup_banner_lists_granted_roots(self):
+        # The line prints only when a grant widened the built-in pair —
+        # the default banner's height is a visible budget in the TUI —
+        # and with one, every root lists with its mode, built-ins first.
+        outer = self.real_home_dir(".ai-banner-roots-")
+        workspace = self.make_workspace({})
+        result, _ = self.run_agent(
+            [text_response("done")],
+            "diagnose\n\n/exit\n\n",
+            workspace=workspace,
+            flags=("--add-dir", outer),
+        )
+        self.assertIn("Extra directories: /tmp (read-write)", result.stdout)
+        self.assertIn(".ai/projects (read-only)", result.stdout)
+        self.assertIn(f"{outer} (read-write)", result.stdout)
+
+    def test_add_dir_grants_read_write_outside_workspace(self):
+        outer = self.real_home_dir(".ai-add-dir-")
+        with open(os.path.join(outer, "notes.txt"), "w") as handle:
+            handle.write("from the outer root\n")
+        workspace = self.make_workspace({})
+        patch = (
+            f"{outer}/made.txt\n"
+            "<<<<<<< SEARCH\n"
+            "=======\n"
+            "created in the granted root\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("read_file", {"path": f"{outer}/notes.txt"}),
+                named_tool_response("search_replace", {"patch": patch}),
+                tool_response(f"cat {outer}/notes.txt"),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+            full_access=True,
+            flags=("--add-dir", outer),
+        )
+        self.assertIn(f"{outer} (read-write)", result.stdout)
+        self.assertIn(
+            "from the outer root\n",
+            self.tool_replies(endpoint, 1)[-1]["content"],
+        )
+        self.assertIn(
+            f"[patch applied: 1 hunk, +1 -0 lines] to {outer}/made.txt",
+            self.tool_replies(endpoint, 2)[-1]["content"],
+        )
+        self.assertIn("from the outer root", result.stdout)
+        with open(os.path.join(outer, "made.txt")) as handle:
+            self.assertEqual(handle.read(), "created in the granted root\n")
+
+    def test_add_dir_unresolvable_is_a_startup_error(self):
+        workspace = self.make_workspace({})
+        process = subprocess.run(
+            [EXECUTABLE, "-C", workspace, "--add-dir", "/nonexistent-ai-root"],
+            input="diagnose\n\n/exit\n\n",
+            text=True,
+            capture_output=True,
+            env={
+                "AI_API_URL": "http://127.0.0.1:1/v1",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+                "HOME": self.scratch_home(),
+            },
+            timeout=5,
+        )
+        self.assertEqual(process.returncode, 2)
+        self.assertIn("cannot resolve extra directory", process.stderr)
+
+    def test_add_dir_without_scope_is_inert(self):
+        # Without -C nothing is scoped, so the grant is accepted and
+        # dropped: the banner never lists it and the file tools refuse
+        # the path exactly as before.
+        outer = self.real_home_dir(".ai-inert-")
+        with open(os.path.join(outer, "notes.txt"), "w") as handle:
+            handle.write("outer\n")
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("read_file", {"path": f"{outer}/notes.txt"}),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+            flags=("--add-dir", outer),
+        )
+        self.assertNotIn(f"{outer} (read-write)", result.stdout)
+        self.assertNotIn(f"Workspace: {outer}", result.stdout)
+        replies = self.tool_replies(endpoint)
+        self.assertIn("resolves outside the workspace scope", replies[0]["content"])
 
     def test_startup_banner_reports_scoped_workspace(self):
         with tempfile.TemporaryDirectory() as workspace:
@@ -866,6 +992,86 @@ class ToolTests(AgentHarness):
         )
         self.assertNotIn("root:", replies[0]["content"])
 
+    def test_file_tools_reach_the_tmp_root(self):
+        # /tmp is a read-write built-in root, so reads and writes by
+        # name both land — the prompt's scratch bullet made honest.
+        scratch = f"/tmp/ai-file-root-{os.getpid()}"
+        self.addCleanup(
+            lambda: os.path.exists(scratch) and os.unlink(scratch)
+        )
+        with open(scratch, "w") as handle:
+            handle.write("scratch body\n")
+        workspace = self.make_workspace({})
+        patch = (
+            f"{scratch}\n"
+            "<<<<<<< SEARCH\n"
+            "scratch body\n"
+            "=======\n"
+            "scratch body edited\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("read_file", {"path": scratch}),
+                named_tool_response("search_replace", {"patch": patch}),
+                text_response("done"),
+            ],
+            "diagnose\n\n/exit\n\n",
+            workspace=workspace,
+            full_access=True,
+        )
+        self.assertIn(
+            "scratch body\n", self.tool_replies(endpoint, 1)[-1]["content"]
+        )
+        self.assertIn(
+            f"[patch applied: 1 hunk, +1 -1 lines] to {scratch}",
+            self.tool_replies(endpoint, 2)[-1]["content"],
+        )
+        with open(scratch) as handle:
+            self.assertEqual(handle.read(), "scratch body edited\n")
+
+    def test_file_tools_read_projects_root_but_refuse_writes(self):
+        # ~/.ai/projects is a read-only built-in root: transcripts and
+        # memories are readable, writes are refused with the granted
+        # list naming the mode. The home sits under the real home so
+        # the projects tree is not inside the read-write /tmp root.
+        home = self.real_home_dir(".ai-projects-")
+        projects = os.path.join(home, ".ai", "projects")
+        os.makedirs(projects)
+        saved = os.path.join(projects, "memory.md")
+        with open(saved, "w") as handle:
+            handle.write("a saved memory\n")
+        workspace = self.make_workspace({})
+        patch = (
+            f"{saved}\n"
+            "<<<<<<< SEARCH\n"
+            "a saved memory\n"
+            "=======\n"
+            "rewritten\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("read_file", {"path": saved}),
+                named_tool_response("search_replace", {"patch": patch}),
+                text_response("done"),
+            ],
+            "diagnose\n\n/exit\n\n",
+            workspace=workspace,
+            full_access=True,
+            extra_env={"HOME": home},
+        )
+        self.assertIn(
+            "a saved memory\n", self.tool_replies(endpoint, 1)[-1]["content"]
+        )
+        refused = self.tool_replies(endpoint, 2)[-1]["content"]
+        self.assertIn("resolves outside the workspace scope", refused)
+        self.assertIn("granted roots:", refused)
+        self.assertIn("(read-only)", refused)
+        self.assertIn("Patch blocked:", result.stdout)
+        with open(saved) as handle:
+            self.assertEqual(handle.read(), "a saved memory\n")
+
     def test_read_file_quotes_undecodable_bytes_for_the_model(self):
         # The endpoint decodes the request body as strict UTF-8, so a Latin-1
         # byte and a cut three-byte sequence in a file must ride in quoted
@@ -1534,8 +1740,12 @@ class ToolTests(AgentHarness):
     def test_apply_patch_preflight_error_names_offending_path(self):
         # When the preflight blocks a path, the tool result the model
         # reads carries the offending line — an error the model cannot
-        # localize is an error it resends verbatim.
-        workspace = self.make_workspace({"app.txt": "keep\n"})
+        # localize is an error it resends verbatim. The workspace sits
+        # under the real home so ../outside.txt escapes every granted
+        # root — /tmp is read-write now.
+        workspace = self.make_workspace(
+            {"app.txt": "keep\n"}, base=os.path.expanduser("~")
+        )
         patch = (
             "../outside.txt\n"
             "<<<<<<< SEARCH\n"
@@ -1988,7 +2198,9 @@ class ToolTests(AgentHarness):
             self.assertEqual(handle.read(), "two\n")
 
     def test_apply_patch_blocks_outside_workspace_even_with_full_access(self):
-        outer = tempfile.mkdtemp()
+        # Under the real home, so ../outside.txt stays outside every
+        # granted root — /tmp is read-write now.
+        outer = tempfile.mkdtemp(prefix=".ai-outer-", dir=os.path.expanduser("~"))
         self.addCleanup(shutil.rmtree, outer, ignore_errors=True)
         workspace = os.path.join(outer, "ws")
         os.makedirs(workspace)
@@ -2038,7 +2250,9 @@ class ToolTests(AgentHarness):
             self.assertEqual(handle.read(), "after\n")
 
     def test_file_tools_do_not_follow_symlinks_outside_workspace(self):
-        outer = tempfile.mkdtemp()
+        # Under the real home, so the symlink target stays outside every
+        # granted root — /tmp is read-write now.
+        outer = tempfile.mkdtemp(prefix=".ai-outer-", dir=os.path.expanduser("~"))
         self.addCleanup(shutil.rmtree, outer, ignore_errors=True)
         workspace = os.path.join(outer, "ws")
         os.makedirs(workspace)
@@ -2823,6 +3037,39 @@ class ToolTests(AgentHarness):
         )
         self.landlock_ready(result)
         self.assertIn("TMP-OK", result.stdout)
+
+    def test_landlock_allows_named_tmp_paths(self):
+        # The command names a /tmp path outright — the filter passes it
+        # as a granted root and the ruleset's scratch grant allows it.
+        workspace = self.make_workspace({})
+        probe = f"/tmp/ai-named-{os.getpid()}.txt"
+        self.addCleanup(lambda: os.path.exists(probe) and os.unlink(probe))
+        result, _ = self.run_agent(
+            [tool_response(f'printf named > {probe} && cat {probe} && rm -f {probe}'),
+             text_response("done")],
+            "go\n\na\n/exit\n\n",
+            workspace=workspace,
+        )
+        self.landlock_ready(result)
+        self.assertIn("named", result.stdout)
+        self.assertFalse(os.path.exists(probe))
+
+    def test_landlock_add_dir_root_is_writable(self):
+        # An operator-granted root carries workspace-level rights inside
+        # Landlock, execution included — enough for a write by name.
+        workspace = self.make_workspace({})
+        outer = self.real_home_dir(".ai-landlock-add-")
+        result, _ = self.run_agent(
+            [tool_response(f'printf landed > {outer}/probe.txt && cat {outer}/probe.txt'),
+             text_response("done")],
+            "go\n\na\n/exit\n\n",
+            workspace=workspace,
+            flags=("--add-dir", outer),
+        )
+        self.landlock_ready(result)
+        self.assertIn("landed", result.stdout)
+        with open(os.path.join(outer, "probe.txt")) as handle:
+            self.assertEqual(handle.read(), "landed")
 
     def test_ai_landlock_zero_disables_enforcement(self):
         workspace = self.make_workspace({})
