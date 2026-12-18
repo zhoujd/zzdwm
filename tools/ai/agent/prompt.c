@@ -68,7 +68,8 @@
   "keep notes under 511 bytes (target files, line ranges, test matrix) so "    \
   "they survive context pruning; always re-read before patching.\n"            \
   "- Never create or edit unrequested scratch or plan files in the "           \
-  "workspace; only touch TODO briefs when explicitly assigned, and "           \
+  "workspace; only touch TODO briefs when explicitly assigned, without "       \
+  "file:line anchors, line counts, date stamps, or commit hashes, and "        \
   "locate symbols fresh with rg.\n"                                            \
   "- Stop and ask before using sudo, modifying /etc, /usr, or /var, "          \
   "restarting services, or taking destructive, ambiguous, or out-of-scope "    \
