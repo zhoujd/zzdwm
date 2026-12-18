@@ -124,10 +124,10 @@ Conventions:
   rising fold count means the run is in verify-everything-then-patch
   pathology — steer early with a `--continue` "land the first coherent
   hunk now" instead of waiting for the budget.
-- The full suite needs ~38 minutes (446 tests, 2026-12-17; it was ~25
-  min in early December and keeps growing); `timeout 1800` jobs no
-  longer cover it — have the run use `timeout 2700` or the job kills
-  the suite at 30 min and looks like a failure.
+- The full suite needs ~45 minutes (455 tests, 2026-12-18; it was ~25
+  min in early December and keeps growing); `timeout 2700` jobs no
+  longer cover it — have the run use `timeout 3600` or the job kills
+  the suite at 45 min and looks like a failure.
 
 ## Review and steering
 
@@ -136,6 +136,9 @@ Conventions:
    tools/ai/agent test-ai`, and `python3
    tools/ai/agent/test/python/lint_pins.py` — the supervisor owns what the
    agent's `make test` does not cover: the search-plugin e2e suite,
+   `test_ai.py`'s fold worked example (`make test` never runs it, and
+   on 2026-12-18 it caught a landing whose window-message delivery
+   evicted a live read turn while the run's own green suite watched),
    and the anchor lint on the final tree, since Status and roadmap
    edits land after the agent's own suite ran. Read the suite evidence
    in the job logs under `~/.ai/jobs/` — the OK line, not the exit
