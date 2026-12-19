@@ -174,6 +174,7 @@ test: $(TARGET) test-execpath
 	python3 test/python/test_tools.py
 	python3 test/python/test_jobs.py
 	python3 test/python/test_steering.py
+	python3 test/python/test_editor.py
 	python3 test/python/test_tui.py
 	python3 test/python/test_memory.py
 	python3 test/python/test_lisp.py
