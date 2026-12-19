@@ -258,18 +258,38 @@ class Endpoint:
         self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.socket.bind(("127.0.0.1", 0))
         self.socket.listen(8)
+        # accept() must be able to wake up on its own: on Linux close()
+        # never interrupts a thread parked in accept(), so a blocking
+        # listener would hold close()'s join for its full timeout after
+        # every test. The timeout sticks to the listener only; the
+        # accepted client sockets stay untimed.
+        self.socket.settimeout(0.1)
         self.port = self.socket.getsockname()[1]
+        self.running = True
         self.thread = threading.Thread(target=self.serve, daemon=True)
         self.thread.start()
 
     def close(self):
+        self.running = False
+        # shutdown() fails a parked accept() right away, which beats
+        # waiting out the listener timeout; where it cannot (the socket
+        # is already unusable), that timeout still ends the thread
+        # promptly.
+        try:
+            self.socket.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         self.socket.close()
         self.thread.join(timeout=2)
 
     def serve(self):
-        while True:
+        while self.running:
             try:
                 client, _ = self.socket.accept()
+            except socket.timeout:
+                # The listener waking from its own settimeout; loop
+                # around and re-check self.running.
+                continue
             except OSError:
                 return
             threading.Thread(target=self.handle, args=(client,), daemon=True).start()
@@ -413,7 +433,6 @@ class AgentHarness(unittest.TestCase):
         summarize_response=None,
     ):
         endpoint = Endpoint(responses, delay, summarize_response)
-        self.addCleanup(endpoint.thread.join, timeout=2)
         self.addCleanup(endpoint.close)
         if cwd is None:
             # Runs without an explicit workspace get a scratch cwd: the
@@ -473,7 +492,6 @@ class AgentHarness(unittest.TestCase):
         # UTF-8 at all would crash the text-mode decode of the capture
         # before the request-body assertions could run.
         endpoint = Endpoint(responses)
-        self.addCleanup(endpoint.thread.join, timeout=2)
         self.addCleanup(endpoint.close)
         if cwd is None:
             scratch = tempfile.TemporaryDirectory()
