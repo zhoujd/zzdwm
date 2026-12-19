@@ -1,5 +1,3 @@
-"""Session store tests: -S store, --continue/--resume, --list,
---prune, transcript shape. Split from test/test_agent.py."""
 # SPDX-License-Identifier: GPL-3.0-or-later
 import fcntl
 import json

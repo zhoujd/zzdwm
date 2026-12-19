@@ -1,5 +1,3 @@
-"""Job tests: start_job/job_status/stop_job, command timeout, job
-logs. Split from test/test_agent.py."""
 # SPDX-License-Identifier: GPL-3.0-or-later
 import fcntl
 import json

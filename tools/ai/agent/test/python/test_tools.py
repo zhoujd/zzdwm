@@ -1,6 +1,3 @@
-"""Tool tests: read_file/list_dir/search_replace, patch format and
-atomicity, workspace confinement (landlock), tool-args recovery.
-Split from test/test_agent.py."""
 # SPDX-License-Identifier: GPL-3.0-or-later
 import fcntl
 import json

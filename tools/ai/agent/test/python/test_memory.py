@@ -1,5 +1,3 @@
-"""Memory tests: the memory tool, injection, /memory, the
-projects read-only root. Split from test/test_agent.py."""
 # SPDX-License-Identifier: GPL-3.0-or-later
 import fcntl
 import json

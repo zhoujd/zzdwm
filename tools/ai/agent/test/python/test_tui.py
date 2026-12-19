@@ -1,5 +1,3 @@
-"""TUI tests: the tmux-capture matrix (borders, panes, streamed
-paint, heartbeats). Split from test/test_agent.py."""
 # SPDX-License-Identifier: GPL-3.0-or-later
 import fcntl
 import json

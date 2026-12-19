@@ -1,6 +1,3 @@
-"""Steering tests: live steering, approvals, trusted commands.
-Split from test/test_agent.py; the editor subcommand tests live in
-test_editor.py."""
 # SPDX-License-Identifier: GPL-3.0-or-later
 import fcntl
 import json

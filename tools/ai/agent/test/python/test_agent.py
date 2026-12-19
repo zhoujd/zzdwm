@@ -1,6 +1,3 @@
-"""Core agent tests: the request loop, prompts and system messages,
-config/flags, mode matrix, compaction, one-shot behavior, and the
-binary provenance checks. Split from test/test_agent.py."""
 # SPDX-License-Identifier: GPL-3.0-or-later
 import fcntl
 import json
