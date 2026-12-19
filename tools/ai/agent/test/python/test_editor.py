@@ -153,6 +153,22 @@ class EditorTests(AgentHarness):
         self.assertEqual(rejected.returncode, 2)
         self.assertIn("Usage: ai editor", rejected.stderr)
 
+    def test_editor_version_prints_banner(self):
+        # Like --help, --version answers before the terminal check, so a
+        # plain pipe works; the first line names the subcommand the way
+        # "ai tui" does, and the license banner follows.
+        result = subprocess.run(
+            [EXECUTABLE, "editor", "--version"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stderr, "")
+        self.assertTrue(result.stdout.startswith("ai editor "))
+        for line in ("GPL", "NO WARRANTY"):
+            self.assertIn(line, result.stdout)
+
     def test_control_keys_edit_within_a_line(self):
         # The C-A/C-E/C-B/C-F forms move like their arrow spellings:
         # insertions land between runes and at the line ends.

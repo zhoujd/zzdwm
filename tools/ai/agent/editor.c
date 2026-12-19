@@ -15,9 +15,11 @@
 #include <unistd.h>
 #include <wchar.h>
 
+#include "def.h"
 #include "utf.h"
 
 #include "editor.h"
+#include "version.h"
 
 /* --- shared buffer model ----------------------------------------- */
 
@@ -753,7 +755,7 @@ editor_interrupt_is_pending (void)
 static void
 editor_usage (FILE *stream)
 {
-  fprintf (stream, "Usage: ai editor [--help]\n"
+  fprintf (stream, "Usage: ai editor [--help] [--version]\n"
                    "\n"
                    "Edit one multiline input and print it to standard output.\n"
                    "\n"
@@ -769,7 +771,8 @@ editor_usage (FILE *stream)
                    "C-U                  clear every line of the input\n"
                    "\n"
                    "Enter prints the edited text and exits with status 0; C-C,\n"
-                   "C-D on an empty input, or EOF cancels with status 130.\n");
+                   "C-D on an empty input, or EOF cancels with status 130.\n"
+                   "--help shows this list; --version shows version information.\n");
 }
 
 /* Edit one multiline input on the terminal with the shared key bindings
@@ -784,6 +787,16 @@ editor_main (int argc, char **argv)
   if (argc > 1 && (strcmp (argv[1], "--help") == 0 || strcmp (argv[1], "-h") == 0))
     {
       editor_usage (stdout);
+      return 0;
+    }
+  if (argc > 1 && strcmp (argv[1], "--version") == 0)
+    {
+      printf ("ai editor %s %s %s\n"
+              "Copyright (C) 2026 The ai Contributors\n"
+              "License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>\n"
+              "This is free software: you are free to change and redistribute it.\n"
+              "There is NO WARRANTY, to the extent permitted by the law.\n",
+              VERSION, BUILD_DATE, BUILD_REVISION);
       return 0;
     }
   if (argc > 1)

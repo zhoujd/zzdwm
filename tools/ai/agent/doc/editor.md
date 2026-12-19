@@ -59,5 +59,5 @@ input, EOF, or an input past the 64 KiB capacity prints `[bye]` and
 exits with status 130 — so it can back shell prompts and capture
 scripts. An `ai-editor` symlink works too, dispatching on the binary's
 own name. Stdin that is not a terminal is an error (exit 1), `--help`
-prints the key list (exit 0), and any other argument prints usage to
-stderr (exit 2).
+prints the key list and `--version` the version banner (both exit 0),
+and any other argument prints usage to stderr (exit 2).
