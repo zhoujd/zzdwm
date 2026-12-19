@@ -45,6 +45,16 @@ the `~`-parameter forms (`1`/`4`, or `7`/`8` on rxvt) map too. Piped
 input cannot tell `C-J` from Enter, so it keeps the empty-line
 convention instead ([Starting](starting.md)).
 
+Rendering follows the terminal's soft wrap: a line longer than the
+window wraps at the screen edge, and the editor positions the cursor
+through the wrapped grid by measured rune cells, never splitting a
+rune across rows. When an edit changes how many rows a line spans, it
+repaints the wrapped line and clears the stale cells, so `C-A`, `C-E`,
+`C-K`, and friends land where the wrapped rows actually sit — the same
+layout the TUI shows. Rune widths come from a table compiled in, so a
+locale without UTF-8 cannot collapse double-width runes to one cell;
+a window resized mid-input keeps the width the read started with.
+
 ## The standalone editor
 
 ```sh

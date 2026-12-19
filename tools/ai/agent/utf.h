@@ -27,6 +27,7 @@ int istitlerune (Rune c);
 int isupperrune (Rune c);
 int runelen (long c);
 int runenlen (Rune *r, int nrune);
+int runewidth (Rune c);
 Rune *runestrcat (Rune *s1, Rune *s2);
 Rune *runestrchr (Rune *s, Rune c);
 int runestrcmp (Rune *s1, Rune *s2);

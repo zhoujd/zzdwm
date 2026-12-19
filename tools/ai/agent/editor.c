@@ -11,6 +11,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
 #include <wchar.h>
@@ -94,10 +95,7 @@ editor_span_width (const char *text, size_t length)
     {
       Rune rune;
       int rune_length = chartorune (&rune, (char *)text + index);
-      int rune_width = wcwidth ((wchar_t)rune);
-
-      if (rune_width < 0)
-        rune_width = 1;
+      int rune_width = runewidth (rune);
       width += rune_width;
       index += (size_t)(rune_length > 0 ? rune_length : 1);
     }
@@ -321,23 +319,158 @@ write_repeated (const char *data, size_t count)
     write_all (STDOUT_FILENO, data, 1);
 }
 
-/* Blank `count` screen cells at the cursor and return to the first one. */
-static void
-erase_cells (size_t count)
+/* Terminal width in cells: the terminal soft-wraps a long line at this
+   edge, so the renderer mirrors the same break positions. */
+static size_t
+terminal_columns (void)
 {
-  write_repeated (" ", count);
-  write_repeated ("\b", count);
+  struct winsize size;
+
+  if (ioctl (STDIN_FILENO, TIOCGWINSZ, &size) == 0 && size.ws_col > 0)
+    return (size_t)size.ws_col;
+  return 80;
 }
 
-/* After an edit shifted the text left of the cursor, reprint the tail,
-   blank the cells the removed runes still occupy, and park the cursor
-   back at the edit point. */
-static void
-redraw_line_tail (const char *buffer, size_t cursor, size_t length, size_t removed)
+/* The fixed rendering context of one read: the prompts, their display
+   widths in cells, and the terminal width lines wrap at. */
+typedef struct
 {
-  write_all (STDOUT_FILENO, buffer + cursor, length - cursor);
-  erase_cells (removed);
-  write_repeated ("\b", length - cursor);
+  const char *prompt;
+  const char *continuation;
+  size_t columns;
+  size_t prompt_width;
+  size_t continuation_width;
+} TerminalView;
+
+/* Display cells of the prompt a line starts with: the input's first
+   line gets the main prompt, later ones the continuation prompt. */
+static size_t
+line_prompt_width (const TerminalView *view, size_t line_start)
+{
+  return line_start == 0 ? view->prompt_width : view->continuation_width;
+}
+
+/* The visual geometry of one logical line, in absolute screen cells:
+   the first visual row starts after the line's prompt, wrapped rows
+   start at column 0, and every row wraps at the terminal width, so
+   double-width runes count twice. A cursor that exactly fills a row
+   sits at the next row's column 0 — where the terminal's pending wrap
+   puts the next rune — so its column is always inside a row; `rows`
+   counts content rows only. */
+typedef struct
+{
+  size_t rows;
+  size_t cells;
+  size_t cursor_row;
+  size_t cursor_column;
+  size_t cursor_before;
+  size_t end_row;
+  size_t end_column;
+} LineLayout;
+
+/* True when the bytes at the start of `available` are a well-formed
+   but incomplete UTF-8 prefix: a lead byte plus continuations, still
+   short of the rune's full length. A terminal holds such a partial
+   unprinted, so it occupies no cells yet. */
+static int
+assembling_rune (const char *text, size_t available)
+{
+  unsigned char lead = (unsigned char)text[0];
+  size_t index;
+
+  if (lead < 0xC2 || lead > 0xF4)
+    return 0;
+  for (index = 1; index < available; index++)
+    if (((unsigned char)text[index] & 0xC0) != 0x80)
+      return 0;
+  return fullrune ((char *)text, (int)available) == 0;
+}
+
+static void
+line_layout (const EditorBuffer *editor, size_t start, size_t end,
+             size_t prompt_width, size_t columns, LineLayout *layout)
+{
+  size_t row = 0;
+  size_t column = prompt_width;
+  size_t cells = 0;
+  size_t index = start;
+
+  memset (layout, 0, sizeof (*layout));
+  while (index < end)
+    {
+      Rune rune;
+      int rune_length;
+      int rune_width;
+      size_t width;
+
+      /* A multibyte rune still assembling at the line end takes no
+         cell: measuring it as an error rune would wrap early and
+         reflow while the terminal is mid-decode, one row off. The
+         completing byte makes the full rune appear at once and the
+         reflow then lands on the row the echo really left it on. */
+      if (assembling_rune (editor->text + index, end - index))
+        break;
+      rune_length = chartorune (&rune, editor->text + index);
+      rune_width = runewidth (rune);
+      width = (size_t)rune_width;
+      if (column + width > columns)
+        {
+          row++;
+          column = 0;
+        }
+      if (index == editor->cursor)
+        {
+          layout->cursor_row = row;
+          layout->cursor_column = column;
+          layout->cursor_before = cells;
+        }
+      column += width;
+      cells += width;
+      index += (size_t)(rune_length > 0 ? rune_length : 1);
+    }
+  if (editor->cursor == end)
+    {
+      layout->cursor_row = row;
+      layout->cursor_column = column;
+      layout->cursor_before = cells;
+    }
+  if (layout->cursor_row == row && layout->cursor_column >= columns)
+    {
+      layout->cursor_row++;
+      layout->cursor_column = 0;
+    }
+  layout->rows = row + 1;
+  layout->cells = cells;
+  layout->end_row = row;
+  layout->end_column = column;
+}
+
+/* End geometry of the line the cursor ends on, kept current across
+   edits: a plain rune appended at that end extends the geometry by
+   one cell without walking the whole line, so streaming a long
+   wrapped line stays linear instead of quadratic. The cache names the
+   line by its byte range, and it applies only while the cursor sits
+   at `end`, which every refresh keeps honest. */
+typedef struct
+{
+  size_t start;
+  size_t end;
+  size_t width;
+  size_t cells;
+  size_t end_row;
+  size_t end_column;
+} AppendCache;
+
+static void
+refresh_append_cache (AppendCache *cache, size_t line_start, size_t line_end,
+                      size_t width, const LineLayout *layout)
+{
+  cache->start = line_start;
+  cache->end = line_end;
+  cache->width = width;
+  cache->cells = layout->cells;
+  cache->end_row = layout->end_row;
+  cache->end_column = layout->end_column;
 }
 
 /* The prompt as rendered on screen: separators like the leading newline
@@ -352,19 +485,205 @@ prompt_display (const char *prompt)
   return prompt;
 }
 
-/* Step the cursor down to the last input row before printing below the
-   input again (submitting, or opening a new line from an upper line). */
+/* Move the physical cursor to a position of the input's visual grid:
+   rows with CUU/CUD, then the column with CR and CUF. Every row of the
+   input is already on screen, so a move never scrolls; `from_row` is
+   the row the terminal's cursor is physically on. */
 static void
-move_to_last_row (const char *buffer, size_t cursor, size_t length)
+emit_move (size_t from_row, size_t to_row, size_t to_column)
 {
-  size_t rows = 0;
-  size_t index;
+  char sequence[32];
 
-  for (index = cursor; index < length; index++)
-    if (buffer[index] == '\n')
-      rows++;
-  while (rows-- != 0)
-    write_all (STDOUT_FILENO, "\033[B", 3);
+  /* A one-row move goes out bare, as the plain arrow keys do, so
+     multiplexers and tests read the familiar forms. */
+  if (to_row < from_row)
+    {
+      if (from_row - to_row == 1)
+        write_all (STDOUT_FILENO, "\033[A", 3);
+      else
+        {
+          snprintf (sequence, sizeof (sequence), "\033[%zuA",
+                    from_row - to_row);
+          write_all (STDOUT_FILENO, sequence, strlen (sequence));
+        }
+    }
+  else if (to_row > from_row)
+    {
+      if (to_row - from_row == 1)
+        write_all (STDOUT_FILENO, "\033[B", 3);
+      else
+        {
+          snprintf (sequence, sizeof (sequence), "\033[%zuB",
+                    to_row - from_row);
+          write_all (STDOUT_FILENO, sequence, strlen (sequence));
+        }
+    }
+  write_all (STDOUT_FILENO, "\r", 1);
+  if (to_column > 0)
+    {
+      snprintf (sequence, sizeof (sequence), "\033[%zuC", to_column);
+      write_all (STDOUT_FILENO, sequence, strlen (sequence));
+    }
+}
+
+/* An edit changed the current line's row count, so every line below it
+   moved on screen: repaint this line and the ones under it, blank the
+   rows a shorter input vacated, and park the cursor back at its visual
+   position. The terminal's cursor is on `phys_row` of this line. */
+static void
+reflow_input (EditorBuffer *editor, const TerminalView *view,
+              size_t line_start, const LineLayout *layout, size_t phys_row)
+{
+  size_t width = line_prompt_width (view, line_start);
+  size_t index = line_start;
+  size_t base = 0;
+  size_t stop_row = 0;
+
+  emit_move (phys_row, 0, width);
+  for (;;)
+    {
+      size_t end = editor_line_end (editor, index);
+      size_t line_width = index == line_start ? width : view->continuation_width;
+      LineLayout line;
+
+      write_all (STDOUT_FILENO, editor->text + index, end - index);
+      line_layout (editor, index, end, line_width, view->columns, &line);
+      /* Rows count from the current line's first row, so the parking
+         move below stays in the caller's frame; a line that exactly
+         fills its last row leaves the blank below one row further. */
+      stop_row = base + line.end_row;
+      if (line.end_column >= view->columns)
+        stop_row++;
+      /* Clear what this row and the ones under it held: a shorter
+         line leaves stale cells past its new end, and the lines below
+         shifted, so their old rows only go away by clearing. A row
+         the text filled exactly keeps its last cell — the terminal
+         clears from the cursor, and a pending cursor would sit on
+         that cell. */
+      if (line.end_column < view->columns)
+        write_all (STDOUT_FILENO, "\033[J", 3);
+      if (end >= editor->length)
+        break;
+      write_all (STDOUT_FILENO, "\r\n", 2);
+      if (view->continuation != NULL)
+        print_prompt (view->continuation);
+      base += line.rows;
+      index = end + 1;
+    }
+  /* One blank cell past the end, then clear to the bottom of the
+     screen: the rows a shorter input vacated vanish, while a longer
+     one has nothing below to clear. The input is the bottom-most
+     content on screen, so the clear never touches other output. */
+  write_all (STDOUT_FILENO, " ", 1);
+  write_all (STDOUT_FILENO, "\033[J", 3);
+  write_all (STDOUT_FILENO, "\r", 1);
+  emit_move (stop_row, layout->cursor_row, layout->cursor_column);
+}
+
+/* Finish an edit of the current line: the line is rewritten from the
+   new cursor, the cells the edit vacated are blanked, and the cursor
+   parks at its visual position — or, when the edit changed the line's
+   row count, the input below the line is repainted instead, because
+   every row under it shifted. `old_cells` counts what the screen held
+   between the new cursor and the line's old end. `echoed` says a
+   printed rune already moved the terminal's cursor to the new
+   position; `pending` says it sits wrap-pending one row above its
+   logical row. Returns 1 when the cursor is left wrap-pending; the
+   new line geometry lands in `result` when it is not NULL. */
+static int
+commit_line_edit (EditorBuffer *editor, const TerminalView *view,
+                  size_t line_start, size_t line_end,
+                  const LineLayout *old_layout, size_t old_cells,
+                  int echoed, int pending, LineLayout *result)
+{
+  LineLayout layout;
+  size_t width = line_prompt_width (view, line_start);
+
+  line_layout (editor, line_start, line_end, width, view->columns, &layout);
+  if (result != NULL)
+    *result = layout;
+  if (layout.rows != old_layout->rows)
+    {
+      size_t phys_row;
+
+      if (echoed)
+        {
+          phys_row = layout.cursor_row;
+          if (layout.cursor_column == 0 && layout.cursor_row > 0
+              && editor->cursor == line_end)
+            phys_row--;
+        }
+      else
+        phys_row = old_layout->cursor_row - (pending ? 1 : 0);
+
+      reflow_input (editor, view, line_start, &layout, phys_row);
+      return 0;
+    }
+  {
+    size_t tail_cells = layout.cells - layout.cursor_before;
+    size_t stale = old_cells > tail_cells ? old_cells - tail_cells : 0;
+    size_t stop_row = stale > 0 ? old_layout->end_row : layout.end_row;
+    size_t stop_column = stale > 0 ? old_layout->end_column : layout.end_column;
+
+    if (!echoed)
+      emit_move (old_layout->cursor_row - (pending ? 1 : 0),
+                 layout.cursor_row, layout.cursor_column);
+    write_all (STDOUT_FILENO, editor->text + editor->cursor, line_end - editor->cursor);
+    write_repeated (" ", stale);
+    if (stop_column >= view->columns && layout.cursor_column == 0
+        && layout.cursor_row == stop_row + 1)
+      return 1;
+    /* An echoed rune at the line end already left the cursor there;
+       skipping the move keeps a multibyte rune's bytes together, so
+       the terminal assembles one rune instead of seeing the escape
+       sequences of a repositioning mid-rune. */
+    if (!echoed || stale > 0 || editor->cursor != line_end)
+      emit_move (stop_row, layout.cursor_row, layout.cursor_column);
+    return 0;
+  }
+}
+
+/* Visual rows from the cursor's physical row down to the input's last
+   content row, counting every wrapped row of every line in between —
+   what a submit or a C-J must step over to leave the input. */
+static size_t
+rows_below_cursor (EditorBuffer *editor, const TerminalView *view, int pending)
+{
+  size_t line_start = editor_line_start (editor, editor->cursor);
+  size_t line_end = editor_line_end (editor, line_start);
+  size_t physical_row;
+  size_t rows;
+  LineLayout layout;
+
+  line_layout (editor, line_start, line_end, line_prompt_width (view, line_start),
+               view->columns, &layout);
+  physical_row = layout.cursor_row - (pending ? 1 : 0);
+  rows = layout.rows > physical_row + 1 ? layout.rows - 1 - physical_row : 0;
+  while (line_end < editor->length)
+    {
+      size_t next_start = line_end + 1;
+
+      line_end = editor_line_end (editor, next_start);
+      line_layout (editor, next_start, line_end, view->continuation_width,
+                   view->columns, &layout);
+      rows += layout.rows;
+    }
+  return rows;
+}
+
+/* Step the cursor to the input's last content row, one row above where
+   new output belongs (submitting, or opening a new line from an upper
+   line). */
+static void
+step_below_input (EditorBuffer *editor, const TerminalView *view, int pending)
+{
+  size_t rows = rows_below_cursor (editor, view, pending);
+  char sequence[32];
+
+  if (rows == 0)
+    return;
+  snprintf (sequence, sizeof (sequence), "\033[%zuB", rows);
+  write_all (STDOUT_FILENO, sequence, strlen (sequence));
 }
 
 /* Map the final byte (and tilde parameter) of a plain CSI or SS3 escape
@@ -409,8 +728,24 @@ editor_read (const char *prompt, const char *continuation_prompt, char *buffer, 
   int escape_state = 0;
   int escape_modified = 0;
   size_t escape_parameter = 0;
+  int cursor_pending = 0;
+  TerminalView view;
+  AppendCache cache;
 
   editor_init (&editor, buffer, capacity);
+  view.prompt = prompt;
+  view.continuation = continuation_prompt;
+  view.columns = terminal_columns ();
+  view.prompt_width = (size_t)editor_span_width (prompt_display (prompt),
+                                                 strlen (prompt_display (prompt)));
+  view.continuation_width = (size_t)editor_span_width (prompt_display (continuation_prompt),
+                                                       strlen (prompt_display (continuation_prompt)));
+  cache.start = 0;
+  cache.end = 0;
+  cache.width = view.prompt_width;
+  cache.cells = 0;
+  cache.end_row = 0;
+  cache.end_column = view.prompt_width;
   if (tcgetattr (STDIN_FILENO, &original_terminal) != 0)
     return -1;
   raw_terminal = original_terminal;
@@ -431,6 +766,8 @@ editor_read (const char *prompt, const char *continuation_prompt, char *buffer, 
       char character;
       ssize_t received = -1;
       size_t line_start;
+      size_t line_end;
+      size_t width;
 
       while (received == -1)
         {
@@ -453,6 +790,8 @@ editor_read (const char *prompt, const char *continuation_prompt, char *buffer, 
             }
         }
       line_start = editor_line_start (&editor, editor.cursor);
+      line_end = editor_line_end (&editor, editor.cursor);
+      width = line_prompt_width (&view, line_start);
 
       if (received != 1)
         {
@@ -496,17 +835,25 @@ editor_read (const char *prompt, const char *continuation_prompt, char *buffer, 
              line; at the end of the whole input it submits what is
              typed, as in a shell, and ends an empty conversation like
              EOF. */
-          size_t end = editor_line_end (&editor, editor.cursor);
-
-          if (editor.cursor < end)
+          if (editor.cursor < line_end)
             {
-              size_t width = (size_t)editor_span_width (editor.text + editor.cursor, end - editor.cursor);
-              size_t removed = editor_delete_forward (&editor);
+              LineLayout old_layout;
+              LineLayout new_layout;
+              size_t old_cells;
+              size_t removed;
 
-              redraw_line_tail (editor.text, editor.cursor, end - removed, width);
-              continue;
+              line_layout (&editor, line_start, line_end, width, view.columns,
+                           &old_layout);
+              old_cells = old_layout.cells - old_layout.cursor_before;
+              removed = editor_delete_forward (&editor);
+              cursor_pending = commit_line_edit (&editor, &view, line_start,
+                                                 line_end - removed, &old_layout,
+                                                 old_cells, 0, cursor_pending,
+                                                 &new_layout);
+              refresh_append_cache (&cache, line_start, line_end - removed,
+                                    width, &new_layout);
             }
-          if (editor.cursor == editor.length)
+          else if (editor.cursor == editor.length)
             {
               if (editor.length == 0)
                 {
@@ -514,7 +861,7 @@ editor_read (const char *prompt, const char *continuation_prompt, char *buffer, 
                   return -1;
                 }
               tcsetattr (STDIN_FILENO, TCSANOW, &original_terminal);
-              move_to_last_row (editor.text, editor.cursor, editor.length);
+              step_below_input (&editor, &view, cursor_pending);
               write_all (STDOUT_FILENO, "\n", 1);
               return 0;
             }
@@ -525,7 +872,7 @@ editor_read (const char *prompt, const char *continuation_prompt, char *buffer, 
           /* Enter submits from the last input row so nothing above it
              is left dangling beside the response. */
           tcsetattr (STDIN_FILENO, TCSANOW, &original_terminal);
-          move_to_last_row (editor.text, editor.cursor, editor.length);
+          step_below_input (&editor, &view, cursor_pending);
           write_all (STDOUT_FILENO, "\n", 1);
           return 0;
         }
@@ -534,7 +881,7 @@ editor_read (const char *prompt, const char *continuation_prompt, char *buffer, 
           /* C-J starts a new line within the prompt; when the cursor
              sits on an earlier line it steps down to the last one
              first. */
-          move_to_last_row (editor.text, editor.cursor, editor.length);
+          step_below_input (&editor, &view, cursor_pending);
           editor.cursor = editor.length;
           if (editor_insert (&editor, "\n", 1) < 0)
             {
@@ -543,22 +890,40 @@ editor_read (const char *prompt, const char *continuation_prompt, char *buffer, 
               return -1;
             }
           line_start = editor.cursor;
+          cache.start = line_start;
+          cache.end = line_start;
+          cache.width = line_prompt_width (&view, line_start);
+          cache.cells = 0;
+          cache.end_row = 0;
+          cache.end_column = cache.width;
           write_all (STDOUT_FILENO, "\r\n", 2);
           if (continuation_prompt != NULL)
             print_prompt (continuation_prompt);
+          cursor_pending = 0;
           continue;
         }
       if (character == 127 || character == 8)
         {
           if (editor.cursor > line_start)
             {
-              size_t end = editor_line_end (&editor, line_start);
+              LineLayout old_layout;
+              LineLayout new_layout;
               size_t start = editor_rune_start (&editor, editor.cursor);
-              size_t width = (size_t)editor_span_width (editor.text + start, editor.cursor - start);
-              size_t removed = editor_delete_backward (&editor);
+              size_t rune_cells = (size_t)editor_span_width (editor.text + start,
+                                                             editor.cursor - start);
+              size_t old_cells;
+              size_t removed;
 
-              write_repeated ("\b", width);
-              redraw_line_tail (editor.text, editor.cursor, end - removed, width);
+              line_layout (&editor, line_start, line_end, width, view.columns,
+                           &old_layout);
+              old_cells = old_layout.cells - old_layout.cursor_before + rune_cells;
+              removed = editor_delete_backward (&editor);
+              cursor_pending = commit_line_edit (&editor, &view, line_start,
+                                                 line_end - removed, &old_layout,
+                                                 old_cells, 0, cursor_pending,
+                                                 &new_layout);
+              refresh_append_cache (&cache, line_start, line_end - removed,
+                                    width, &new_layout);
             }
           continue;
         }
@@ -566,30 +931,48 @@ editor_read (const char *prompt, const char *continuation_prompt, char *buffer, 
         {
           /* C-A/C-E move to the line ends, C-B/C-F one rune back/forward;
              moving right reprints the rune under the cursor, which the
-             terminal renders identically. */
+             terminal renders identically. Moving left climbs wrapped
+             rows through the layout instead of backspaces, so a row's
+             first cell is reachable at all. */
           if (character == 1)
             {
-              write_repeated ("\b", (size_t)editor_span_width (editor.text + line_start,
-                                                              editor.cursor - line_start));
+              LineLayout layout;
+
+              line_layout (&editor, line_start, line_end, width, view.columns, &layout);
+              emit_move (layout.cursor_row - (cursor_pending ? 1 : 0), 0, width);
               editor_move_line_start (&editor);
+              cursor_pending = 0;
             }
           else if (character == 2)
             {
               if (editor.cursor > line_start)
                 {
+                  LineLayout layout;
                   size_t start = editor_rune_start (&editor, editor.cursor);
-                  size_t width = (size_t)editor_span_width (editor.text + start, editor.cursor - start);
+                  size_t rune_cells = (size_t)editor_span_width (editor.text + start,
+                                                                 editor.cursor - start);
 
-                  write_repeated ("\b", width);
+                  line_layout (&editor, line_start, line_end, width, view.columns, &layout);
+                  if (layout.cursor_column > 0)
+                    emit_move (layout.cursor_row - (cursor_pending ? 1 : 0),
+                               layout.cursor_row, layout.cursor_column - rune_cells);
+                  else
+                    emit_move (layout.cursor_row - (cursor_pending ? 1 : 0),
+                               layout.cursor_row - 1,
+                               view.columns - rune_cells);
                   editor_move_backward (&editor);
+                  cursor_pending = 0;
                 }
             }
           else if (character == 5)
             {
-              size_t end = editor_line_end (&editor, editor.cursor);
+              LineLayout layout;
 
-              write_all (STDOUT_FILENO, editor.text + editor.cursor, end - editor.cursor);
+              write_all (STDOUT_FILENO, editor.text + editor.cursor,
+                         line_end - editor.cursor);
               editor_move_line_end (&editor);
+              line_layout (&editor, line_start, line_end, width, view.columns, &layout);
+              cursor_pending = layout.end_column >= view.columns;
             }
           else
             {
@@ -597,10 +980,15 @@ editor_read (const char *prompt, const char *continuation_prompt, char *buffer, 
                 {
                   Rune rune;
                   int rune_length = chartorune (&rune, editor.text + editor.cursor);
+                  int rune_width = runewidth (rune);
+                  LineLayout layout;
 
+                  line_layout (&editor, line_start, line_end, width, view.columns, &layout);
                   write_all (STDOUT_FILENO, editor.text + editor.cursor,
                              (size_t)(rune_length > 0 ? rune_length : 1));
                   editor_move_forward (&editor);
+                  cursor_pending = layout.cursor_column + (size_t)rune_width
+                                   >= view.columns;
                 }
             }
           continue;
@@ -608,75 +996,77 @@ editor_read (const char *prompt, const char *continuation_prompt, char *buffer, 
       if (character == 16 || character == 14)
         {
           /* C-P/C-N move the cursor between input lines like the TUI,
-             keeping the column when the target line is long enough. */
-          if (character == 16)
+             keeping the column when the target line is long enough;
+             the hop counts the wrapped rows the lines span on screen. */
+          LineLayout current;
+          int line_down = character == 14;
+
+          line_layout (&editor, line_start, line_end, width, view.columns, &current);
+          if (line_down)
             {
-              if (line_start == 0)
+              if (line_end >= editor.length)
                 continue;
-              write_all (STDOUT_FILENO, "\033[A\r", 4);
-              editor_move_line_up (&editor);
+              editor_move_line_down (&editor);
             }
           else
             {
-              size_t end = editor_line_end (&editor, editor.cursor);
-
-              if (end >= editor.length)
+              if (line_start == 0)
                 continue;
-              write_all (STDOUT_FILENO, "\033[B\r", 4);
-              editor_move_line_down (&editor);
+              editor_move_line_up (&editor);
             }
           {
-            size_t target = editor_line_start (&editor, editor.cursor);
-            const char *target_prompt = prompt_display (target == 0 ? prompt : continuation_prompt);
+            size_t target_start = editor_line_start (&editor, editor.cursor);
+            size_t target_width = line_prompt_width (&view, target_start);
+            LineLayout target;
 
-            print_prompt (target_prompt);
-            write_all (STDOUT_FILENO, editor.text + target, editor.cursor - target);
+            line_layout (&editor, target_start, editor_line_end (&editor, editor.cursor),
+                         target_width, view.columns, &target);
+            if (line_down)
+              emit_move (current.cursor_row - (cursor_pending ? 1 : 0),
+                         current.rows + target.cursor_row, target.cursor_column);
+            else
+              emit_move (target.rows + current.cursor_row - (cursor_pending ? 1 : 0),
+                         target.cursor_row, target.cursor_column);
           }
+          cursor_pending = 0;
           continue;
         }
       if (character == 21)
         {
-          /* C-U discards the whole input like the TUI: every row is
-             blanked, including its prompt, and the first-line prompt is
-             reprinted at the top. The cursor may sit on any row, so the
-             pass starts by stepping down to the last one. */
-          size_t line = 0;
-          size_t total = 1;
-          size_t index;
-          size_t row;
+          /* C-U discards the whole input like the TUI: step to the top
+             input row, clear it and everything below — the input is the
+             bottom-most content on screen, so the clear touches nothing
+             else — and print the first-line prompt again. The step is
+             measured in input rows, so every line above the cursor's
+             counts, not just the cursor's own line. */
+          LineLayout layout;
+          size_t input_row = 0;
+          size_t index = 0;
 
-          for (index = 0; index < editor.length; index++)
-            if (editor.text[index] == '\n')
-              total++;
-          for (index = 0; index < line_start; index++)
-            if (editor.text[index] == '\n')
-              line++;
-          for (row = line; row + 1 < total; row++)
-            write_all (STDOUT_FILENO, "\033[B", 3);
-          for (row = total; row-- > 0; )
+          line_layout (&editor, line_start, line_end, width, view.columns, &layout);
+          while (index < line_start)
             {
-              size_t span_start = 0;
-              size_t span_end;
-              size_t skip;
+              size_t end = editor_line_end (&editor, index);
+              size_t line_width = index == 0 ? view.prompt_width
+                                             : view.continuation_width;
+              LineLayout line;
 
-              for (skip = 0; skip < row; skip++)
-                {
-                  while (span_start < editor.length && editor.text[span_start] != '\n')
-                    span_start++;
-                  span_start++;
-                }
-              span_end = span_start;
-              while (span_end < editor.length && editor.text[span_end] != '\n')
-                span_end++;
-              if (row + 1 < total)
-                write_all (STDOUT_FILENO, "\033[A", 3);
-              write_all (STDOUT_FILENO, "\r", 1);
-              erase_cells (strlen (row == 0 ? prompt_display (prompt)
-                                            : prompt_display (continuation_prompt))
-                           + (size_t)editor_span_width (editor.text + span_start, span_end - span_start));
+              line_layout (&editor, index, end, line_width, view.columns, &line);
+              input_row += line.rows;
+              index = end + 1;
             }
+          emit_move (input_row + layout.cursor_row
+                     - (cursor_pending ? 1 : 0), 0, 0);
+          write_all (STDOUT_FILENO, "\033[J", 3);
           editor_clear (&editor);
           print_prompt (prompt_display (prompt));
+          cache.start = 0;
+          cache.end = 0;
+          cache.width = view.prompt_width;
+          cache.cells = 0;
+          cache.end_row = 0;
+          cache.end_column = view.prompt_width;
+          cursor_pending = 0;
           continue;
         }
       if (character == 11 || character == 23)
@@ -685,14 +1075,22 @@ editor_read (const char *prompt, const char *continuation_prompt, char *buffer, 
              start of the word before the cursor; lines below are kept. */
           if (character == 11)
             {
-              size_t end = editor_line_end (&editor, editor.cursor);
-
-              if (editor.cursor < end)
+              if (editor.cursor < line_end)
                 {
-                  size_t width = (size_t)editor_span_width (editor.text + editor.cursor, end - editor.cursor);
+                  LineLayout old_layout;
+                  LineLayout new_layout;
+                  size_t old_cells;
 
+                  line_layout (&editor, line_start, line_end, width, view.columns,
+                               &old_layout);
+                  old_cells = old_layout.cells - old_layout.cursor_before;
                   editor_kill_line_end (&editor);
-                  erase_cells (width);
+                  cursor_pending = commit_line_edit (&editor, &view, line_start,
+                                                     editor.cursor, &old_layout,
+                                                     old_cells, 0, cursor_pending,
+                                                     &new_layout);
+                  refresh_append_cache (&cache, line_start, editor.cursor,
+                                        width, &new_layout);
                 }
               continue;
             }
@@ -701,12 +1099,23 @@ editor_read (const char *prompt, const char *continuation_prompt, char *buffer, 
 
             if (start < editor.cursor)
               {
-                size_t end = editor_line_end (&editor, line_start);
-                size_t width = (size_t)editor_span_width (editor.text + start, editor.cursor - start);
-                size_t removed = editor_delete_word (&editor);
+                LineLayout old_layout;
+                LineLayout new_layout;
+                size_t word_cells = (size_t)editor_span_width (editor.text + start,
+                                                               editor.cursor - start);
+                size_t old_cells;
+                size_t removed;
 
-                write_repeated ("\b", width);
-                redraw_line_tail (editor.text, editor.cursor, end - removed, width);
+                line_layout (&editor, line_start, line_end, width, view.columns,
+                             &old_layout);
+                old_cells = old_layout.cells - old_layout.cursor_before + word_cells;
+                removed = editor_delete_word (&editor);
+                cursor_pending = commit_line_edit (&editor, &view, line_start,
+                                                   line_end - removed, &old_layout,
+                                                   old_cells, 0, cursor_pending,
+                                                   &new_layout);
+                refresh_append_cache (&cache, line_start, line_end - removed,
+                                      width, &new_layout);
               }
           }
           continue;
@@ -721,8 +1130,57 @@ editor_read (const char *prompt, const char *continuation_prompt, char *buffer, 
       if ((unsigned char)character < 0x20)
         continue;
       {
-        size_t end = editor_line_end (&editor, editor.cursor);
+        LineLayout old_layout;
+        size_t old_cells;
 
+        /* A plain ASCII rune appended at the line end is the streaming
+           case: the cached geometry extends by one cell, the echo is
+           the whole output, and the wrap only repaints when lines
+           below the current one shifted. Multibyte runes and mid-line
+           inserts take the walk below instead. */
+        if ((unsigned char)character < 0x80 && editor.cursor == line_end
+            && line_start == cache.start && line_end == cache.end)
+          {
+            int lines_below = line_end < editor.length;
+
+            if (editor_insert (&editor, &character, 1) < 0)
+              {
+                print_prompt ("\r\nerror: input is too long\n");
+                tcsetattr (STDIN_FILENO, TCSANOW, &original_terminal);
+                return -1;
+              }
+            write_all (STDOUT_FILENO, &character, 1);
+            if (cache.end_column >= view.columns)
+              {
+                cache.end_row++;
+                cache.end_column = 1;
+                cache.cells++;
+                if (lines_below)
+                  {
+                    LineLayout layout;
+
+                    memset (&layout, 0, sizeof (layout));
+                    layout.rows = cache.end_row + 1;
+                    layout.cells = cache.cells;
+                    layout.cursor_row = cache.end_row;
+                    layout.cursor_column = cache.end_column;
+                    layout.end_row = cache.end_row;
+                    layout.end_column = cache.end_column;
+                    reflow_input (&editor, &view, line_start, &layout,
+                                  cache.end_row);
+                  }
+              }
+            else
+              {
+                cache.end_column++;
+                cache.cells++;
+              }
+            cursor_pending = cache.end_column >= view.columns;
+            cache.end = line_end + 1;
+            continue;
+          }
+        line_layout (&editor, line_start, line_end, width, view.columns, &old_layout);
+        old_cells = old_layout.cells - old_layout.cursor_before;
         if (editor_insert (&editor, &character, 1) < 0)
           {
             print_prompt ("\r\nerror: input is too long\n");
@@ -730,7 +1188,14 @@ editor_read (const char *prompt, const char *continuation_prompt, char *buffer, 
             return -1;
           }
         write_all (STDOUT_FILENO, &character, 1);
-        redraw_line_tail (editor.text, editor.cursor, end + 1, 0);
+        {
+          LineLayout new_layout;
+
+          cursor_pending = commit_line_edit (&editor, &view, line_start, line_end + 1,
+                                             &old_layout, old_cells, 1, cursor_pending,
+                                             &new_layout);
+          refresh_append_cache (&cache, line_start, line_end + 1, width, &new_layout);
+        }
       }
     }
 }

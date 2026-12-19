@@ -1,16 +1,157 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+import fcntl
 import os
 import pty
 import select
 import signal
+import struct
 import subprocess
+import termios
 import time
+import unicodedata
 import unittest
 
 from harness import (
     AgentHarness, EXECUTABLE, read_until, register_pty_cleanup,
     ProgressTestRunner,
 )
+
+
+class StrictTerminal:
+    """A terminal model strict where tmux is forgiving: printable runes
+    advance with auto-wrap and a pending-wrap flag, backspace never
+    climbs a row, and cursor moves are CSI-only. The wrap-aware cursor
+    math has to hold on exactly this model."""
+
+    def __init__(self, columns, rows):
+        self.columns = columns
+        self.rows = rows
+        self.row = 0
+        self.column = 0
+        self.pending = False
+        self.grid = []
+        self.carry = b""
+        self.partial_escape = ""
+
+    def feed(self, data):
+        self.carry += data
+        self.partial_escape += self._decode()
+        text, self.partial_escape = self.partial_escape, ""
+        index = 0
+        while index < len(text):
+            character = text[index]
+            if character == "\x1b":
+                if index + 1 >= len(text):
+                    self.partial_escape = character
+                    return
+                if text[index + 1] != "[":
+                    index += 2
+                    continue
+                index += 2
+                end = index
+                while end < len(text) and text[end] in "0123456789;":
+                    end += 1
+                if end >= len(text):
+                    self.partial_escape = text[index - 2:]
+                    return
+                self._csi(text[index:end], text[end])
+                index = end + 1
+                continue
+            if character == "\r":
+                self.column = 0
+                self.pending = False
+            elif character == "\n":
+                self.row += 1
+                self.column = 0
+                self.pending = False
+            elif character == "\b":
+                if self.column > 0:
+                    self.column -= 1
+                self.pending = False
+            else:
+                self._print(character)
+            index += 1
+
+    def position(self):
+        # The cell the next byte would land in: a pending wrap reads
+        # as the next row's first cell.
+        if self.pending:
+            return self.row + 1, 0
+        return self.row, self.column
+
+    def line_text(self, row):
+        if row >= len(self.grid):
+            return ""
+        return "".join(self.grid[row]).rstrip()
+
+    def input_base(self):
+        for index, cells in enumerate(self.grid):
+            if "".join(cells).startswith("[Edit]: "):
+                return index
+        return 0
+
+    def _decode(self):
+        for size in range(len(self.carry), 0, -1):
+            try:
+                text = self.carry[:size].decode("utf-8")
+                self.carry = self.carry[size:]
+                return text
+            except UnicodeDecodeError:
+                continue
+        return ""
+
+    def _rune_width(self, character):
+        if unicodedata.east_asian_width(character) in ("W", "F"):
+            return 2
+        if unicodedata.combining(character) != 0:
+            return 0
+        return 1
+
+    def _print(self, character):
+        width = self._rune_width(character)
+        if self.pending:
+            self.row += 1
+            self.column = 0
+            self.pending = False
+        if self.column + width > self.columns:
+            self.row += 1
+            self.column = 0
+        while len(self.grid) <= self.row:
+            self.grid.append([])
+        cells = self.grid[self.row]
+        while len(cells) < self.column:
+            cells.append(" ")
+        cells[self.column:self.column + width] = [character] + [""] * (width - 1)
+        self.column += width
+        if self.column >= self.columns:
+            self.pending = True
+
+    def _csi(self, parameter, final):
+        count = int(parameter) if parameter.isdigit() else 1
+        if count < 1:
+            count = 1
+        if final == "A":
+            self.row = max(0, self.row - count)
+            self.pending = False
+        elif final == "B":
+            self.row = min(self.rows - 1, self.row + count)
+            self.pending = False
+        elif final == "C":
+            self.column = min(self.columns - 1, self.column + count)
+            self.pending = False
+        elif final == "D":
+            self.column = max(0, self.column - count)
+            self.pending = False
+        elif final == "J":
+            self._clear_to_end()
+
+    def _clear_to_end(self):
+        self.pending = False
+        if self.row < len(self.grid):
+            del self.grid[self.row][self.column:]
+        while len(self.grid) > self.row + 1:
+            self.grid.pop()
+
 
 class EditorTests(AgentHarness):
 
@@ -66,6 +207,48 @@ class EditorTests(AgentHarness):
                 break
             data += chunk
         return data
+
+    def spawn_wrapped_editor(self, columns, rows=24):
+        # A narrow pty forces wrapping inside one logical line, which
+        # is the whole point: the editor must place its cursor by the
+        # wrapped grid, not by one-row assumptions.
+        master, slave = pty.openpty()
+        fcntl.ioctl(master, termios.TIOCSWINSZ,
+                    struct.pack("HHHH", rows, columns, 0, 0))
+        process = subprocess.Popen(
+            [EXECUTABLE, "editor"],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={"PATH": os.environ["PATH"]},
+        )
+        os.close(slave)
+        register_pty_cleanup(self, process, master)
+        return master, process
+
+    def drain_quietly(self, master, limit=5):
+        # Collect output until the pty falls quiet: the wrapped-key
+        # tests below end in a cursor park, not a printable marker.
+        output = b""
+        deadline = time.time() + limit
+        wait = 0.4
+        while time.time() < deadline:
+            chunk = read_until(master, b"\x00", wait)
+            output += chunk
+            wait = 0.12
+            if not chunk:
+                break
+        return output
+
+    def wrapped_session(self, columns, rows=24):
+        master, process = self.spawn_wrapped_editor(columns, rows)
+        terminal = StrictTerminal(columns, rows)
+        terminal.feed(self.drain_quietly(master))
+        return master, process, terminal
+
+    def wrapped_send(self, master, terminal, keys):
+        os.write(master, keys)
+        terminal.feed(self.drain_quietly(master))
 
     def test_editor_command_prints_edited_text(self):
         # UTF-8 survives the round trip and backspace removes a whole
@@ -420,6 +603,92 @@ class EditorTests(AgentHarness):
         self.assertIn(b"error: input is too long", output)
         self.assertEqual(process.wait(timeout=5), 130)
         self.assertIn(b"[bye]", output)
+
+    def test_wrapped_home_and_end_track_visual_rows(self):
+        # C-A and C-E move over the wrapped grid: at 20 columns the
+        # prompt takes eight cells, twelve runes fit the first row, and
+        # the end of thirty sits eighteen cells into the second — Home
+        # returns to the prompt's edge, not the screen's.
+        master, process, terminal = self.wrapped_session(20)
+        self.wrapped_send(master, terminal, b"a" * 30)
+        base = terminal.input_base()
+        self.assertEqual(terminal.position(), (base + 1, 18))
+        self.wrapped_send(master, terminal, b"\x01")   # C-A
+        self.assertEqual(terminal.position(), (base, 8))
+        self.wrapped_send(master, terminal, b"\x05")   # C-E
+        self.assertEqual(terminal.position(), (base + 1, 18))
+        output = self.submit(master, process)
+        self.assertEqual(process.poll(), 0)
+        self.assertEqual(self.final_line(output), b"a" * 30)
+
+    def test_wrapped_backspace_climbs_to_the_first_row(self):
+        # Erasing past a row boundary climbs the visual row and blanks
+        # the vacated cells: eleven runes left of thirty put the cursor
+        # back on the prompt's row with the second row empty.
+        master, process, terminal = self.wrapped_session(20)
+        self.wrapped_send(master, terminal, b"a" * 30)
+        self.wrapped_send(master, terminal, b"\x7f" * 19)
+        base = terminal.input_base()
+        self.assertEqual(terminal.position(), (base, 19))
+        self.assertEqual(terminal.line_text(base), "[Edit]: " + "a" * 11)
+        self.assertEqual(terminal.line_text(base + 1), "")
+        output = self.submit(master, process)
+        self.assertEqual(process.poll(), 0)
+        self.assertEqual(self.final_line(output), b"a" * 11)
+
+    def test_wrapped_kill_reflows_the_lines_below(self):
+        # C-K on a wrapped first line repaints the line below at its
+        # new row and clears what the shrink vacated — the alignment
+        # the row-naive backspace math never had.
+        master, process, terminal = self.wrapped_session(20)
+        self.wrapped_send(master, terminal, b"0123456789" * 3)
+        self.wrapped_send(master, terminal, b"\n")
+        self.wrapped_send(master, terminal, b"tail")
+        self.wrapped_send(master, terminal, b"\x10")   # C-P: into line one
+        self.wrapped_send(master, terminal, b"\x0b")   # C-K: keep "0123"
+        base = terminal.input_base()
+        self.assertEqual(terminal.position(), (base, 12))
+        self.assertEqual(terminal.line_text(base), "[Edit]: 0123")
+        self.assertEqual(terminal.line_text(base + 1), "[....]: tail")
+        self.assertEqual(terminal.line_text(base + 2), "")
+        output = self.submit(master, process)
+        self.assertEqual(process.poll(), 0)
+        self.assertTrue(output.replace(b"\r\n", b"\n").rstrip()
+                        .endswith(b"0123\ntail"))
+
+    def test_wrapped_clear_rewrites_the_prompt(self):
+        # C-U clears from the input's top row down, however many rows
+        # the wrapped line spans, and reprints the first-line prompt.
+        master, process, terminal = self.wrapped_session(20)
+        self.wrapped_send(master, terminal, b"a" * 30)
+        self.wrapped_send(master, terminal, b"\x15")   # C-U
+        base = terminal.input_base()
+        self.assertEqual(terminal.position(), (base, 8))
+        # line_text rstrips, so the prompt survives as its own text.
+        self.assertEqual(terminal.line_text(base), "[Edit]:")
+        self.assertEqual(terminal.line_text(base + 1), "")
+        self.wrapped_send(master, terminal, b"fresh")
+        output = self.submit(master, process)
+        self.assertEqual(process.poll(), 0)
+        self.assertEqual(self.final_line(output), b"fresh")
+
+    def test_wrapped_double_width_runes(self):
+        # A wide rune never splits across rows and counts two cells:
+        # six fill the prompt's row exactly, the last two wrap, and
+        # C-F steps by rune, landing mid-row.
+        master, process, terminal = self.wrapped_session(20)
+        text = "你" * 8
+        self.wrapped_send(master, terminal, text.encode())
+        base = terminal.input_base()
+        self.assertEqual(terminal.position(), (base + 1, 4))
+        self.assertEqual(terminal.line_text(base), "[Edit]: " + "你" * 6)
+        self.wrapped_send(master, terminal, b"\x01")   # C-A
+        self.assertEqual(terminal.position(), (base, 8))
+        self.wrapped_send(master, terminal, b"\x06")   # C-F: over one rune
+        self.assertEqual(terminal.position(), (base, 10))
+        output = self.submit(master, process)
+        self.assertEqual(process.poll(), 0)
+        self.assertEqual(self.final_line(output), text.encode())
 
 
 if __name__ == "__main__":

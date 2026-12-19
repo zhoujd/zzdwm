@@ -1051,10 +1051,7 @@ write_wrapped_line (PaneId pane_id, const char *text)
     {
       Rune rune;
       int rune_length = chartorune (&rune, (char *)text + start);
-      int rune_width = wcwidth ((wchar_t)rune);
-
-      if (rune_width < 0)
-        rune_width = 1;
+      int rune_width = runewidth (rune);
       if (used_width + (size_t)rune_width > width && start != rune_start)
         {
           append_pane_line (pane_id, text + rune_start, start - rune_start, style,
@@ -1412,10 +1409,7 @@ input_row_end (const EditorBuffer *input, size_t start, size_t wrap_width)
     {
       Rune rune;
       int rune_length = chartorune (&rune, (char *)input->text + end);
-      int rune_width = wcwidth ((wchar_t)rune);
-
-      if (rune_width < 0)
-        rune_width = 1;
+      int rune_width = runewidth (rune);
       if (column + (size_t)rune_width > wrap_width)
         break;
       column += (size_t)rune_width;
