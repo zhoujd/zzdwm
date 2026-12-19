@@ -10,7 +10,7 @@
 ;; Install: copy this file into .agents/lisp/ (project) or ~/.ai/lisp/
 ;; (user) of the workspace you run ai from. Dependencies: curl on
 ;; PATH, and a Brave Search API subscription key in the environment
-;; (or ~/.ai/config) as AI_SEARCH_API_KEY.
+;; as AI_SEARCH_API_KEY.
 ;;
 ;; Two fronts, one handler: the model calls web_search with a query
 ;; (read through ai-tool-arg), a human types /search <words> (the words

@@ -84,11 +84,3 @@ an existing file, and because every default value is the built-in
 default the fresh template changes no behavior. `ai tui
 --init-config` does the same before the interface starts, so it needs
 no terminal.
-
-The legacy `~/.ai/config` — one `KEY=VALUE` per line, quotes
-optional, `#` comments and blank lines allowed — is still read when
-`~/.ai/settings.json` does not exist, so nothing breaks on upgrade;
-the run prints a notice naming the new file, and the scaffold above
-is the migration's first step. The legacy reader keeps its own hard
-errors (unknown key, malformed line, oversized value), and the
-API-key readability warning covers both files.

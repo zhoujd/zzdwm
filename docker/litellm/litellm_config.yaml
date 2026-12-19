@@ -22,7 +22,7 @@ model_list:
       api_key: os.environ/GEMINI_API_KEY
 
   # The lab endpoint the ai agent itself defaults to (AI_MODEL=glm-5.3
-  # in ~/.ai/config), reached through the ai-proxy on loopback
+  # in ~/.ai/settings.json), reached through the ai-proxy on loopback
   # (docker/proxy/ai-proxy): the proxy owns the shared key and the
   # upstream address — both stay out of this file. Requires the
   # ai-proxy stack to be up; its failure falls back to the local engine.

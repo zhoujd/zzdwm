@@ -2001,20 +2001,16 @@ class AgentTests(AgentHarness):
             extra_env={"HOME": home},
         )
 
-    def test_config_file_supplies_settings(self):
-        home = self.make_home('# comment\n\nAI_MODEL = "quoted model"\nAI_TOOL_ROUNDS = 7\n')
-        result, _ = self.run_config_agent(home)
-        self.assertIn("Model: quoted model", result.stdout)
-        self.assertIn("tool rounds: 7", result.stdout)
+    # -- ~/.ai/settings.json ----------------------------------------------
 
-    def test_config_file_supplies_thinking_effort(self):
-        home = self.make_home("AI_THINKING=high\n")
+    def test_settings_file_supplies_thinking_effort(self):
+        home = self.make_settings_home('{\n  "env": {\n    "AI_THINKING": "high"\n  }\n}\n')
         result, endpoint = self.run_config_agent(home)
         self.assertIn("thinking: high", result.stdout)
         self.assertEqual(endpoint.requests[0]["reasoning_effort"], "high")
 
-    def test_think_flag_wins_over_config_file(self):
-        home = self.make_home("AI_THINKING=low\n")
+    def test_think_flag_wins_over_settings_file(self):
+        home = self.make_settings_home('{\n  "env": {\n    "AI_THINKING": "low"\n  }\n}\n')
         endpoint = Endpoint([text_response("done")])
         self.addCleanup(endpoint.thread.join, timeout=2)
         self.addCleanup(endpoint.close)
@@ -2050,13 +2046,15 @@ class AgentTests(AgentHarness):
                 self.assertIn(b"thinking: none", process.stdout)
                 self.assertEqual(endpoint.requests[0]["reasoning_effort"], "none")
 
-    def test_config_file_duplicate_key_last_wins(self):
-        home = self.make_home("AI_MODEL=first\nAI_MODEL=second\n")
+    def test_settings_file_duplicate_key_last_wins(self):
+        home = self.make_settings_home(
+            '{\n  "env": {\n    "AI_MODEL": "first",\n    "AI_MODEL": "second"\n  }\n}\n'
+        )
         result, _ = self.run_config_agent(home)
         self.assertIn("Model: second", result.stdout)
 
-    def test_config_file_environment_wins(self):
-        home = self.make_home("AI_MODEL=file-model\n")
+    def test_settings_file_environment_wins(self):
+        home = self.make_settings_home('{\n  "env": {\n    "AI_MODEL": "file-model"\n  }\n}\n')
         result, _ = self.run_config_agent(home)
         self.assertIn("Model: file-model", result.stdout)
         result, _ = self.run_agent(
@@ -2067,8 +2065,8 @@ class AgentTests(AgentHarness):
         self.assertIn("Model: env-model", result.stdout)
         self.assertNotIn("file-model", result.stdout)
 
-    def test_config_file_flag_wins_over_file_and_environment(self):
-        home = self.make_home("AI_MODEL=file-model\n")
+    def test_settings_file_flag_wins_over_file_and_environment(self):
+        home = self.make_settings_home('{\n  "env": {\n    "AI_MODEL": "file-model"\n  }\n}\n')
         result, _ = self.run_agent(
             [text_response("done")],
             "diagnose\n\n/exit\n\n",
@@ -2077,48 +2075,14 @@ class AgentTests(AgentHarness):
         )
         self.assertIn("Model: flag-model", result.stdout)
 
-    def test_config_file_missing_is_silent(self):
-        home = self.make_home()
+    def test_settings_file_missing_is_silent(self):
+        home = self.make_settings_home()
         result, _ = self.run_config_agent(home)
         self.assertIn("tool rounds: 128", result.stdout)
-        self.assertNotIn(".ai/config", result.stdout + result.stderr)
+        self.assertNotIn("settings.json", result.stdout + result.stderr)
 
-    def test_config_file_unknown_key_is_rejected(self):
-        home = self.make_home("AI_MODELL=x\n")
-        process = subprocess.run(
-            [EXECUTABLE],
-            input="diagnose\n\n/exit\n\n",
-            text=True,
-            capture_output=True,
-            env={
-                "AI_API_URL": "http://127.0.0.1:1/v1",
-                "PATH": os.environ["PATH"],
-                "HOME": home,
-            },
-            timeout=5,
-        )
-        self.assertEqual(process.returncode, 2)
-        self.assertIn("unknown key AI_MODELL", process.stderr)
-
-    def test_config_file_malformed_line_is_rejected(self):
-        home = self.make_home("AI_MODEL=ok\njust a line\n")
-        process = subprocess.run(
-            [EXECUTABLE],
-            input="diagnose\n\n/exit\n\n",
-            text=True,
-            capture_output=True,
-            env={
-                "AI_API_URL": "http://127.0.0.1:1/v1",
-                "PATH": os.environ["PATH"],
-                "HOME": home,
-            },
-            timeout=5,
-        )
-        self.assertEqual(process.returncode, 2)
-        self.assertIn("malformed line", process.stderr)
-
-    def test_config_file_values_pass_through_validation(self):
-        home = self.make_home("AI_TOOL_ROUNDS=1025\n")
+    def test_settings_file_values_pass_through_validation(self):
+        home = self.make_settings_home('{\n  "env": {\n    "AI_TOOL_ROUNDS": "1025"\n  }\n}\n')
         process = subprocess.run(
             [EXECUTABLE],
             input="diagnose\n\n/exit\n\n",
@@ -2134,15 +2098,15 @@ class AgentTests(AgentHarness):
         self.assertEqual(process.returncode, 2)
         self.assertIn("AI_TOOL_ROUNDS is invalid", process.stdout + process.stderr)
 
-    def test_config_file_api_key_permission_warning(self):
-        home = self.make_home("AI_API_KEY=secret\n", mode=0o644)
+    def test_settings_file_api_key_permission_warning(self):
+        home = self.make_settings_home(
+            '{\n  "env": {\n    "AI_API_KEY": "secret"\n  }\n}\n', mode=0o644
+        )
         result, _ = self.run_config_agent(home)
         self.assertIn("world-readable", result.stderr)
-        os.chmod(os.path.join(home, ".ai", "config"), 0o600)
+        os.chmod(os.path.join(home, ".ai", "settings.json"), 0o600)
         result, _ = self.run_config_agent(home)
         self.assertNotIn("world-readable", result.stderr)
-
-    # -- ~/.ai/settings.json ----------------------------------------------
 
     def test_settings_file_supplies_settings(self):
         home = self.make_settings_home(
@@ -2151,7 +2115,6 @@ class AgentTests(AgentHarness):
         result, _ = self.run_config_agent(home)
         self.assertIn("Model: json model", result.stdout)
         self.assertIn("tool rounds: 9", result.stdout)
-        self.assertNotIn("legacy", result.stderr)
 
     def test_settings_file_tilde_directory_grant(self):
         # additionalDirectories expands ~ against $HOME at parse and
@@ -2256,7 +2219,6 @@ class AgentTests(AgentHarness):
         result, _ = self.run_config_agent(home)
         self.assertIn("Model: glm-5.3", result.stdout)
         self.assertIn("tool rounds: 128", result.stdout)
-        self.assertNotIn("legacy", result.stderr)
 
     def test_settings_file_top_level_env_key_names_the_move(self):
         # A known environment key at the top level is the flat layout an
@@ -2312,22 +2274,6 @@ class AgentTests(AgentHarness):
         self.assertEqual(process.returncode, 2)
         self.assertIn("env in", process.stderr)
         self.assertIn("must be an object", process.stderr)
-
-    def test_settings_file_wins_over_legacy_config(self):
-        home = self.make_home("AI_MODEL=legacy-model\n")
-        os.makedirs(os.path.join(home, ".ai"), exist_ok=True)
-        with open(os.path.join(home, ".ai", "settings.json"), "w") as handle:
-            handle.write('{\n  "env": {\n    "AI_MODEL": "json-model"\n  }\n}\n')
-        result, _ = self.run_config_agent(home)
-        self.assertIn("Model: json-model", result.stdout)
-        self.assertNotIn("legacy-model", result.stdout)
-        self.assertNotIn("legacy", result.stderr)
-
-    def test_legacy_config_notice_names_the_new_file(self):
-        home = self.make_home("AI_MODEL=legacy-model\n")
-        result, _ = self.run_config_agent(home)
-        self.assertIn("Model: legacy-model", result.stdout)
-        self.assertIn("settings.json", result.stderr)
 
     def test_add_dir_appends_to_the_settings_grants(self):
         # Both grant sources ride one run: the settings list registers

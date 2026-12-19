@@ -42,10 +42,11 @@ AI_API_KEY="sk-local-master-key" \
 ```
 
 Persistent, for every run: write `AI_API_URL` and `AI_API_KEY` into
-`~/.ai/config` (`ai --init-config` writes the commented, mode-600
-template) and set `AI_MODEL=qwen-coder` there too, or keep passing
-`-m` per run. With `AI_MODEL=glm-5.3` the agent rides the same lab
-backend its default `~/.ai/config` points at, two proxy hops deeper:
+`~/.ai/settings.json` — inside its `env` object (`ai --init-config`
+writes the mode-600 template) — and set `AI_MODEL=qwen-coder` there
+too, or keep passing `-m` per run. With `AI_MODEL=glm-5.3` the agent
+rides the same lab backend its default `~/.ai/settings.json` points
+at, two proxy hops deeper:
 ai → litellm (4000) → ai-proxy (8090) → upstream — the upstream
 address lives only in the ai-proxy's git-ignored `.env`.
 

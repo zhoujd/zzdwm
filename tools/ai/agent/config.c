@@ -10,9 +10,7 @@
    hint to move it under env, so the flat layout an older scaffold
    wrote surfaces on the next run instead of lingering. AI_SUBAGENT is
    an internal parent-to-child marker and OPENAI_API_KEY an
-   environment fallback, so neither is accepted here. The legacy
-   ~/.ai/config is still read when the new file is absent, so nothing
-   breaks on upgrade. */
+   environment fallback, so neither is accepted here. */
 
 #define _GNU_SOURCE
 
@@ -81,36 +79,6 @@ static const char config_template[] =
     "    \"additionalDirectories\": []\n"
     "  }\n"
     "}\n";
-
-static void
-trim_spaces (char *text)
-{
-  size_t length = strlen (text);
-  size_t start = 0;
-
-  while (start < length && (text[start] == ' ' || text[start] == '\t'))
-    start++;
-  while (
-      length > start
-      && (text[length - 1] == ' ' || text[length - 1] == '\t' || text[length - 1] == '\r' || text[length - 1] == '\n'))
-    length--;
-  memmove (text, text + start, length - start);
-  text[length - start] = 0;
-}
-
-static void
-strip_quotes (char *text)
-{
-  size_t length = strlen (text);
-
-  if (length < 2)
-    return;
-  if ((text[0] == '"' && text[length - 1] == '"') || (text[0] == '\'' && text[length - 1] == '\''))
-    {
-      memmove (text, text + 1, length - 2);
-      text[length - 2] = 0;
-    }
-}
 
 const char *
 config_value (const char *key)
@@ -296,10 +264,9 @@ load_env (const cJSON *env, const char *path)
 }
 
 /* The whole settings file, parsed with the vendored cJSON: the env
-   object's strings land in the same store the legacy reader fills, so
-   every validation and precedence rule downstream is unchanged.
-   Duplicate keys keep the last one, the same way duplicate lines
-   did. */
+   object's strings land in one flat store, so every validation and
+   precedence rule downstream applies uniformly. Duplicate keys keep
+   the last one. */
 static int
 load_settings (const char *path)
 {
@@ -421,83 +388,21 @@ warn_if_key_readable (const char *path)
     fprintf (stderr, "warning: %s is group- or world-readable and holds the API key; chmod 600 it\n", path);
 }
 
-/* The legacy ~/.ai/config reader: KEY=VALUE lines with # comments,
-   kept verbatim for the upgrade path. */
-static int
-load_legacy (const char *path)
-{
-  char line[1024];
-  FILE *file;
-
-  file = fopen (path, "r");
-  if (file == NULL)
-    return 0;
-  fprintf (stderr, "note: reading the legacy ~/.ai/config; the settings now live in ~/.ai/settings.json — "
-                   "move them there (an env object of the same keys, permissions.additionalDirectories "
-                   "lists extra directories)\n");
-  while (fgets (line, sizeof (line), file) != NULL)
-    {
-      char *equals;
-
-      trim_spaces (line);
-      if (line[0] == 0 || line[0] == '#')
-        continue;
-      equals = strchr (line, '=');
-      if (equals == NULL)
-        {
-          fprintf (stderr, "error: malformed line in ~/.ai/config: %s\n", line);
-          fclose (file);
-          return -1;
-        }
-      *equals = 0;
-      trim_spaces (line);
-      trim_spaces (equals + 1);
-      strip_quotes (equals + 1);
-      if (!config_known (line) || strlen (line) >= sizeof (config_entries[0].key))
-        {
-          fprintf (stderr, "error: unknown key %s in ~/.ai/config\n", line);
-          fclose (file);
-          return -1;
-        }
-      if (strlen (equals + 1) >= MAX_CONFIG_VALUE)
-        {
-          fprintf (stderr, "error: value for %s in ~/.ai/config is too long\n", line);
-          fclose (file);
-          return -1;
-        }
-      if (config_store (line, equals + 1) < 0)
-        {
-          fprintf (stderr, "error: cannot store setting %s from ~/.ai/config\n", line);
-          fclose (file);
-          return -1;
-        }
-    }
-  fclose (file);
-  warn_if_key_readable (path);
-  return 0;
-}
-
 int
 config_load (void)
 {
   const char *home = getenv ("HOME");
   char settings[PATH_MAX];
-  char legacy[PATH_MAX];
   int loaded;
 
   if (home == NULL || home[0] == 0)
     return 0;
-  if (snprintf (settings, sizeof (settings), "%s/.ai/settings.json", home) >= (int)sizeof (settings)
-      || snprintf (legacy, sizeof (legacy), "%s/.ai/config", home) >= (int)sizeof (legacy))
+  if (snprintf (settings, sizeof (settings), "%s/.ai/settings.json", home) >= (int)sizeof (settings))
     return 0;
   loaded = load_settings (settings);
-  if (loaded != 0)
-    {
-      if (loaded > 0)
-        warn_if_key_readable (settings);
-      return loaded < 0 ? -1 : 0;
-    }
-  return load_legacy (legacy);
+  if (loaded > 0)
+    warn_if_key_readable (settings);
+  return loaded < 0 ? -1 : 0;
 }
 
 int

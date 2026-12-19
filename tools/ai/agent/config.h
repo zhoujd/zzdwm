@@ -4,16 +4,13 @@
 
 /* Load the user-level settings once. ~/.ai/settings.json is the file:
    an env object holding the ten environment-name keys with string
-   values that parse exactly as the old KEY=VALUE lines did, and a
-   permissions object whose additionalDirectories array lists
-   directories granted read-write outside the -C workspace, with ~
-   expanded against $HOME. An unknown key at either level, an unknown
-   permissions member, a non-string value, malformed JSON, an
+   values, and a permissions object whose additionalDirectories array
+   lists directories granted read-write outside the -C workspace, with
+   ~ expanded against $HOME. An unknown key at either level, an
+   unknown permissions member, a non-string value, malformed JSON, an
    oversized value, or an oversized file is reported on stderr and
    returns -1; a known environment key at the top level is refused
-   with a hint to move it under env. When the new file is absent but
-   the legacy ~/.ai/config exists, the old KEY=VALUE file is read as
-   before and a notice names the migration; a missing HOME or an
+   with a hint to move it under env. A missing HOME or an absent or
    unreadable file is not an error — the environment and defaults
    stand. */
 int config_load (void);
