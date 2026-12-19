@@ -213,9 +213,13 @@ class JobTests(AgentHarness):
 
     @unittest.skipUnless(landlock_supported(), "kernel predates Landlock")
     def test_start_job_landlock_confines_home_write(self):
-        probe = os.path.join(os.environ["HOME"], "ai-landlock-probe")
-        if os.path.exists(probe):
-            os.unlink(probe)
+        # The probe needs a home outside every granted root, but the
+        # real HOME carries the operator's settings file, which the
+        # parser can refuse at startup; a scratch home parked under the
+        # real one keeps the confinement target outside the workspace
+        # and the run's roots without reading the operator's ~/.ai.
+        home = self.make_settings_home(base=os.path.expanduser("~"))
+        probe = os.path.join(home, "ai-landlock-probe")
         workspace = self.make_workspace({"keep": "x"})
         result, endpoint = self.run_agent(
             [
@@ -227,7 +231,7 @@ class JobTests(AgentHarness):
             "go\n\na\n\na\n\n/exit\n\n",
             workspace=workspace,
             delay=0.5,
-            extra_env={"HOME": os.environ["HOME"]},
+            extra_env={"HOME": home},
         )
         status_reply = self.tool_replies(endpoint, 2)[-1]["content"]
         self.assertIn("Permission denied", status_reply)

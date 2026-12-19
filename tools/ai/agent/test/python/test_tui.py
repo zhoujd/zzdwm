@@ -369,7 +369,7 @@ class TuiTests(AgentHarness):
             server = f"ai-tui-options-{os.getpid()}"
             quiet_tmux_kill_server()
             self.addCleanup(quiet_tmux_kill_server)
-            environment = os.environ.copy()
+            environment = self.child_env()
             environment["AI_API_URL"] = f"http://127.0.0.1:{endpoint.port}/v1"
             environment["AI_TIMEOUT_SECONDS"] = "2"
             environment["AI_COMMAND_TIMEOUT_SECONDS"] = "2"
@@ -414,7 +414,7 @@ class TuiTests(AgentHarness):
             server = f"ai-tui-workspace-{os.getpid()}"
             quiet_tmux_kill_server()
             self.addCleanup(quiet_tmux_kill_server)
-            environment = os.environ.copy()
+            environment = self.child_env()
             environment.update(
                 {
                     "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -475,7 +475,7 @@ class TuiTests(AgentHarness):
             server = f"ai-tui-add-dir-{os.getpid()}"
             quiet_tmux_kill_server()
             self.addCleanup(quiet_tmux_kill_server)
-            environment = os.environ.copy()
+            environment = self.child_env()
             environment.update(
                 {
                     "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -528,7 +528,7 @@ class TuiTests(AgentHarness):
         server = f"ai-tui-timeout-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -634,7 +634,7 @@ class TuiTests(AgentHarness):
         server = f"ai-tui-think-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -687,7 +687,7 @@ class TuiTests(AgentHarness):
             server = f"ai-tui-load-{os.getpid()}"
             quiet_tmux_kill_server()
             self.addCleanup(quiet_tmux_kill_server)
-            environment = os.environ.copy()
+            environment = self.child_env()
             environment.update(
                 {
                     "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -746,7 +746,7 @@ class TuiTests(AgentHarness):
         self.addCleanup(endpoint.close)
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -810,7 +810,7 @@ class TuiTests(AgentHarness):
         self.addCleanup(endpoint.thread.join, timeout=2)
         self.addCleanup(endpoint.close)
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -906,7 +906,7 @@ class TuiTests(AgentHarness):
         self.addCleanup(endpoint.thread.join, timeout=2)
         self.addCleanup(endpoint.close)
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -1070,7 +1070,7 @@ class TuiTests(AgentHarness):
         self.addCleanup(endpoint.close)
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -1162,7 +1162,7 @@ class TuiTests(AgentHarness):
         self.addCleanup(endpoint.close)
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -1322,7 +1322,7 @@ class TuiTests(AgentHarness):
             server = f"ai-tui-undo-{os.getpid()}"
             quiet_tmux_kill_server()
             self.addCleanup(quiet_tmux_kill_server)
-            environment = os.environ.copy()
+            environment = self.child_env()
             environment.update(
                 {
                     "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -1399,7 +1399,7 @@ class TuiTests(AgentHarness):
         server = f"ai-tui-quiet-fold-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -1466,7 +1466,7 @@ class TuiTests(AgentHarness):
         server = f"ai-tui-wrap-color-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -1568,7 +1568,7 @@ class TuiTests(AgentHarness):
         server = f"ai-tui-cap-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -1671,7 +1671,7 @@ class TuiTests(AgentHarness):
         server = f"ai-tui-tasks-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -1725,7 +1725,7 @@ class TuiTests(AgentHarness):
         server = f"ai-tui-tasks-clear-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -1794,7 +1794,7 @@ class TuiTests(AgentHarness):
         server = f"ai-tui-tasks-wrap-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -1851,7 +1851,7 @@ class TuiTests(AgentHarness):
         server = f"ai-tui-test-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -1894,7 +1894,7 @@ class TuiTests(AgentHarness):
         server = f"ai-tui-kill-word-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -1947,7 +1947,7 @@ class TuiTests(AgentHarness):
         server = f"ai-tui-cursor-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -2012,7 +2012,7 @@ class TuiTests(AgentHarness):
         server = f"ai-tui-rune-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -2062,7 +2062,7 @@ class TuiTests(AgentHarness):
         server = f"ai-tui-command-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -2131,7 +2131,7 @@ class TuiTests(AgentHarness):
             server = f"ai-tui-patch-{os.getpid()}"
             quiet_tmux_kill_server()
             self.addCleanup(quiet_tmux_kill_server)
-            environment = os.environ.copy()
+            environment = self.child_env()
             environment.update(
                 {
                     "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -2210,7 +2210,7 @@ class TuiTests(AgentHarness):
         server = f"ai-tui-banner-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment["AI_API_URL"] = "http://127.0.0.1:1/v1"
         subprocess.run(
             [
@@ -2254,11 +2254,12 @@ class TuiTests(AgentHarness):
         self.assertIn('"AI_MODEL": "glm-5.3"', content)
         self.assertTrue(content.startswith("{"))
         self.assertIsInstance(json.loads(content), dict)
+        self.assertEqual(json.loads(content)["env"]["AI_LANDLOCK"], "1")
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
         self.assertEqual(os.stat(os.path.join(home, ".ai")).st_mode & 0o777, 0o700)
 
     def test_tui_init_config_refuses_overwrite(self):
-        home = self.make_settings_home('{\n  "AI_MODEL": "keep"\n}\n')
+        home = self.make_settings_home('{\n  "env": {\n    "AI_MODEL": "keep"\n  }\n}\n')
         process = subprocess.run(
             [EXECUTABLE, "tui", "--init-config"],
             text=True,
@@ -2269,7 +2270,7 @@ class TuiTests(AgentHarness):
         self.assertEqual(process.returncode, 1)
         self.assertIn("already exists", process.stderr)
         with open(os.path.join(home, ".ai", "settings.json"), encoding="utf-8") as handle:
-            self.assertEqual(handle.read(), '{\n  "AI_MODEL": "keep"\n}\n')
+            self.assertEqual(handle.read(), '{\n  "env": {\n    "AI_MODEL": "keep"\n  }\n}\n')
 
     def run_tui_session_verb(self, args, workspace):
         # The TUI parses its own flag set, so the verbs settle there too
@@ -2370,7 +2371,7 @@ class TuiTests(AgentHarness):
         server = f"ai-tui-continue-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -2426,7 +2427,7 @@ class TuiTests(AgentHarness):
         server = f"ai-tui-session-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -2543,7 +2544,7 @@ class TuiTests(AgentHarness):
         server = f"ai-tui-wait-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -2594,7 +2595,7 @@ class TuiTests(AgentHarness):
             server = f"ai-tui-round-{os.getpid()}"
             quiet_tmux_kill_server()
             self.addCleanup(quiet_tmux_kill_server)
-            environment = os.environ.copy()
+            environment = self.child_env()
             environment.update(
                 {
                     "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -2640,7 +2641,7 @@ class TuiTests(AgentHarness):
         server = f"ai-tui-reconnect-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{port}/v1",
@@ -2699,7 +2700,7 @@ class TuiTests(AgentHarness):
         server = f"ai-tui-jobs-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -2753,7 +2754,7 @@ class TuiTests(AgentHarness):
         server = f"ai-tui-esc-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -2803,7 +2804,7 @@ class TuiTests(AgentHarness):
         server = f"ai-tui-stream-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -2865,7 +2866,7 @@ class TuiTests(AgentHarness):
         server = f"ai-tui-focus-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -2949,7 +2950,7 @@ class TuiTests(AgentHarness):
         server = f"ai-tui-trickle-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -3014,7 +3015,7 @@ class TuiTests(AgentHarness):
         server = f"ai-tui-partial-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -3082,7 +3083,7 @@ class TuiTests(AgentHarness):
         server = f"ai-tui-steer-silence-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",

@@ -661,7 +661,7 @@ class AgentTests(AgentHarness):
         server = f"ai-tty-clean-{os.getpid()}"
         quiet_tmux_kill_server()
         self.addCleanup(quiet_tmux_kill_server)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -2146,7 +2146,7 @@ class AgentTests(AgentHarness):
 
     def test_settings_file_supplies_settings(self):
         home = self.make_settings_home(
-            '{\n  "AI_MODEL": "json model",\n  "AI_TOOL_ROUNDS": "9"\n}\n'
+            '{\n  "env": {\n    "AI_MODEL": "json model",\n    "AI_TOOL_ROUNDS": "9"\n  }\n}\n'
         )
         result, _ = self.run_config_agent(home)
         self.assertIn("Model: json model", result.stdout)
@@ -2230,7 +2230,7 @@ class AgentTests(AgentHarness):
         self.assertIn("unknown permissions member", process.stderr)
 
     def test_settings_file_non_string_value_is_rejected(self):
-        home = self.make_settings_home('{\n  "AI_MODEL": 5\n}\n')
+        home = self.make_settings_home('{\n  "env": {\n    "AI_MODEL": 5\n  }\n}\n')
         process = subprocess.run(
             [EXECUTABLE],
             input="diagnose\n\n/exit\n\n",
@@ -2247,11 +2247,77 @@ class AgentTests(AgentHarness):
         self.assertIn("value for AI_MODEL", process.stderr)
         self.assertIn("must be a string", process.stderr)
 
+    def test_settings_file_empty_env_keeps_defaults(self):
+        # "env": {} is the neutral file: it parses cleanly and leaves
+        # every setting to the environment and the built-in defaults.
+        home = self.make_settings_home(
+            '{\n  "env": {},\n  "permissions": {\n    "additionalDirectories": []\n  }\n}\n'
+        )
+        result, _ = self.run_config_agent(home)
+        self.assertIn("Model: glm-5.3", result.stdout)
+        self.assertIn("tool rounds: 128", result.stdout)
+        self.assertNotIn("legacy", result.stderr)
+
+    def test_settings_file_top_level_env_key_names_the_move(self):
+        # A known environment key at the top level is the flat layout an
+        # older scaffold wrote; the error must say where it belongs
+        # instead of calling a real key unknown.
+        home = self.make_settings_home('{\n  "AI_MODEL": "flat"\n}\n')
+        process = subprocess.run(
+            [EXECUTABLE],
+            input="diagnose\n\n/exit\n\n",
+            text=True,
+            capture_output=True,
+            env={
+                "AI_API_URL": "http://127.0.0.1:1/v1",
+                "PATH": os.environ["PATH"],
+                "HOME": home,
+            },
+            timeout=5,
+        )
+        self.assertEqual(process.returncode, 2)
+        self.assertIn('AI_MODEL must move under "env"', process.stderr)
+
+    def test_settings_file_unknown_env_key_is_rejected(self):
+        home = self.make_settings_home('{\n  "env": {\n    "AI_MODELL": "x"\n  }\n}\n')
+        process = subprocess.run(
+            [EXECUTABLE],
+            input="diagnose\n\n/exit\n\n",
+            text=True,
+            capture_output=True,
+            env={
+                "AI_API_URL": "http://127.0.0.1:1/v1",
+                "PATH": os.environ["PATH"],
+                "HOME": home,
+            },
+            timeout=5,
+        )
+        self.assertEqual(process.returncode, 2)
+        self.assertIn("unknown key AI_MODELL in env", process.stderr)
+
+    def test_settings_file_env_must_be_an_object(self):
+        home = self.make_settings_home('{\n  "env": "glm-5.3"\n}\n')
+        process = subprocess.run(
+            [EXECUTABLE],
+            input="diagnose\n\n/exit\n\n",
+            text=True,
+            capture_output=True,
+            env={
+                "AI_API_URL": "http://127.0.0.1:1/v1",
+                "PATH": os.environ["PATH"],
+                "HOME": home,
+            },
+            timeout=5,
+        )
+        self.assertEqual(process.returncode, 2)
+        self.assertIn("env in", process.stderr)
+        self.assertIn("must be an object", process.stderr)
+
     def test_settings_file_wins_over_legacy_config(self):
         home = self.make_home("AI_MODEL=legacy-model\n")
         os.makedirs(os.path.join(home, ".ai"), exist_ok=True)
         with open(os.path.join(home, ".ai", "settings.json"), "w") as handle:
-            handle.write('{\n  "AI_MODEL": "json-model"\n}\n')
+            handle.write('{\n  "env": {\n    "AI_MODEL": "json-model"\n  }\n}\n')
         result, _ = self.run_config_agent(home)
         self.assertIn("Model: json-model", result.stdout)
         self.assertNotIn("legacy-model", result.stdout)
@@ -2311,6 +2377,7 @@ class AgentTests(AgentHarness):
         self.assertTrue(content.startswith("{"))
         # The scaffold is real JSON, so it round-trips through a parser.
         settings = json.loads(content)
+        self.assertEqual(settings["env"]["AI_MODEL"], "glm-5.3")
         self.assertEqual(settings["permissions"]["additionalDirectories"], [])
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
         self.assertEqual(os.stat(os.path.join(home, ".ai")).st_mode & 0o777, 0o700)
@@ -2324,7 +2391,7 @@ class AgentTests(AgentHarness):
         self.assertIn("tool rounds: 128", result.stdout)
 
     def test_init_config_refuses_overwrite(self):
-        home = self.make_settings_home('{\n  "AI_MODEL": "keep"\n}\n')
+        home = self.make_settings_home('{\n  "env": {\n    "AI_MODEL": "keep"\n  }\n}\n')
         process = subprocess.run(
             [EXECUTABLE, "--init-config"],
             text=True,
@@ -2335,7 +2402,7 @@ class AgentTests(AgentHarness):
         self.assertEqual(process.returncode, 1)
         self.assertIn("already exists", process.stderr)
         with open(os.path.join(home, ".ai", "settings.json"), encoding="utf-8") as handle:
-            self.assertEqual(handle.read(), '{\n  "AI_MODEL": "keep"\n}\n')
+            self.assertEqual(handle.read(), '{\n  "env": {\n    "AI_MODEL": "keep"\n  }\n}\n')
 
     def test_init_config_requires_home(self):
         process = subprocess.run(

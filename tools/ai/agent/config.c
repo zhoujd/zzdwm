@@ -1,14 +1,18 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ~/.ai/settings.json: user-level settings. The ten environment-name
-   keys keep their names and string semantics at the top level, so the
-   four-layer precedence carries over unchanged, and the permissions
-   object holds the additionalDirectories grants. An unknown key, an
-   unknown permissions member, or malformed JSON is a hard error
-   because a silently ignored typo is a setting that quietly never
-   applies. AI_SUBAGENT is an internal parent-to-child marker and
-   OPENAI_API_KEY an environment fallback, so neither is accepted
-   here. The legacy ~/.ai/config is still read when the new file is
-   absent, so nothing breaks on upgrade. */
+   keys keep their names and string semantics inside an "env" object,
+   so the four-layer precedence carries over unchanged, and the
+   permissions object holds the additionalDirectories grants. An
+   unknown key — at the top level or inside env — an unknown
+   permissions member, or malformed JSON is a hard error because a
+   silently ignored typo is a setting that quietly never applies. A
+   known environment key sitting at the top level is refused with a
+   hint to move it under env, so the flat layout an older scaffold
+   wrote surfaces on the next run instead of lingering. AI_SUBAGENT is
+   an internal parent-to-child marker and OPENAI_API_KEY an
+   environment fallback, so neither is accepted here. The legacy
+   ~/.ai/config is still read when the new file is absent, so nothing
+   breaks on upgrade. */
 
 #define _GNU_SOURCE
 
@@ -61,16 +65,18 @@ static int config_directory_count;
    the model. */
 static const char config_template[] =
     "{\n"
-    "  \"AI_API_URL\": \"" DEFAULT_ENDPOINT "\",\n"
-    "  \"AI_MODEL\": \"glm-5.3\",\n"
-    "  \"AI_API_KEY\": \"\",\n"
-    "  \"AI_TIMEOUT_SECONDS\": \"300\",\n"
-    "  \"AI_COMMAND_TIMEOUT_SECONDS\": \"600\",\n"
-    "  \"AI_TOOL_ROUNDS\": \"128\",\n"
-    "  \"AI_WRAPUP_ROUNDS\": \"16\",\n"
-    "  \"AI_THINKING\": \"\",\n"
-    "  \"AI_STREAM\": \"1\",\n"
-    "  \"AI_LANDLOCK\": \"1\",\n"
+    "  \"env\": {\n"
+    "    \"AI_API_URL\": \"" DEFAULT_ENDPOINT "\",\n"
+    "    \"AI_MODEL\": \"glm-5.3\",\n"
+    "    \"AI_API_KEY\": \"\",\n"
+    "    \"AI_TIMEOUT_SECONDS\": \"300\",\n"
+    "    \"AI_COMMAND_TIMEOUT_SECONDS\": \"600\",\n"
+    "    \"AI_TOOL_ROUNDS\": \"128\",\n"
+    "    \"AI_WRAPUP_ROUNDS\": \"16\",\n"
+    "    \"AI_THINKING\": \"\",\n"
+    "    \"AI_STREAM\": \"1\",\n"
+    "    \"AI_LANDLOCK\": \"1\"\n"
+    "  },\n"
     "  \"permissions\": {\n"
     "    \"additionalDirectories\": []\n"
     "  }\n"
@@ -255,10 +261,45 @@ load_permissions (const cJSON *permissions, const char *home)
   return 0;
 }
 
-/* The whole settings file, parsed with the vendored cJSON: top-level
-   strings land in the same store the legacy reader fills, so every
-   validation and precedence rule downstream is unchanged. Duplicate
-   keys keep the last one, the same way duplicate lines did. */
+/* The env object: every member must be a known environment key with a
+   string value, so a typo inside env is the same hard error a
+   top-level typo is. */
+static int
+load_env (const cJSON *env, const char *path)
+{
+  const cJSON *member;
+
+  cJSON_ArrayForEach (member, env)
+    {
+      if (!config_known (member->string))
+        {
+          fprintf (stderr, "error: unknown key %s in env in %s\n", member->string, path);
+          return -1;
+        }
+      if (!cJSON_IsString (member))
+        {
+          fprintf (stderr, "error: value for %s in env in %s must be a string\n", member->string, path);
+          return -1;
+        }
+      if (strlen (cJSON_GetStringValue (member)) >= MAX_CONFIG_VALUE)
+        {
+          fprintf (stderr, "error: value for %s in env in %s is too long\n", member->string, path);
+          return -1;
+        }
+      if (config_store (member->string, cJSON_GetStringValue (member)) < 0)
+        {
+          fprintf (stderr, "error: cannot store setting %s from %s\n", member->string, path);
+          return -1;
+        }
+    }
+  return 0;
+}
+
+/* The whole settings file, parsed with the vendored cJSON: the env
+   object's strings land in the same store the legacy reader fills, so
+   every validation and precedence rule downstream is unchanged.
+   Duplicate keys keep the last one, the same way duplicate lines
+   did. */
 static int
 load_settings (const char *path)
 {
@@ -321,6 +362,21 @@ load_settings (const char *path)
     }
   cJSON_ArrayForEach (item, root)
     {
+      if (strcmp (item->string, "env") == 0)
+        {
+          if (!cJSON_IsObject (item))
+            {
+              fprintf (stderr, "error: env in %s must be an object\n", path);
+              cJSON_Delete (root);
+              return -1;
+            }
+          if (load_env (item, path) < 0)
+            {
+              cJSON_Delete (root);
+              return -1;
+            }
+          continue;
+        }
       if (strcmp (item->string, "permissions") == 0)
         {
           if (!cJSON_IsObject (item))
@@ -336,30 +392,15 @@ load_settings (const char *path)
             }
           continue;
         }
-      if (!config_known (item->string))
+      if (config_known (item->string))
         {
-          fprintf (stderr, "error: unknown key %s in %s\n", item->string, path);
+          fprintf (stderr, "error: %s must move under \"env\" in %s\n", item->string, path);
           cJSON_Delete (root);
           return -1;
         }
-      if (!cJSON_IsString (item))
-        {
-          fprintf (stderr, "error: value for %s in %s must be a string\n", item->string, path);
-          cJSON_Delete (root);
-          return -1;
-        }
-      if (strlen (cJSON_GetStringValue (item)) >= MAX_CONFIG_VALUE)
-        {
-          fprintf (stderr, "error: value for %s in %s is too long\n", item->string, path);
-          cJSON_Delete (root);
-          return -1;
-        }
-      if (config_store (item->string, cJSON_GetStringValue (item)) < 0)
-        {
-          fprintf (stderr, "error: cannot store setting %s from %s\n", item->string, path);
-          cJSON_Delete (root);
-          return -1;
-        }
+      fprintf (stderr, "error: unknown key %s in %s\n", item->string, path);
+      cJSON_Delete (root);
+      return -1;
     }
   cJSON_Delete (root);
   return 1;
@@ -392,7 +433,7 @@ load_legacy (const char *path)
   if (file == NULL)
     return 0;
   fprintf (stderr, "note: reading the legacy ~/.ai/config; the settings now live in ~/.ai/settings.json — "
-                   "move them there (JSON object of the same keys, permissions.additionalDirectories "
+                   "move them there (an env object of the same keys, permissions.additionalDirectories "
                    "lists extra directories)\n");
   while (fgets (line, sizeof (line), file) != NULL)
     {

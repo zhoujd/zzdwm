@@ -50,30 +50,34 @@ built-in defaults. The environment carries the same keys either way:
   lexical path filter alone.
 
 The same keys can live in `~/.ai/settings.json` — a JSON object whose
-top-level members are the ten environment names above with string
-values that parse exactly the same way — so a machine points every
-`ai` at its endpoint and model without shell-profile exports; a
-duplicate key keeps its last one. The environment is per-invocation
-and outranks the file, and flags outrank both. A `permissions` object
-holds `additionalDirectories`: an array of path strings, each granted
-read-write outside the `-C` workspace for the run (see
-doc/workspace.md); `~` alone or an `~/` prefix expands against
-`$HOME`, any other spelling stays literal. A missing `HOME` or an
-absent file is silently ignored — cron, daemons, and fresh installs
-behave as before — while anything else is a startup error naming the
-key or member: malformed JSON, an unknown key, an unknown
-`permissions` member, a non-string value, a non-array
-`additionalDirectories`, or an oversized value or file. An
-`additionalDirectories` entry that fails to resolve at startup is the
-same hard exit, described in doc/workspace.md. The file can hold
-`AI_API_KEY` in plaintext, so create it mode 600; the agent warns when
-it carries a non-empty key and is group- or world-readable.
-`OPENAI_API_KEY` (a compatibility fallback) and `AI_SUBAGENT` (an
-internal parent-to-child marker) are environment-only and never read
-from the file.
+`env` object holds the ten environment names above with string values
+that parse exactly the same way — so a machine points every `ai` at
+its endpoint and model without shell-profile exports; a duplicate key
+keeps its last one, and an empty `env` object is the neutral file that
+leaves every setting to the environment and the defaults. The
+environment is per-invocation and outranks the file, and flags outrank
+both. A `permissions` object holds `additionalDirectories`: an array
+of path strings, each granted read-write outside the `-C` workspace
+for the run (see doc/workspace.md); `~` alone or an `~/` prefix
+expands against `$HOME`, any other spelling stays literal. A missing
+`HOME` or an absent file is silently ignored — cron, daemons, and
+fresh installs behave as before — while anything else is a startup
+error naming the key or member: malformed JSON, an unknown key at
+either level, an unknown `permissions` member, a non-string value, a
+non-object `env`, a non-array `additionalDirectories`, or an oversized
+value or file. A known environment key sitting at the top level — the
+flat layout an earlier scaffold wrote — is refused with a hint to
+move it under `env`, so an old file surfaces on the next run instead
+of lingering. An `additionalDirectories` entry that fails to resolve
+at startup is the same hard exit, described in doc/workspace.md. The
+file can hold `AI_API_KEY` in plaintext, so create it mode 600; the
+agent warns when it carries a non-empty key and is group- or
+world-readable. `OPENAI_API_KEY` (a compatibility fallback) and
+`AI_SUBAGENT` (an internal parent-to-child marker) are
+environment-only and never read from the file.
 
 `ai --init-config` writes `~/.ai/settings.json` as a template — every
-key with its built-in default value and an empty
+key with its built-in default value inside `env`, and an empty
 `permissions.additionalDirectories`, mode 600 inside a mode 700
 `~/.ai`, private by construction — and exits; it refuses to overwrite
 an existing file, and because every default value is the built-in

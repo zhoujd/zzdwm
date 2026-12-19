@@ -46,6 +46,10 @@ height (the TUI shows only the banner's tail).
 
 ```json
 {
+  "env": {
+    "AI_API_URL": "http://10.0.0.5:8090/v1/chat/completions",
+    "AI_MODEL": "glm-5.3"
+  },
   "permissions": {
     "additionalDirectories": [
       "/opt/shared",
@@ -56,7 +60,7 @@ height (the TUI shows only the banner's tail).
 ```
 
 `~` alone or an `~/` prefix expands against `$HOME`. The ten environment
-keys share the file's top level; the full shape is in
+keys live inside the file's `env` object; the full shape is in
 `tools/ai/agent/doc/config.md`.
 
 ### CLI Flag (`--add-dir`)

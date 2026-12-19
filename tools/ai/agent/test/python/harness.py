@@ -412,6 +412,18 @@ class AgentHarness(unittest.TestCase):
             self._scratch_home = home
         return home
 
+    def child_env(self):
+        # os.environ.copy() with HOME pinned to the scratch home. A bare
+        # copy hands the child the developer's real ~/.ai/settings.json,
+        # so every value the test does not override — model, thinking,
+        # timeouts — comes from the operator's machine, and a real file
+        # the parser rejects aborts the child before its first keystroke.
+        # Tests needing a different home keep setting HOME after the
+        # copy.
+        environment = os.environ.copy()
+        environment["HOME"] = self.scratch_home()
+        return environment
+
     def session_store(self, workspace):
         # The store directory the agent derives for a workspace: HOME,
         # the projects level, and the slug — the workspace path with

@@ -2562,7 +2562,7 @@ class ToolTests(AgentHarness):
         ])
         self.addCleanup(endpoint.thread.join, timeout=2)
         self.addCleanup(endpoint.close)
-        environment = os.environ.copy()
+        environment = self.child_env()
         environment.update(
             {
                 "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
