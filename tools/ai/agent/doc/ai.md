@@ -4,7 +4,7 @@
 * [Starting](starting.md)
 * [One-Shot Mode](one-shot.md)
 * [The TUI](tui.md)
-* [The Standalone Editor](editor.md)
+* [The Editor](editor.md)
 * [Workspace and Sandbox](workspace.md)
 * [Sessions](sessions.md)
 * [Commands and Approvals](commands.md)
