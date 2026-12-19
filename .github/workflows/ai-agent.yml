@@ -6,11 +6,13 @@ on:
     paths:
       - ".github/workflows/ai-agent.yml"
       - "tools/ai/agent/**"
+      - "libexec/ai/**"
   pull_request:
     branches: [master]
     paths:
       - ".github/workflows/ai-agent.yml"
       - "tools/ai/agent/**"
+      - "libexec/ai/**"
   workflow_dispatch:
 
 permissions:
@@ -50,7 +52,6 @@ jobs:
       - name: Build and test static agent
         run: |
           make clean
-          make
           make test LDFLAGS='-static -s -Wl,-w -Wl,-z,relro,-z,now,-z,noexecstack'
 
       - name: Smoke-test agent
