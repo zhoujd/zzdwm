@@ -1555,7 +1555,12 @@ run_endpoint_wait (const char *raw_body, size_t raw_length, const char **respons
           {
             long waited = (long)(time (NULL) - heartbeat_start);
 
-            if (waited != heartbeat_shown && waited % HEARTBEAT_SECONDS == 0)
+            /* Threshold, not a modulo on the second count: a modulo needs
+               one poll inside each exact HEARTBEAT_SECONDS bucket, so a
+               single scheduling stall bridging the bucket dropped the
+               heartbeat entirely; the threshold lets the first tick at or
+               after the interval show, reading merely late. */
+            if (waited - (long)heartbeat_shown >= HEARTBEAT_SECONDS)
               {
                 /* The heartbeat hook owns the placement: a dedicated row
                    above the live steering input on a terminal, in place
