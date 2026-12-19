@@ -1399,76 +1399,106 @@ display_agent_line (const char *line)
   handle_agent_prompt (line);
 }
 
+/* End byte of the soft-wrapped visual row that starts at `start`: the
+   next newline, the end of the buffer, or the first rune that no longer
+   fits the input window's text area. */
+static size_t
+input_row_end (const EditorBuffer *input, size_t start, size_t wrap_width)
+{
+  size_t end = start;
+  size_t column = 0;
+
+  while (end < input->length && input->text[end] != '\n')
+    {
+      Rune rune;
+      int rune_length = chartorune (&rune, (char *)input->text + end);
+      int rune_width = wcwidth ((wchar_t)rune);
+
+      if (rune_width < 0)
+        rune_width = 1;
+      if (column + (size_t)rune_width > wrap_width)
+        break;
+      column += (size_t)rune_width;
+      end += (size_t)(rune_length > 0 ? rune_length : 1);
+    }
+  if (end == start && end < input->length && input->text[end] != '\n')
+    {
+      /* A rune wider than a whole row never fits anywhere; emit it alone
+         rather than looping forever on an empty row. */
+      Rune rune;
+      int rune_length = chartorune (&rune, (char *)input->text + end);
+
+      end += (size_t)(rune_length > 0 ? rune_length : 1);
+    }
+  return end;
+}
+
 static void
 draw_input (const EditorBuffer *input)
 {
-  size_t line_start = 0;
-  size_t cursor_line_start = 0;
-  size_t visible_lines = 0;
-  size_t first_visible_line = 0;
-  size_t logical_line = 0;
-  size_t index;
-  size_t cursor_row = 0;
-  size_t cursor_visible_row = (size_t)-1;
-  int cursor_column = 0;
   size_t visible_height = (size_t)(BOTTOM_HEIGHT - 2);
+  /* One blank column of slack keeps the cursor clear of the border when
+     it sits at the end of a full row. */
+  size_t wrap_width = (size_t)(terminal_width - 3);
+  size_t cursor_row = 0;
+  size_t cursor_column = 0;
+  size_t cursor_visible_row = (size_t)-1;
+  size_t first_visible_row = 0;
+  size_t rows_drawn = 0;
+  size_t pos = 0;
+  size_t row = 0;
+  int cursor_found = 0;
 
-  for (index = 0; index <= input->length; index++)
+  /* Pass one: walk the soft-wrapped visual rows to find the row and
+     column the cursor sits on, so the view can scroll to keep the cursor
+     on screen however the text wraps. */
+  for (;;)
     {
-      if (index < input->cursor && input->text[index] == '\n')
+      size_t end = input_row_end (input, pos, wrap_width);
+
+      if (!cursor_found && input->cursor >= pos && input->cursor <= end)
         {
-          cursor_line_start = index + 1;
-          cursor_row++;
+          cursor_row = row;
+          cursor_column = (size_t)editor_span_width (input->text + pos, input->cursor - pos);
+          cursor_found = 1;
         }
+      if (end >= input->length)
+        break;
+      pos = input->text[end] == '\n' ? end + 1 : end;
+      row++;
     }
   if (cursor_row >= visible_height)
-    first_visible_line = cursor_row - visible_height + 1;
-  for (index = 0; index < input->length && logical_line < first_visible_line; index++)
-    if (input->text[index] == '\n')
-      {
-        line_start = index + 1;
-        logical_line++;
-      }
+    first_visible_row = cursor_row - visible_height + 1;
   werase (input_window);
   box (input_window, 0, 0);
   redraw_input_title ();
-  for (index = line_start; index <= input->length && visible_lines < visible_height;)
+  /* Pass two: draw the visible wrapped rows. A logical line that
+     outgrows the text area continues on the next visual row the way a
+     chat input box does, and once the cursor drops below the last
+     visible row the view scrolls instead of pinning the cursor to the
+     border; a wide rune never straddles two rows. */
+  for (row = 0, pos = 0; rows_drawn < visible_height; row++)
     {
-      size_t end = index;
-      int column = 0;
+      size_t end = input_row_end (input, pos, wrap_width);
 
-      while (end < input->length && input->text[end] != '\n')
+      if (row >= first_visible_row)
         {
-          Rune rune;
-          int rune_length = chartorune (&rune, (char *)input->text + end);
-          int rune_width = wcwidth ((wchar_t)rune);
-
-          if (rune_width < 0)
-            rune_width = 1;
-          if (column + rune_width <= terminal_width - 3)
-            mvwaddnstr (input_window, (int)visible_lines + 1, column + 1, input->text + end, (size_t)rune_length);
-          column += rune_width;
-          end += (size_t)(rune_length > 0 ? rune_length : 1);
+          if (end > pos)
+            mvwaddnstr (input_window, (int)rows_drawn + 1, 1, input->text + pos, (int)(end - pos));
+          if (row == cursor_row)
+            cursor_visible_row = rows_drawn;
+          rows_drawn++;
         }
-      if (visible_lines + first_visible_line == cursor_row)
-        {
-          cursor_visible_row = visible_lines;
-          cursor_column = editor_span_width (input->text + cursor_line_start, input->cursor - cursor_line_start);
-
-          if (cursor_column > terminal_width - 3)
-            cursor_column = terminal_width - 3;
-        }
-      visible_lines++;
-      if (end < input->length)
-        end++;
-      index = end;
+      if (end >= input->length)
+        break;
+      pos = input->text[end] == '\n' ? end + 1 : end;
     }
-  /* Place the cursor after the line loop: mvwaddnstr resets the window
-     cursor, so an in-loop wmove would only stick on the last line. */
-  if (input->length == 0)
+  /* Place the cursor after the row loop: mvwaddnstr resets the window
+     cursor, so an in-loop wmove would only stick on the last row. */
+  if (cursor_visible_row != (size_t)-1)
+    wmove (input_window, (int)cursor_visible_row + 1, (int)cursor_column + 1);
+  else
     wmove (input_window, 1, 1);
-  else if (cursor_visible_row != (size_t)-1)
-    wmove (input_window, (int)cursor_visible_row + 1, cursor_column + 1);
   wrefresh (input_window);
 }
 
