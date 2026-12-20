@@ -1765,6 +1765,14 @@ read_agent_output (int agent_stdout, int *agent_exited)
   refresh_content_panes ();
 }
 
+static int
+initialize_config (void)
+{
+  if (config_load () < 0)
+    return -1;
+  return 0;
+}
+
 int
 tui_main (int argc, char **argv)
 {
@@ -1780,6 +1788,8 @@ tui_main (int argc, char **argv)
   int status;
 
   if (parse_arguments (argc, argv) < 0)
+    return 2;
+  if (initialize_config () < 0)
     return 2;
   /* --list and --prune are pre-flight verbs here too: they report on or
      clean up saved transcripts and exit before any screen or backend
