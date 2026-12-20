@@ -1220,9 +1220,11 @@ editor_interrupt_is_pending (void)
 static void
 editor_usage (FILE *stream)
 {
-  fprintf (stream, "Usage: ai editor [--help] [--version]\n"
+  fprintf (stream, "Usage: ai editor [options]\n"
                    "\n"
-                   "Edit one multiline input and print it to standard output.\n"
+                   "Options:\n"
+                   "--help               shows this list\n"
+                   "--version            shows version information\n"
                    "\n"
                    "Keys:\n"
                    "C-J                  open a new line; Enter submits\n"
@@ -1236,8 +1238,7 @@ editor_usage (FILE *stream)
                    "C-U                  clear every line of the input\n"
                    "\n"
                    "Enter prints the edited text and exits with status 0; C-C,\n"
-                   "C-D on an empty input, or EOF cancels with status 130.\n"
-                   "--help shows this list; --version shows version information.\n");
+                   "C-D on an empty input, or EOF cancels with status 130.\n");
 }
 
 /* Edit one multiline input on the terminal with the shared key bindings
