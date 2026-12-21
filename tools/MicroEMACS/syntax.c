@@ -915,6 +915,30 @@ syntax_plain_key_at_line_start (const uchar *s, int start)
 }
 
 static int
+syntax_makefile_keyword_at_line_start (const uchar *s, int start)
+{
+  int pos = 0;
+
+  while (pos < start && (s[pos] == ' ' || s[pos] == '\t'))
+    ++pos;
+  if (pos == start)
+    return TRUE;
+  if (pos + 1 == start && s[pos] == '-')
+    return TRUE;
+  if (pos + 4 <= start
+      && strncmp ((const char *) s + pos, "else", 4) == 0)
+    {
+      int scan = pos + 4;
+
+      while (scan < start && (s[scan] == ' ' || s[scan] == '\t'))
+        ++scan;
+      if (scan == start && scan > pos + 4)
+        return TRUE;
+    }
+  return FALSE;
+}
+
+static int
 syntax_key_delimiter_after (const uchar *s, int len, int pos,
                             uchar delimiter)
 {
@@ -1081,11 +1105,39 @@ syntax_makefile_prefix (const uchar *s, int len, int *end, int *color)
   token_end = pos;
   while (pos < len && (s[pos] == ' ' || s[pos] == '\t'))
     ++pos;
-  if (pos < len && (s[pos] == ':' || s[pos] == '='))
+  if (pos < len)
     {
-      *end = token_end;
-      *color = CPREPROC;
-      return TRUE;
+      int assignment = FALSE;
+
+      if (s[pos] == '=')
+        assignment = TRUE;
+      else if (pos + 1 < len
+               && (s[pos] == '?' || s[pos] == '+' || s[pos] == '!')
+               && s[pos + 1] == '=')
+        assignment = TRUE;
+      else if (s[pos] == ':')
+        {
+          int scan = pos + 1;
+
+          while (scan < len && s[scan] == ':')
+            ++scan;
+          assignment = scan < len && s[scan] == '=';
+        }
+      if (assignment != FALSE)
+        {
+          /* Variable assignment: color the whole line so it matches
+             its tab prefixed continuation lines.  */
+          *end = len;
+          *color = CPREPROC;
+          return TRUE;
+        }
+      if (s[pos] == ':')
+        {
+          /* Target rule: color the target, not the prerequisites.  */
+          *end = token_end;
+          *color = CPREPROC;
+          return TRUE;
+        }
     }
   return FALSE;
 }
@@ -1798,8 +1850,13 @@ syntax_line (const SYNTAX *syntax,
             }
           color = syntax_has_keyword (syntax, s + start, pos - start) != FALSE
                     ? CKEYWORD : CTEXT;
-          if (line_keywords != FALSE
-              && syntax_word_at_line_start (s, start) == FALSE)
+          if ((syntax->features & SYNTAX_FEATURE_MAKEFILE) != 0)
+            {
+              if (syntax_makefile_keyword_at_line_start (s, start) == FALSE)
+                color = CTEXT;
+            }
+          else if (line_keywords != FALSE
+                   && syntax_word_at_line_start (s, start) == FALSE)
             color = CTEXT;
           if (draw != FALSE)
             {

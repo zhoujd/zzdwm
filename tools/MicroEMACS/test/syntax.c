@@ -467,12 +467,30 @@ main (void)
   expect_color_at (5, CPREPROC);
   expect_color_at (6, CTEXT);
   expect_color_at (8, CTEXT);
+  render_line (makefile, "all:: build", &state);
+  expect_length (11);
+  expect_color_at (0, CPREPROC);
+  expect_color_at (2, CPREPROC);
+  expect_color_at (3, CTEXT);
+  expect_color_at (4, CTEXT);
+  render_line (makefile, "PATH ::= /usr/bin", &state);
+  expect_length (17);
+  expect_all_colors (CPREPROC);
   render_line (makefile, "CC = gcc", &state);
   expect_length (8);
-  expect_color_at (0, CPREPROC);
-  expect_color_at (1, CPREPROC);
-  expect_color_at (3, CTEXT);
-  expect_color_at (5, CTEXT);
+  expect_all_colors (CPREPROC);
+  render_line (makefile, "OBJ := \\", &state);
+  expect_length (8);
+  expect_all_colors (CPREPROC);
+  render_line (makefile, "\tai.o main.o tui.o \\", &state);
+  expect_length (20);
+  expect_all_colors (CPREPROC);
+  render_line (makefile, "CFLAGS ?= -O2", &state);
+  expect_length (13);
+  expect_all_colors (CPREPROC);
+  render_line (makefile, "OBJS += main.o", &state);
+  expect_length (14);
+  expect_all_colors (CPREPROC);
   render_line (makefile, "\tgcc -O2", &state);
   expect_length (8);
   expect_all_colors (CPREPROC);
@@ -484,6 +502,35 @@ main (void)
   expect_color_at (0, CKEYWORD);
   expect_color_at (6, CKEYWORD);
   expect_color_at (8, CTEXT);
+  assert (state == SYNTAX_STATE_NONE);
+
+  render_line (makefile,
+               "HEADERS = def.h cli.h execpath.h editor.h export.h "
+               "dispatch.h tool.h toolcall.h skill.h memory.h msg.h \\",
+               &state);
+  expect_length (104);
+  expect_all_colors (CPREPROC);
+  render_line (makefile,
+               "\tlandlock.h config.h util.h json.h jobs.h prompt.h "
+               "run.h roots.h session.h state.h \\", &state);
+  expect_length (84);
+  expect_all_colors (CPREPROC);
+  render_line (makefile, "export HEADERS", &state);
+  expect_length (14);
+  expect_color_at (0, CKEYWORD);
+  expect_color_at (5, CKEYWORD);
+  expect_color_at (7, CTEXT);
+  render_line (makefile, "-include other.mk", &state);
+  expect_length (17);
+  expect_color_at (0, CTEXT);
+  expect_color_at (1, CKEYWORD);
+  expect_color_at (7, CKEYWORD);
+  expect_color_at (9, CTEXT);
+  render_line (makefile, "else export VAR", &state);
+  expect_length (15);
+  expect_color_at (5, CKEYWORD);
+  expect_color_at (10, CKEYWORD);
+  expect_color_at (12, CTEXT);
   assert (state == SYNTAX_STATE_NONE);
 
   state = SYNTAX_STATE_NONE;
