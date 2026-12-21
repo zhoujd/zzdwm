@@ -3067,8 +3067,9 @@ class TuiTests(AgentHarness):
             self.skipTest("tmux is required for TUI steering echo")
         # The reply fills the pane, then the stream holds silent for a
         # long gap; submitting a steering line inside that lull must echo
-        # [You]: into the thoughts pane at once, because no further agent
-        # output will arrive to repaint it.
+        # into the thoughts pane at once, under the [steer] label the
+        # mid-request submission carries (the color line_style picks for
+        # it), because no further agent output will arrive to repaint it.
         endpoint = Endpoint(
             [
                 SlowResponse(
@@ -3127,11 +3128,11 @@ class TuiTests(AgentHarness):
         output = ""
         while time.monotonic() < deadline:
             output = self.capture_tui(server)
-            if "[You]:" in output:
+            if "[steer]:" in output:
                 break
             time.sleep(0.2)
         self.assertIn(
-            "[You]:", output, f"steering echo missing during silent stream:\n{output}"
+            "[steer]:", output, f"steering echo missing during silent stream:\n{output}"
         )
         self.assertIn("use smaller functions", output)
         self.assertNotIn("tail-after-silence", output)
@@ -3150,7 +3151,7 @@ class TuiTests(AgentHarness):
         )
         # The request ends with the tail: the backend's queue acknowledgment
         # would have printed by now, and it must not reach either pane — the
-        # [You] echo above is the TUI's record of the same submission.
+        # [steer] echo above is the TUI's record of the same submission.
         time.sleep(1.0)
         output = self.capture_tui(server)
         self.assertNotIn("[live steering queued", output)

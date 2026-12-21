@@ -1336,7 +1336,7 @@ class ToolTests(AgentHarness):
                     ]
                 }
             )
-        responses.append(text_response("done"))
+        responses.append(text_response("done: all fifty patches applied"))
         result, endpoint = self.run_agent(
             responses,
             "diagnose\n\n/exit\n\n",
@@ -1374,7 +1374,7 @@ class ToolTests(AgentHarness):
             reads_response(range(start, min(start + 8, 60)))
             for start in range(0, 60, 8)
         ]
-        responses.append(text_response("done"))
+        responses.append(text_response("done: ledger recorded"))
         result, endpoint = self.run_agent(
             responses,
             "diagnose\n\n\n/exit\n\n",
@@ -1404,7 +1404,7 @@ class ToolTests(AgentHarness):
             reads_response(range(start, min(start + 8, 60)))
             for start in range(0, 60, 8)
         ]
-        responses.append(text_response("done"))
+        responses.append(text_response("done: ledger recorded"))
         result, endpoint = self.run_agent(
             responses,
             "diagnose\n\n\n/exit\n\n",

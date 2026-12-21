@@ -7,6 +7,7 @@
    msg_note_read; ai.c reads the window via msg_count and msg_at, and
    steers the pinned summary through msg_compact while the task_state
    tool drives the task state through tasks.c. */
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,6 +38,18 @@ static const char plan_header[] = "CURRENT TASK PLAN (recorded with the retired 
                                   "changes):\n";
 static char context_summary[MAX_SUMMARY];
 static int summary_active;
+/* The session's standing request, pinned like the ledger: a fold that
+   loses the task statement leaves the model to invent one from ambient
+   context, and the run drifts on a task nobody set. The newest prompt
+   through the funnel owns the pin - steering notes and notices redirect
+   the current work without redefining it. */
+static char pinned_task[MAX_SUMMARY];
+static int task_pin_active;
+/* Length of the untruncated prefix when the pin capped the prompt: the
+   window's full copy matches its truncated pin on exactly this many bytes,
+   so the builder can still tell "the standing request still rides the
+   window" from "a fold dropped it" and skip the redundant restatement. */
+static size_t task_pin_prefix;
 static long compaction_round = -COMPACTION_MIN_ROUNDS;
 static int compaction_count;
 /* Round of the last automatic window loss - a fold that succeeded or a
@@ -49,11 +62,16 @@ static int treadmill_pending;
 static int treadmill_sent;
 static const char summary_header[] = "CONVERSATION SUMMARY (context compacted from earlier messages of "
                                      "this session; treat it as reliable):\n";
+static const char task_header[] = "STANDING REQUEST (the user's newest prompt, pinned so "
+                                  "context compaction cannot lose it; work already done on it is recorded "
+                                  "in the conversation, mid-run steering redirects it, and the next prompt "
+                                  "replaces it):\n";
 static const char summarize_prompt[] =
     "You maintain the running summary of an AI coding agent's session. Fold the appended "
-    "conversation fragments into the existing summary. Keep the task goal, decisions made, "
-    "files touched, commands with their outcomes, and open threads; drop settled detail. "
-    "Reply with only the updated summary, plain text.";
+    "conversation fragments into the existing summary. The fragments are past turns that "
+    "already happened: report on them, never continue them, and never emit tool calls or "
+    "JSON. Keep the task goal, decisions made, files touched, commands with their outcomes, "
+    "and open threads; drop settled detail. Reply with only the updated summary, plain text.";
 /* The one-shot treadmill notice, delivered by the request builder as a
    pinned block behind the summary and ledger it names - never as a
    window message: the window is full by definition when the latch
@@ -266,6 +284,11 @@ session_rewrite_compacted (void)
 
   if (!session_rewrite_begin ())
     return;
+  /* The pin rides ahead of the summary: the rewrite drops the window's
+     whole pre-fold history, so the _task line restates the standing
+     request where a --continue recovers it from. */
+  if (task_pin_active && session_log_task (pinned_task) < 0)
+    return;
   if (summary_active && session_log_summary (context_summary) < 0)
     return;
   if (plan_active)
@@ -343,6 +366,48 @@ msg_add_text (const char *role, const char *content, int system)
       || buffer_append_string (&buffer, "}") < 0)
     return -1;
   return msg_add (json, buffer.length, system ? ROLE_SYSTEM : ROLE_USER);
+}
+
+/* Pin the session's standing request so the request builder can carry
+   it outside messages[] across compaction. Each prompt through the
+   funnel replaces the pin - the standing request is the newest prompt,
+   and a pin stuck on the session's first one restates a stale ask once
+   the user has moved on. Steering never re-pins: a mid-run note
+   redirects the current task, it does not redefine it. A replacement
+   logs a _task transcript line so --continue resumes the newest
+   standing request; replay itself never logs. The pin caps at the
+   summary's budget - it rides every request, and a prompt swollen by
+   attachments is better half-pinned than never sent. */
+int
+msg_pin_task (const char *text)
+{
+  size_t length;
+
+  if (text == NULL || text[0] == 0)
+    return 0;
+  length = strlen (text);
+  if (length < sizeof (pinned_task))
+    {
+      if (task_pin_active && task_pin_prefix == length
+          && strncmp (pinned_task, text, length) == 0)
+        return 0;
+      memcpy (pinned_task, text, length + 1);
+      task_pin_prefix = length;
+    }
+  else
+    {
+      length = sizeof (pinned_task) - strlen ("\n[task truncated]") - 1;
+      if (task_pin_active && task_pin_prefix == length
+          && strncmp (pinned_task, text, length) == 0)
+        return 0;
+      memcpy (pinned_task, text, length);
+      memcpy (pinned_task + length, "\n[task truncated]", strlen ("\n[task truncated]") + 1);
+      task_pin_prefix = length;
+    }
+  task_pin_active = 1;
+  if (!session_replaying () && session_log_task (pinned_task) < 0)
+    return -1;
+  return 0;
 }
 
 /* One ledger entry rendered for the pinned block: the path plus the range
@@ -852,6 +917,19 @@ msg_resume (const char *path)
               == 0)
             summary_active = context_summary[0] != 0;
         }
+      else if (strcmp (role, "_task") == 0)
+        {
+          /* A rewritten _task is what the pin held - the prompt itself, or
+             its truncated form - so the stored text matches exactly and the
+             prefix is its whole length. */
+          if (copy_json_string (cJSON_GetObjectItemCaseSensitive (item, "content"), pinned_task,
+                                sizeof (pinned_task))
+              == 0)
+            {
+              task_pin_active = pinned_task[0] != 0;
+              task_pin_prefix = strlen (pinned_task);
+            }
+        }
       else if (strcmp (role, "_read") == 0)
         {
           char record[2 * MAX_PATH + 128];
@@ -908,6 +986,17 @@ msg_resume (const char *path)
             message_role = ROLE_TOOL;
           else
             message_role = ROLE_SYSTEM;
+          /* A transcript with no _task line predates pin logging, so its
+             pin was the session's first prompt: restore that here, before
+             the window's later folds can drop it. */
+          if (message_role == ROLE_USER && !task_pin_active)
+            {
+              const char *content =
+                  cJSON_GetStringValue (cJSON_GetObjectItemCaseSensitive (item, "content"));
+
+              if (content != NULL)
+                (void) msg_pin_task (content);
+            }
           if (message_role == ROLE_SYSTEM)
             skipped++;
           else if (quote_undecodable_bytes (line, length, quoted, sizeof (quoted), &quoted_length) < 0
@@ -994,6 +1083,156 @@ msg_print_usage_summary (void)
                    context_text, compact_text);
 }
 
+/* Case-insensitive substring test over the first limit bytes: a match
+   must start inside the span, but may run past its end. ASCII letters
+   fold; every other byte compares exactly, which is all the non-ASCII
+   marker below needs. */
+static int
+contains_case_insensitive (const char *text, size_t limit, const char *needle)
+{
+  size_t needle_length = strlen (needle);
+  size_t start;
+
+  for (start = 0; start < limit && text[start] != 0; start++)
+    {
+      size_t offset;
+
+      for (offset = 0; offset < needle_length; offset++)
+        {
+          char left = text[start + offset];
+
+          if (left == 0)
+            return 0;
+          if (tolower ((unsigned char) left) != tolower ((unsigned char) needle[offset]))
+            break;
+        }
+      if (offset == needle_length)
+        return 1;
+    }
+  return 0;
+}
+
+/* A fold reply that is not a summary poisons every later request: the
+   pinned block is introduced as "treat it as reliable", so a reply that
+   continues the folded transcript ("Let me fix the checklist, then ...")
+   or re-emits a tool call (<function_calls>[...]) rides every round until
+   the session ends, and the run drifts on a "summary" that is really a
+   mid-task utterance - the disorientation behind degenerate one-word
+   answers at the idle prompt. Plain-text fragments and the prompt's
+   report-never-continue clause are the first defense; this shape check is
+   the second. Precision beats recall: a wrongly rejected reply only costs
+   the fold (the caller falls back to plain pruning), so the markers stay
+   limited to shapes no legitimate summary takes. */
+static int
+fold_reply_is_degenerate (const char *text)
+{
+  /* Intent phrases match only in the opening span: a continuation
+     announces itself up front ("Let me fix the checklist, then ..."),
+     while a legitimate summary can quote the agent's plans or past words
+     ("open threads: I'll resume at line 400") anywhere - usually near
+     its end. "let me" (English and Mandarin) covers the observed
+     continuation openers; "i'll" / "i'm going to" the short forms.
+     "i will" is deliberately absent - it opens real summaries ("I will
+     assume the task is X unless corrected") often enough to cost more
+     folds than it saves. */
+  static const size_t intent_span = 240;
+  static const char *const intents[] = {
+    "let me", "i'll", "i'm going to", "i am going to", "\xe8\xae\xa9\xe6\x88\x91",
+  };
+  size_t skipped = strspn (text, " \t\r\n");
+  size_t index;
+
+  if (text[skipped] == '{' || text[skipped] == '[')
+    return 1;
+  if (strstr (text, "<function_calls>") != NULL)
+    return 1;
+  for (index = 0; index < sizeof (intents) / sizeof (intents[0]); index++)
+    if (contains_case_insensitive (text, skipped + intent_span, intents[index]))
+      return 1;
+  return 0;
+}
+
+/* One folded message rendered as a plain-text transcript line. The fold
+   request used to embed the messages as raw JSON; a chat model reading
+   tool-call JSON as a live conversation would continue it - or re-emit a
+   tool call outright, <function_calls> and all - instead of folding it,
+   and that reply became the pinned summary. Plain text with tool calls
+   reduced to name and argument digest keeps what the summary needs (who
+   said what, which call with which arguments, what came back) while
+   removing the shape that says "continue me". */
+static int
+append_fragment_line (Buffer *buffer, const Message *message)
+{
+  static const size_t digest_bytes = 192;
+  static const char truncated_mark[] = "... [truncated]";
+  cJSON *parsed;
+  const cJSON *content;
+  const cJSON *calls;
+  const char *role_label = "system";
+
+  if (message->role == ROLE_USER)
+    role_label = "user";
+  else if (message->role == ROLE_ASSISTANT || message->role == ROLE_ASSISTANT_TOOLS)
+    role_label = "assistant";
+  else if (message->role == ROLE_TOOL)
+    role_label = "tool result";
+  /* Every fragment byte rides inside a JSON string body, so even the
+     literal separators go through the escaping append: a raw newline
+     there would break the whole fold request. */
+  if (append_json_string_body (buffer, role_label, strlen (role_label)) < 0
+      || append_json_string_body (buffer, ": ", 2) < 0)
+    return -1;
+  /* Parse with the stored length: the json buffer is not contractually
+     NUL-terminated, and a fragment that fails to parse simply fails the
+     fold (the caller prunes plainly) rather than crashing it. */
+  parsed = cJSON_ParseWithLength (message->json, message->length);
+  if (parsed == NULL)
+    return -1;
+  content = cJSON_GetObjectItemCaseSensitive (parsed, "content");
+  if (cJSON_IsString (content))
+    {
+      if (append_json_string_body (buffer, content->valuestring, strlen (content->valuestring)) < 0
+          || append_json_string_body (buffer, "\n", 1) < 0)
+        goto fail;
+    }
+  else if (append_json_string_body (buffer, "(no text)\n", strlen ("(no text)\n")) < 0)
+    goto fail;
+  calls = cJSON_GetObjectItemCaseSensitive (parsed, "tool_calls");
+  if (cJSON_IsArray (calls))
+    {
+      const cJSON *entry;
+
+      cJSON_ArrayForEach (entry, calls)
+      {
+        const cJSON *function = cJSON_GetObjectItemCaseSensitive (entry, "function");
+        const cJSON *name = cJSON_GetObjectItemCaseSensitive (function, "name");
+        const cJSON *arguments = cJSON_GetObjectItemCaseSensitive (function, "arguments");
+        size_t length = cJSON_IsString (arguments) ? strlen (arguments->valuestring) : 0;
+        size_t shown = length > digest_bytes ? digest_bytes : length;
+
+        if (append_json_string_body (buffer, "  tool call: ", strlen ("  tool call: ")) < 0)
+          goto fail;
+        if (cJSON_IsString (name)
+            && append_json_string_body (buffer, name->valuestring, strlen (name->valuestring)) < 0)
+          goto fail;
+        if (append_json_string_body (buffer, " with ", strlen (" with ")) < 0)
+          goto fail;
+        if (shown != 0 && append_json_string_body (buffer, arguments->valuestring, shown) < 0)
+          goto fail;
+        if (shown < length
+            && append_json_string_body (buffer, truncated_mark, sizeof (truncated_mark) - 1) < 0)
+          goto fail;
+        if (append_json_string_body (buffer, "\n", 1) < 0)
+          goto fail;
+      }
+    }
+  cJSON_Delete (parsed);
+  return 0;
+fail:
+  cJSON_Delete (parsed);
+  return -1;
+}
+
 /* Context compaction: fold messages[start..end) into the pinned summary
    with one buffered summarize request, so pruning keeps the task thread
    instead of deleting it. Any failure returns -1 and the caller falls back
@@ -1003,7 +1242,8 @@ msg_compact (size_t start, size_t end)
 {
   static char body[MAX_SUMMARY_REQUEST];
   static char reply[MAX_RESPONSE];
-  static const char fragment_prefix[] = "\n\nConversation fragments to fold (JSON messages):\n";
+  static const char fragment_prefix[] =
+      "\n\nConversation fragments to fold (plain-text transcript of past turns):\n";
   const char *response = NULL;
   cJSON *parsed;
   const cJSON *choices;
@@ -1052,8 +1292,7 @@ msg_compact (size_t start, size_t end)
     return -1;
   for (index = start; index < end; index++)
     {
-      if (append_json_string_body (&buffer, messages[index].json, messages[index].length) < 0
-          || append_json_string_body (&buffer, "\n", 1) < 0)
+      if (append_fragment_line (&buffer, &messages[index]) < 0)
         return -1;
     }
   if (buffer_append_string (&buffer, "\"}]}") < 0)
@@ -1099,6 +1338,13 @@ msg_compact (size_t start, size_t end)
   if (!cJSON_IsString (content) || content->valuestring[0] == 0)
     {
       cJSON_Delete (parsed);
+      return -1;
+    }
+  if (fold_reply_is_degenerate (content->valuestring))
+    {
+      cJSON_Delete (parsed);
+      print_line_break ();
+      print_formatted ("[context] Fold reply is not a summary; pruning plainly instead.\n");
       return -1;
     }
   summary_length = strlen (content->valuestring);
@@ -1161,6 +1407,9 @@ msg_clear (void)
   tasks_clear ();
   summary_active = 0;
   context_summary[0] = 0;
+  task_pin_active = 0;
+  pinned_task[0] = 0;
+  task_pin_prefix = 0;
   window_loss_round = -1;
   treadmill_pending = 0;
   treadmill_sent = 0;
@@ -1168,6 +1417,57 @@ msg_clear (void)
   ledger_bytes = 0;
   patch_count = 0;
   patch_bytes = 0;
+}
+
+/* The STANDING REQUEST pin as an emittable block of its own: the request
+   builder rides it ahead of the window's conversation, never behind it.
+   A pin that trailed the user's newest message read as the live ask -
+   models answered the restated standing request and ignored the prompt
+   the user had just typed - so placement is half the feature. Returns 1
+   when the block was emitted, 0 when no pin is active or the window
+   still holds the prompt itself, and -1 on a buffer error. */
+int
+msg_append_task_pin (Buffer *buffer)
+{
+  size_t index;
+  int in_window = 0;
+
+  if (!task_pin_active)
+    return 0;
+  /* The pin rides only once the window no longer holds the prompt itself
+     - restating a message the model can still read is pure redundancy,
+     and the fold runs between requests, so the first request without the
+     window copy is also the first with the pin: no gap. The prompt is not
+     necessarily the window's first user message: shell-command context
+     lines precede it, so every user message gets the check. */
+  for (index = 0; index < message_count && !in_window; index++)
+    if (messages[index].role == ROLE_USER)
+      {
+        cJSON *parsed = cJSON_ParseWithLength (messages[index].json, messages[index].length);
+        const cJSON *content = cJSON_GetObjectItemCaseSensitive (parsed, "content");
+
+        /* The window copy and the pin come from the same prompt, so a
+           prefix match means the standing request is still there - even
+           when the pin capped a prompt too big to store whole. */
+        if (cJSON_IsString (content))
+          in_window = strncmp (content->valuestring, pinned_task, task_pin_prefix) == 0;
+        cJSON_Delete (parsed);
+      }
+  if (in_window)
+    return 0;
+  {
+    char task_json[2 * MAX_SUMMARY + 256];
+    Buffer task_buffer = { task_json, sizeof (task_json), 0 };
+
+    if (buffer_append_string (&task_buffer, "{\"role\":\"system\",\"content\":\"") < 0
+        || append_json_string_body (&task_buffer, task_header, sizeof (task_header) - 1) < 0
+        || append_json_string_body (&task_buffer, pinned_task, strlen (pinned_task)) < 0
+        || buffer_append_string (&task_buffer, "\"}") < 0)
+      return -1;
+    if (buffer_append (buffer, task_json, task_buffer.length) < 0)
+      return -1;
+  }
+  return 1;
 }
 
 int
@@ -1336,4 +1636,10 @@ int
 msg_compaction_count (void)
 {
   return compaction_count;
+}
+
+int
+msg_summary_active (void)
+{
+  return summary_active;
 }

@@ -127,6 +127,11 @@ void session_log_patch (const char *path, size_t hunks, const char *first);
    then abandons the rewrite. */
 int session_log_summary (const char *text);
 
+/* Append the STANDING REQUEST pin the transcript restarts with:
+   {"role":"_task","content":...}. Logged at every pin replacement and
+   at a compacted rewrite; same contract as the summary record. */
+int session_log_task (const char *text);
+
 /* Append one record line verbatim (a stored message object) and flush it
    to disk. The one primitive every transcript writer funnels through. */
 void session_write_line (const char *line, size_t length);

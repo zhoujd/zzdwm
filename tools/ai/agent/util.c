@@ -331,6 +331,7 @@ terminal_style (const char *text)
   if (strncmp (text, "error:", 6) == 0 || strncmp (text, "Error:", 6) == 0)
     return "\033[1;31m";
   if (strncmp (text, "[AI request", 12) == 0 || strncmp (text, "[live steering", 14) == 0
+      || strncmp (text, "[steer", 6) == 0
       || strncmp (text, "[command", 8) == 0 || strncmp (text, "[output folded", 14) == 0
       || strncmp (text, "[context", 8) == 0 || strncmp (text, "[skill]", 7) == 0
       || strncmp (text, "[shell", 6) == 0

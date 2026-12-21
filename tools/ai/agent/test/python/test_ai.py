@@ -354,7 +354,7 @@ class AITests(unittest.TestCase):
             tool_response("make"),  # calc.c fixed; the main.c error remains
             named_tool_response("search_replace", {"patch": fix_main}),
             tool_response("make && ./app"),  # builds and runs, after the fold
-            text_response("done"),
+            text_response("done: make succeeds and the app prints the results"),
         ]
         result, endpoint = self.run_agent(
             responses,

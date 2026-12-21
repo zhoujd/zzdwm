@@ -628,6 +628,19 @@ session_log_summary (const char *text)
 }
 
 int
+session_log_task (const char *text)
+{
+  char line[2 * MAX_SUMMARY + 32];
+  Buffer buffer = { line, sizeof (line), 0 };
+
+  if (buffer_append_string (&buffer, "{\"role\":\"_task\",\"content\":") < 0
+      || append_json_text (&buffer, text) < 0 || buffer_append_string (&buffer, "}") < 0)
+    return -1;
+  session_write_line (line, buffer.length);
+  return 0;
+}
+
+int
 session_rewrite_begin (void)
 {
   if (session_save_failed || session_subagent)

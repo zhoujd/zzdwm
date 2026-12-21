@@ -151,15 +151,43 @@ build_request (char *request, size_t capacity, size_t *length)
 {
   Buffer buffer = { request, capacity, 0 };
   size_t index;
+  size_t pin_slot;
 
   if (buffer_append_string (&buffer, "{\"model\":") < 0 || append_json_text (&buffer, model) < 0
       || buffer_append_string (&buffer, ",\"messages\":[") < 0)
     return -1;
+  /* The STANDING REQUEST pin rides ahead of the window's conversation:
+   trailing the user's newest message, a restated standing request read
+   as the live ask and the model answered the old question instead of
+   the new one. Leading, it reads as the session's background. The slot
+   is the first non-system message - the system header keeps its lead,
+   and a request always carries one user message to fill the slot. */
+  pin_slot = msg_count ();
+  for (index = 0; index < msg_count (); index++)
+    if (msg_at (index)->role != ROLE_SYSTEM)
+      {
+        pin_slot = index;
+        break;
+      }
   for (index = 0; index < msg_count (); index++)
     {
       const Message *message = msg_at (index);
 
-      if (index != 0 && buffer_append_string (&buffer, ",") < 0)
+      if (index == pin_slot)
+        {
+          int emitted;
+
+          /* One separator serves either rider: the pin when it emits,
+             the message itself when it does not. */
+          if (index != 0 && buffer_append_string (&buffer, ",") < 0)
+            return -1;
+          emitted = msg_append_task_pin (&buffer);
+          if (emitted < 0)
+            return -1;
+          if (emitted && buffer_append_string (&buffer, ",") < 0)
+            return -1;
+        }
+      else if (index != 0 && buffer_append_string (&buffer, ",") < 0)
         return -1;
       if (buffer_append (&buffer, message->json, message->length) < 0)
         return -1;

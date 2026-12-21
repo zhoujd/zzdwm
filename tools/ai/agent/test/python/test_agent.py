@@ -742,7 +742,7 @@ class AgentTests(AgentHarness):
                 text_response("answer-01"),
                 text_response("answer-02"),
                 text_response("folded patch state"),
-                text_response("done"),
+                text_response("done: patch state recorded"),
             ],
             "diagnose\n\nturn-02\n\n/compact\n\nturn-03\n\n/exit\n\n",
             full_access=True,
@@ -785,7 +785,7 @@ class AgentTests(AgentHarness):
                 text_response("answer-01"),
                 text_response("answer-02"),
                 text_response("folded ledger state"),
-                text_response("done"),
+                text_response("done: ledger state recorded"),
             ],
             "diagnose\n\nturn-02\n\n/compact\n\nturn-03\n\n/exit\n\n",
             workspace=workspace,
@@ -1000,7 +1000,7 @@ class AgentTests(AgentHarness):
         # round sooner: ten tool rounds reach the fold.
         responses = [tool_response("true") for _ in range(10)]
         responses.append(text_response("running summary of the diagnosis"))
-        responses.append(text_response("done"))
+        responses.append(text_response("done: diagnosis complete"))
         result, _ = self.run_agent(
             responses,
             full_access=True,
@@ -1493,7 +1493,7 @@ class AgentTests(AgentHarness):
         # of round ten triggers the fold.
         responses = [tool_response("true") for _ in range(10)]
         responses.append(text_response("running summary of the diagnosis"))
-        responses.append(text_response("done"))
+        responses.append(text_response("done: diagnosis complete"))
         result, endpoint = self.run_agent(
             responses,
             full_access=True,
@@ -1527,10 +1527,12 @@ class AgentTests(AgentHarness):
         return None
 
     def test_auto_compaction_folds_oldest_turn_into_summary(self):
-        responses = [text_response(f"answer-{index:02d}") for index in range(1, 12)]
+        responses = [
+            text_response(f"answer-{index:02d} with detail") for index in range(1, 12)
+        ]
         responses.append(text_response("folded everything so far"))
-        responses.append(text_response("answer-12"))
-        responses.append(text_response("answer-13"))
+        responses.append(text_response("answer-12 with detail"))
+        responses.append(text_response("answer-13 with detail"))
         stdin = "".join(f"turn-{index:02d}\n\n" for index in range(1, 14)) + "/exit\n\n"
         result, endpoint = self.run_agent(responses, stdin, timeout=30)
         self.assertIn("[context] Compacted 1 message(s)", result.stdout)
@@ -1546,16 +1548,26 @@ class AgentTests(AgentHarness):
         pinned = self.pinned_summary(followup)
         self.assertIsNotNone(pinned)
         self.assertIn("folded everything so far", pinned["content"])
-        contents = [m.get("content") or "" for m in followup["messages"]]
-        self.assertNotIn("turn-01", contents)
-        self.assertIn("turn-03", contents)
-        self.assertIn("turn-12", contents)
+        # The pin follows the newest prompt, and turn-13 still rides the
+        # window as its last user message, so no block restates it: turn-01,
+        # folded out of the window, lives on in the pinned summary instead.
+        self.assertIsNone(self.pinned_request(followup))
+        users = [
+            message.get("content") or ""
+            for message in followup["messages"]
+            if message.get("role") == "user"
+        ]
+        self.assertNotIn("turn-01", users)
+        self.assertIn("turn-03", users)
+        self.assertIn("turn-12", users)
         self.assertIn(", compacted ×1", result.stdout)
 
     def test_auto_compaction_is_rate_limited(self):
-        responses = [text_response(f"answer-{index:02d}") for index in range(1, 12)]
+        responses = [
+            text_response(f"answer-{index:02d} with detail") for index in range(1, 12)
+        ]
         responses.append(text_response("folded everything so far"))
-        responses.extend(text_response(f"answer-{index:02d}") for index in range(12, 14))
+        responses.extend(text_response(f"answer-{index:02d} with detail") for index in range(12, 14))
         stdin = "".join(f"turn-{index:02d}\n\n" for index in range(1, 14)) + "/exit\n\n"
         result, endpoint = self.run_agent(responses, stdin, timeout=30)
         self.assertEqual(result.stdout.count("[context] Compacted"), 1)
@@ -1573,10 +1585,298 @@ class AgentTests(AgentHarness):
         self.assertIn(", compacted ×1", result.stdout)
         followup = endpoint.requests[-1]
         self.assertIsNotNone(self.pinned_summary(followup))
-        contents = [m.get("content") or "" for m in followup["messages"]]
-        self.assertNotIn("turn-01", contents)
-        self.assertNotIn("turn-02", contents)
-        self.assertIn("turn-03", contents)
+        users = [
+            message.get("content") or ""
+            for message in followup["messages"]
+            if message.get("role") == "user"
+        ]
+        self.assertNotIn("turn-01", users)
+        self.assertNotIn("turn-02", users)
+        self.assertIn("turn-03", users)
+
+    def test_auto_compaction_fold_request_carries_plain_text_fragments(self):
+        # The fold request used to embed the folded messages as raw JSON
+        # lines: a chat model reading tool-call JSON as a live transcript
+        # would continue it - or re-emit a tool call outright - instead of
+        # summarizing it, and that reply became the pinned "reliable"
+        # summary. The fragments now ride as a plain-text transcript.
+        responses = [
+            tool_response(f"printf round-{index:02d}", call_id=f"call-{index:02d}")
+            for index in range(1, 17)
+        ]
+        responses.append(text_response("done: all rounds printed"))
+        result, endpoint = self.run_agent(
+            responses,
+            "go\n\n/exit\n\n",
+            full_access=True,
+            tool_rounds="40",
+            summarize_response=text_response("folded summary"),
+            timeout=90,
+        )
+        self.assertIn("[context] Compacted", result.stdout)
+        summarize = self.summarize_request(endpoint)
+        self.assertIsNotNone(summarize)
+        payload = summarize["messages"][1]["content"]
+        self.assertIn("plain-text transcript of past turns", payload)
+        # Tool calls shrink to name + argument digest lines; the
+        # tool-call-only assistant renders as a textless line.
+        self.assertIn("assistant: (no text)", payload)
+        self.assertIn("tool call: run_terminal_command with", payload)
+        self.assertIn("tool result: ", payload)
+        self.assertIn("printf round-01", payload)
+        # The raw message JSON no longer rides the request.
+        self.assertNotIn('"tool_calls"', payload)
+        self.assertNotIn('"tool_call_id"', payload)
+        self.assertNotIn('"role"', payload)
+
+    def test_compaction_rejects_a_continuation_fold_reply(self):
+        # A fold reply that continues the folded transcript instead of
+        # summarizing it would be pinned as the "reliable" summary for
+        # every later request - the disorientation behind degenerate
+        # one-word answers at the idle prompt. Such a reply is now
+        # dropped and the window prunes plainly: no summary is pinned.
+        responses = [text_response(f"answer-{index:02d}") for index in range(1, 12)]
+        responses.append(text_response("Let me fix the checklist, then finish the task."))
+        responses.extend(text_response(f"answer-{index:02d}") for index in range(12, 14))
+        stdin = "".join(f"turn-{index:02d}\n\n" for index in range(1, 14)) + "/exit\n\n"
+        result, endpoint = self.run_agent(responses, stdin, timeout=30)
+        self.assertIsNotNone(self.summarize_request(endpoint))
+        self.assertIn("[context] Fold reply is not a summary", result.stdout)
+        self.assertNotIn("[context] Compacted", result.stdout)
+        self.assertIn("[context] Dropped the oldest non-system message.", result.stdout)
+        followup = endpoint.requests[-1]
+        self.assertIsNone(self.pinned_summary(followup))
+        # The window lost turn-01 to the plain pruning, but the standing
+        # request follows the newest prompt and the window's last user
+        # message is protected, so the session keeps its ask without any
+        # restated block.
+        users = [
+            m.get("content") or ""
+            for m in followup["messages"]
+            if m.get("role") == "user"
+        ]
+        self.assertNotIn("turn-01", users)
+        self.assertIn("turn-13", users)
+        self.assertIsNone(self.pinned_request(followup))
+        self.assertIn("answer-13", result.stdout)
+
+    def test_compaction_rejects_a_tool_call_fold_reply(self):
+        # The other degenerate shape observed from the live endpoint: the
+        # fold reply re-emits a tool call instead of a summary. Serving it
+        # via summarize_response isolates the verdict from the main
+        # conversation script.
+        responses = [
+            tool_response(f"printf round-{index:02d}", call_id=f"call-{index:02d}")
+            for index in range(1, 17)
+        ]
+        responses.append(text_response("done"))
+        result, endpoint = self.run_agent(
+            responses,
+            "go\n\n/exit\n\n",
+            full_access=True,
+            tool_rounds="40",
+            summarize_response=text_response(
+                '<function_calls>[{"name": "task_state", "arguments": "{}"}]'
+            ),
+            timeout=90,
+        )
+        self.assertIn("[context] Fold reply is not a summary", result.stdout)
+        self.assertNotIn("[context] Compacted", result.stdout)
+        self.assertIn("[context] Dropped the oldest non-system message.", result.stdout)
+        followup = endpoint.requests[-1]
+        self.assertIsNone(self.pinned_summary(followup))
+
+    def test_compaction_accepts_a_summary_that_quotes_future_plans(self):
+        # A legitimate summary's open threads mention future work in the
+        # first person ("I'll resume at turn-11") and may quote the
+        # agent's own words ("let me re-check") - deep in the body, not
+        # as the opening continuation. The rejection markers scan only
+        # the opening span, so such summaries still fold.
+        detail = "Completed: turns 01-10 answered; no tools ran; no files changed; ledger empty. "
+        reply = (
+            "Session summary. Task: exercise the window across many turns. "
+            + detail * 4
+            + "Open threads: I'll resume at turn-11, and let me re-check the ledger then."
+        )
+        responses = [
+            text_response(f"answer-{index:02d} with detail") for index in range(1, 12)
+        ]
+        responses.append(text_response(reply))
+        responses.extend(
+            text_response(f"answer-{index:02d} with detail") for index in range(12, 14)
+        )
+        stdin = "".join(f"turn-{index:02d}\n\n" for index in range(1, 14)) + "/exit\n\n"
+        result, endpoint = self.run_agent(responses, stdin, timeout=30)
+        self.assertIn("[context] Compacted 1 message(s)", result.stdout)
+        self.assertNotIn("Fold reply is not a summary", result.stdout)
+        followup = endpoint.requests[-1]
+        pinned = self.pinned_summary(followup)
+        self.assertIsNotNone(pinned)
+        self.assertIn("I'll resume at turn-11", pinned["content"])
+
+    def test_one_word_reply_after_a_fold_gets_one_recovery_round(self):
+        # The observed failure: deep into a compacted session the model's
+        # final reply degenerates to a single word - "All", "Nothing" - and
+        # the turn just ends at the idle prompt, the user none the wiser.
+        # Under proven context pressure (a fold has run) the word now buys
+        # one recovery round: a notice rides the next request as a user
+        # message asking for a plain status, and the word itself stays
+        # visible as what the model actually said.
+        responses = [
+            text_response(f"answer-{index:02d} with detail") for index in range(1, 12)
+        ]
+        responses.append(text_response("folded summary"))
+        responses.append(text_response("Nothing"))
+        responses.append(text_response("The task stands: turns 01-11 answered."))
+        stdin = "".join(f"turn-{index:02d}\n\n" for index in range(1, 13)) + "/exit\n\n"
+        result, endpoint = self.run_agent(responses, stdin, timeout=30)
+        self.assertIn("[context] Compacted", result.stdout)
+        self.assertEqual(result.stdout.count("[one-word reply notice sent]"), 1)
+        self.assertIn("Nothing", result.stdout)
+        # The recovery answer is what the turn now ends on.
+        self.assertIn("The task stands: turns 01-11 answered.", result.stdout)
+        carrying = [
+            request
+            for request in endpoint.requests
+            if any(
+                message.get("role") == "user"
+                and (message.get("content") or "").startswith("SYSTEM NOTICE")
+                and "single word" in (message.get("content") or "")
+                for message in request["messages"]
+            )
+        ]
+        # The notice is a window message, so the recovery round is the one
+        # request that carries it: the turn ends on the recovery answer.
+        self.assertEqual(len(carrying), 1)
+        messages = carrying[0]["messages"]
+        users = [m for m in messages if m.get("role") == "user"]
+        self.assertTrue(
+            (users[-1].get("content") or "").startswith("SYSTEM NOTICE")
+        )
+        # The notice follows the word it answers, so the model reads its own
+        # degenerate reply right before the ask to restate.
+        word_index = next(
+            i
+            for i, m in enumerate(messages)
+            if m.get("role") == "assistant" and m.get("content") == "Nothing"
+        )
+        notice_index = next(
+            i
+            for i, m in enumerate(messages)
+            if (m.get("content") or "").startswith("SYSTEM NOTICE")
+        )
+        self.assertLess(word_index, notice_index)
+
+    def test_one_word_recovery_is_bounded_to_one_round_per_turn(self):
+        # A model too disoriented for one recovery round answers the notice
+        # with another single word: the guard says so once and lets the turn
+        # end, instead of looping rounds on a session that needs the human.
+        responses = [
+            text_response(f"answer-{index:02d} with detail") for index in range(1, 12)
+        ]
+        responses.append(text_response("folded summary"))
+        responses.append(text_response("Nothing"))
+        responses.append(text_response("All"))
+        stdin = "".join(f"turn-{index:02d}\n\n" for index in range(1, 13)) + "/exit\n\n"
+        result, endpoint = self.run_agent(responses, stdin, timeout=30)
+        self.assertEqual(result.stdout.count("[one-word reply notice sent]"), 1)
+        self.assertIn(
+            "[context] The model answered with a single word twice", result.stdout
+        )
+        self.assertIn("Nothing", result.stdout)
+        self.assertIn("All", result.stdout)
+        carrying = [
+            request
+            for request in endpoint.requests
+            if any(
+                message.get("role") == "user"
+                and (message.get("content") or "").startswith("SYSTEM NOTICE")
+                and "single word" in (message.get("content") or "")
+                for message in request["messages"]
+            )
+        ]
+        self.assertEqual(len(carrying), 1)
+
+    def test_one_word_reply_on_a_fresh_session_gets_no_notice(self):
+        # A single word answering a fresh short question is often just the
+        # right answer, and the original prompt is still the window's first
+        # user message, so neither the guard nor the task pin fires: no
+        # extra round, no duplicate prompt block.
+        result, endpoint = self.run_agent(
+            [text_response("Yes")],
+            "is the ledger empty?\n\n/exit\n\n",
+        )
+        self.assertIn("Yes", result.stdout)
+        self.assertNotIn("[one-word reply notice sent]", result.stdout)
+        self.assertNotIn("single word", result.stdout)
+        self.assertEqual(len(endpoint.requests), 1)
+        self.assertIsNone(self.pinned_request(endpoint.requests[0]))
+
+    def test_task_pin_stays_silent_while_the_prompt_rides_the_window(self):
+        # A prompt too big for the pin's budget is stored truncated; while
+        # the window still holds the full prompt, the builder must not
+        # restate the truncated copy beside it - the prefix match tells
+        # "still in the window" apart from "folded away". A multiline
+        # prompt is what can exceed the budget: a single line cannot.
+        big_first = "count from one upward: " + " ".join(str(n) for n in range(1, 1500))
+        big_rest = " ".join(str(n) for n in range(1500, 2200))
+        self.assertGreater(len(big_first) + len(big_rest), 8192)
+        result, endpoint = self.run_agent(
+            [text_response("done: counted")],
+            big_first + "\n" + big_rest + "\n\n/exit\n\n",
+        )
+        self.assertIn("done: counted", result.stdout)
+        self.assertEqual(len(endpoint.requests), 1)
+        self.assertIsNone(self.pinned_request(endpoint.requests[0]))
+
+    def test_task_pin_leads_the_conversation_not_the_latest_prompt(self):
+        # The pin emits only once the window no longer holds the newest
+        # prompt itself. Here a deep full-access tool turn supplies that:
+        # a mid-run steering note becomes the window's second user message,
+        # which unprotects the prompt (a lone user message is never
+        # dropped), and the fold eats back past it. The emitted block must
+        # ride AHEAD of the window's conversation, where it reads as
+        # background: a restated standing request trailing the newest user
+        # message would upstage the live ask, and the model would answer
+        # the old question instead of the steering note it is holding.
+        responses = [
+            tool_response(f"printf round-{index:02d}", call_id=f"call-{index:02d}")
+            for index in range(1, 15)
+        ]
+        responses.append(text_response("done: all rounds"))
+        result, endpoint = self.run_agent_later(
+            responses,
+            "keep the rounds short\n",
+            # tail=None closes stdin rather than typing /exit: this turn
+            # streams for several seconds, and a /exit written mid-request
+            # queues as steering (buying a continuation round the mock
+            # cannot answer), while EOF just lets the turn run to its
+            # reply and exit. The note still lands mid-run because
+            # live_delay keeps the pipe open past the early rounds.
+            None,
+            full_access=True,
+            summarize_response=text_response("folded the oldest rounds"),
+            api_timeout="5",
+            live_delay=1.0,
+            delay=0.3,
+            wait=2,
+            communicate_timeout=30,
+        )
+        self.assertIn("done: all rounds", result)
+        self.assertIn("[context] Compacted", result)
+        followup = endpoint.requests[-1]
+        messages = followup["messages"]
+        pin = self.pinned_request(followup)
+        self.assertIsNotNone(pin)
+        self.assertIn("diagnose", pin["content"])
+        pin_index = messages.index(pin)
+        for message in messages[:pin_index]:
+            self.assertEqual(message.get("role"), "system")
+        note = next(
+            message for message in messages
+            if "HUMAN STEERING DURING TOOL EXECUTION" in (message.get("content") or "")
+        )
+        self.assertLess(pin_index, messages.index(note))
 
     def test_treadmill_notice_fires_when_window_losses_recur(self):
         # A fold followed by a drop only a round later: the window is
@@ -1589,7 +1889,7 @@ class AgentTests(AgentHarness):
             tool_response(f"printf round-{index:02d}", call_id=f"call-{index:02d}")
             for index in range(1, 17)
         ]
-        responses.append(text_response("done"))
+        responses.append(text_response("done: all rounds printed"))
         result, endpoint = self.run_agent(
             responses,
             "go\n\n/exit\n\n",
@@ -1622,7 +1922,7 @@ class AgentTests(AgentHarness):
                 text_response("answer-01"),
                 text_response("answer-02"),
                 text_response("folded: goal and decisions"),
-                text_response("answer-03"),
+                text_response("answer-03 with detail"),
             ],
             "turn-01\n\nturn-02\n\n/compact\n\nturn-03\n\n/exit\n\n",
             timeout=30,
@@ -1645,9 +1945,11 @@ class AgentTests(AgentHarness):
         # request runs, and the request markers that bracket a model round
         # bracket it too — what the TUI turns into its working border and
         # what keeps the ESC gesture live.
-        responses = [text_response(f"answer-{index:02d}") for index in range(1, 12)]
+        responses = [
+            text_response(f"answer-{index:02d} with detail") for index in range(1, 12)
+        ]
         responses.append(text_response("folded everything so far"))
-        responses.extend(text_response(f"answer-{index:02d}") for index in range(12, 14))
+        responses.extend(text_response(f"answer-{index:02d} with detail") for index in range(12, 14))
         stdin = "".join(f"turn-{index:02d}\n\n" for index in range(1, 14)) + "/exit\n\n"
         result, endpoint = self.run_agent(responses, stdin, timeout=30)
         folding = result.stdout.index("[context] Folding")
@@ -1675,7 +1977,7 @@ class AgentTests(AgentHarness):
         # for the rest of the turn, one fold before nearly every request).
         responses = [tool_response(f"echo round-{index}", call_id=f"call-{index}")
                      for index in range(1, 13)]
-        responses.append(text_response("done"))
+        responses.append(text_response("done: all rounds echoed"))
         result, endpoint = self.run_agent(
             responses, "go\n\n/exit\n\n", full_access=True, timeout=90,
             summarize_response=text_response("folded summary"))
@@ -1760,9 +2062,13 @@ class AgentTests(AgentHarness):
         self.assertIn("answer-13", result.stdout)
         followup = endpoint.requests[-1]
         self.assertIsNone(self.pinned_summary(followup))
-        contents = [m.get("content") or "" for m in followup["messages"]]
-        self.assertNotIn("turn-01", contents)
-        self.assertIn("turn-03", contents)
+        users = [
+            m.get("content") or ""
+            for m in followup["messages"]
+            if m.get("role") == "user"
+        ]
+        self.assertNotIn("turn-01", users)
+        self.assertIn("turn-03", users)
         self.assertNotIn(", compacted", result.stdout)
 
     def test_compact_command_folds_older_half(self):
@@ -1771,7 +2077,7 @@ class AgentTests(AgentHarness):
                 text_response("answer-01"),
                 text_response("answer-02"),
                 text_response("folded: goal and decisions"),
-                text_response("answer-03"),
+                text_response("answer-03 with detail"),
             ],
             "turn-01\n\nturn-02\n\n/compact\n\nturn-03\n\n/exit\n\n",
             timeout=30,
@@ -1784,9 +2090,17 @@ class AgentTests(AgentHarness):
         pinned = self.pinned_summary(followup)
         self.assertIsNotNone(pinned)
         self.assertIn("folded: goal and decisions", pinned["content"])
-        contents = [m.get("content") or "" for m in followup["messages"]]
-        self.assertNotIn("turn-01", contents)
-        self.assertIn("turn-02", contents)
+        # The fold dropped turn-01, but the standing request follows the
+        # newest prompt: turn-03 rides the window, so no block is needed.
+        users = [
+            m.get("content") or ""
+            for m in followup["messages"]
+            if m.get("role") == "user"
+        ]
+        self.assertNotIn("turn-01", users)
+        self.assertIn("turn-02", users)
+        self.assertIn("turn-03", users)
+        self.assertIsNone(self.pinned_request(followup))
         self.assertIn(", compacted ×1", result.stdout)
 
     def test_compact_command_with_little_conversation_refuses(self):
