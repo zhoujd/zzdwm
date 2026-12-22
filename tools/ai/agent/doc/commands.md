@@ -32,6 +32,16 @@ conversation history stays, only the request header changes — and bare
 `/model` names the current one. Like `-m`, it does not persist: a new run
 starts from `AI_MODEL`/`DEFAULT_MODEL`.
 
+`/btw <question>` asks the model one side question without touching the
+conversation. The text after the space is posted as its own one-off request
+— the model is told no conversation history is attached, so it answers
+briefly from the question alone — and neither the question nor the answer
+joins the main thread: history and transcript stay exactly as they were, and
+only usage is recorded. The answer prints with a `[btw]` prefix; `Esc`
+cancels the request mid-flight (`[btw] cancelled`), a network failure or a
+malformed reply reports a plain error and nothing else, and bare `/btw`
+prints a usage hint.
+
 `/undo` takes back what the agent just patched. Every applied
 search_replace patch is journaled, and reverting one swaps its SEARCH and
 REPLACE text back: bare `/undo` reverts the most recent patch, `/undo 3`

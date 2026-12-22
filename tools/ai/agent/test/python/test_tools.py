@@ -464,6 +464,16 @@ class ToolTests(AgentHarness):
         self.assertIn("model name must be shorter than", result.stdout)
         self.assertEqual(endpoint.requests[0]["model"], "starting-model")
 
+    def test_help_lists_btw_command(self):
+        result, endpoint = self.run_agent(
+            [text_response("unused")],
+            "/help\n\n/exit\n\n",
+        )
+        self.assertIn(
+            "/btw <question> ask the model a side question", result.stdout
+        )
+        self.assertEqual(endpoint.requests, [])
+
     def test_help_lists_export_command(self):
         result, endpoint = self.run_agent(
             [text_response("unused")],

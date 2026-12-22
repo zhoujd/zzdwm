@@ -1381,6 +1381,99 @@ handle_model_command (char *name)
     }
 }
 
+/* /btw asks the model one side question without touching the running
+   conversation. The request is self-contained like the compaction
+   fold - the session's model name, a system note that no history is
+   attached, and the question as the only user turn - and it rides the
+   same buffered single-shot post, so nothing streams and no
+   live-input state moves. Neither the question nor the answer ever
+   reaches messages[]: the transcript, the next request, and /export
+   stay exactly as they were, and only the usage counters record the
+   round. */
+static void
+handle_btw_command (char *question)
+{
+  /* Twice the prompt buffer covers the question with its JSON escapes;
+     a longer one fails the build below instead of overflowing. */
+  static char body[2 * MAX_INITIAL_PROMPT];
+  static char reply[MAX_RESPONSE];
+  static const char btw_prompt[] =
+      "You are answering one side question asked beside a coding agent's "
+      "session; no conversation history is attached. Answer briefly, in "
+      "plain text, from the question alone.";
+  Buffer buffer = { body, sizeof (body), 0 };
+  const cJSON *message;
+  const cJSON *content;
+  cJSON *parsed;
+  cJSON *choices;
+  const char *response = NULL;
+  size_t answer_length;
+  int status;
+
+  trim_spaces (question);
+  if (question[0] == 0)
+    {
+      print_formatted ("usage: /btw <question> asks the model one side question\n");
+      return;
+    }
+  if (buffer_append_string (&buffer, "{\"model\":") < 0
+      || append_json_text (&buffer, msg_model_name ()) < 0
+      || buffer_append_string (&buffer, ",\"messages\":[{\"role\":\"system\",\"content\":") < 0
+      || append_json_text (&buffer, btw_prompt) < 0
+      || buffer_append_string (&buffer, "},{\"role\":\"user\",\"content\":") < 0
+      || append_json_text (&buffer, question) < 0
+      || buffer_append_string (&buffer, "}]}") < 0)
+    {
+      print_formatted ("error: the side question is too long\n");
+      return;
+    }
+  /* The wait can outlive a quiet API timeout, so say what is running
+     before it starts, exactly as the fold does. */
+  print_line_break ();
+  print_formatted ("[btw] asking the model a side question...\n");
+  status = transport_post_endpoint_threaded (body, buffer.length, &response, reply);
+  if (esc_interrupted)
+    {
+      /* An ESC spent in the wait cancels the side question and keeps
+         the session alive; a SIGINT keeps its flags so the run still
+         ends, as in the fold. */
+      esc_interrupted = 0;
+      interrupted = 0;
+      if (status < 0)
+        {
+          print_formatted ("[btw] cancelled\n");
+          return;
+        }
+    }
+  if (status < 0)
+    {
+      print_formatted ("error: the side question request failed\n");
+      return;
+    }
+  parsed = cJSON_Parse (response);
+  if (parsed == NULL)
+    {
+      print_formatted ("error: the side question response was not valid JSON\n");
+      return;
+    }
+  msg_record_usage (parsed);
+  choices = cJSON_GetObjectItemCaseSensitive (parsed, "choices");
+  message = cJSON_GetObjectItemCaseSensitive (cJSON_GetArrayItem (choices, 0), "message");
+  content = cJSON_GetObjectItemCaseSensitive (message, "content");
+  if (!cJSON_IsString (content) || content->valuestring[0] == 0)
+    {
+      cJSON_Delete (parsed);
+      print_formatted ("error: the side question response carried no answer\n");
+      return;
+    }
+  answer_length = strlen (content->valuestring);
+  print_formatted ("[btw] ");
+  write_sanitized (content->valuestring, answer_length);
+  if (content->valuestring[answer_length - 1] != '\n')
+    print_formatted ("\n");
+  cJSON_Delete (parsed);
+}
+
 static void
 handle_help_command (void)
 {
@@ -1394,6 +1487,7 @@ handle_help_command (void)
                    "/ask            toggle whether the model may ask you questions\n"
                    "/refresh        restore terminal charset\n"
                    "/model <name>   switch model\n"
+                   "/btw <question> ask the model a side question\n"
                    "/skills         list skills\n"
                    "/skill <name>   load a skill\n"
                    "/memory         list saved memories\n"
@@ -1544,6 +1638,14 @@ ai_main (int argc, char **argv)
       if (!one_shot && strcmp (prompt, "/compact") == 0)
         {
           handle_compact_command ();
+          continue;
+        }
+      if (!one_shot && strncmp (prompt, "/btw", 4) == 0)
+        {
+          if (prompt[4] == ' ')
+            handle_btw_command (prompt + 5);
+          else
+            print_formatted ("usage: /btw <question> asks the model one side question\n");
           continue;
         }
       if (!one_shot && strncmp (prompt, "/model", 6) == 0 && (prompt[6] == 0 || prompt[6] == ' '))

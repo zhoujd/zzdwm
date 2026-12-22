@@ -1145,6 +1145,33 @@ class AgentTests(AgentHarness):
         self.assertIn(b"[bye]", output)
         process.wait(timeout=5)
 
+    def test_tty_esc_during_btw_cancels_the_side_question(self):
+        # /btw rides the same interrupt plumbing as a main request: ESC
+        # cancels the in-flight side question, the session survives, and
+        # the next turn answers from the untouched main history.
+        endpoint = Endpoint([text_response("unused"), text_response("after")], delay=3)
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        process, master = self.run_interruptible_tty_agent(endpoint, [])
+        output = read_until(master, b"[You]: ", 10)
+        os.write(master, b"/btw side question\r")
+        time.sleep(1)  # the side request is in flight against the 3s delay
+        os.write(master, b"\x1b")
+        output += read_until(master, b"[btw] cancelled", 10)
+        self.assertIn(b"[btw] cancelled", output)
+        output += read_until(master, b"[You]: ", 10)
+        os.write(master, b"again\r")
+        output += read_until(master, b"after", 20)
+        self.assertIn(
+            b"after",
+            output,
+            f"session did not survive the cancel:\n{output.decode(errors='replace')}",
+        )
+        os.write(master, b"/exit\r")
+        output += read_until(master, b"[bye]", 10)
+        self.assertIn(b"[bye]", output)
+        process.wait(timeout=5)
+
     def test_tty_arrow_key_during_request_does_not_interrupt(self):
         # Arrow keys are escape sequences: the disambiguation window must
         # read the whole sequence and drop it, not treat the leading ESC
@@ -1798,6 +1825,62 @@ class AgentTests(AgentHarness):
         contents = [m.get("content") or "" for m in followup["messages"]]
         self.assertNotIn("turn-01", contents)
         self.assertIn("turn-16", contents)
+
+    def test_btw_command_answers_a_detached_side_question(self):
+        # /btw asks the model one side question without touching the
+        # running conversation: the answer prints under a [btw] marker,
+        # the side request carries only the system nudge and the
+        # question, and the follow-up turn sees neither of them.
+        result, endpoint = self.run_agent(
+            [text_response("side-answer"), text_response("done")],
+            "/btw what about the weather\n\nfollowup\n\n/exit\n\n",
+        )
+        self.assertIn("[btw] side-answer", result.stdout)
+        self.assertEqual(len(endpoint.requests), 2)
+        side = endpoint.requests[0]
+        self.assertEqual(len(side["messages"]), 2)
+        self.assertEqual(side["messages"][0]["role"], "system")
+        self.assertIn(
+            "no conversation history is attached", side["messages"][0]["content"]
+        )
+        self.assertEqual(side["messages"][1]["role"], "user")
+        self.assertEqual(side["messages"][1]["content"], "what about the weather")
+        followup = endpoint.requests[1]
+        self.assertEqual(side["model"], followup["model"])
+        contents = [message.get("content") or "" for message in followup["messages"]]
+        self.assertEqual(contents[-1], "followup")
+        joined = "\n".join(contents)
+        self.assertNotIn("what about the weather", joined)
+        self.assertNotIn("side-answer", joined)
+
+    def test_btw_without_a_question_prints_the_usage_hint(self):
+        # Bare /btw never reaches the endpoint.
+        result, endpoint = self.run_agent(
+            [text_response("unused")],
+            "/btw\n\n/exit\n\n",
+        )
+        self.assertIn(
+            "usage: /btw <question> asks the model one side question", result.stdout
+        )
+        self.assertEqual(endpoint.requests, [])
+
+    def test_btw_request_failure_reports_an_error_and_keeps_the_prompt(self):
+        # The endpoint records the side request before its empty response
+        # queue drops the connection, so the retries run out with the
+        # body still inspectable and the failure line on screen.
+        result, endpoint = self.run_agent(
+            [],
+            "/btw unreachable\n\n/exit\n\n",
+            timeout=30,
+        )
+        self.assertIn("error: the side question request failed", result.stdout)
+        self.assertGreaterEqual(len(endpoint.requests), 1)
+        for request in endpoint.requests:
+            self.assertEqual(len(request["messages"]), 2)
+            self.assertEqual(request["messages"][1]["content"], "unreachable")
+            self.assertIn(
+                "no conversation history is attached", request["messages"][0]["content"]
+            )
 
     def test_compact_command_folds_older_half(self):
         result, endpoint = self.run_agent(
