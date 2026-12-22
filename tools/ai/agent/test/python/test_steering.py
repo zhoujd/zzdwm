@@ -318,24 +318,15 @@ class SteeringTests(AgentHarness):
         )
 
     def test_live_steering_during_request(self):
-        # The parked note was the bug: a line typed mid-request drained
-        # into the window after the final reply and no request followed
-        # it, so the model never saw the ask until the user's next prompt
-        # happened to carry it. The drained note now extends the turn with
-        # one more round, the way a pending tool round does, and the model
-        # answers it before the turn ends.
         result, endpoint = self.run_agent_later(
-            [text_response("first"), text_response("acknowledged: read-only")],
+            [text_response("first"), text_response("done")],
             "prioritize read-only diagnosis\n",
-            "/exit\n\n",
-            api_timeout="8",
+            "continue\n\n/exit\n\n",
+            api_timeout="5",
             delay=2,
-            wait=6,
+            wait=3.5,
         )
         self.assertIn("live steering queued", result)
-        self.assertIn("acknowledged: read-only", result)
-        # Exactly two requests: the prompt's own, then the continuation the
-        # drained note drew - without any further prompt from the user.
         self.assertEqual(len(endpoint.requests), 2)
         messages = endpoint.requests[1]["messages"]
         steering = next(
@@ -346,51 +337,9 @@ class SteeringTests(AgentHarness):
             "HUMAN STEERING DURING AI REQUEST: prioritize read-only diagnosis",
             steering["content"],
         )
-        # The note is the request's last message: the newest ask the model
-        # reads, with nothing trailing it.
-        self.assertIs(steering, messages[-1])
-
-    def test_live_steering_never_replaces_the_task_pin(self):
-        # Each prompt through the funnel replaces the STANDING REQUEST pin;
-        # a steering note only redirects the current task, so it never
-        # re-pins. The transcript's _task lines record the replacements
-        # and only those: the mid-request note appears as a plain user
-        # line beside them.
-        workspace = tempfile.TemporaryDirectory()
-        self.addCleanup(workspace.cleanup)
-        result, endpoint = self.run_agent_later(
-            [
-                text_response("first"),
-                text_response("steered"),
-                text_response("second answer"),
-            ],
-            "mid note\n",
-            "turn-02\n\n/exit\n\n",
-            flags=("-S", "pins"),
-            cwd=workspace.name,
-            api_timeout="8",
-            delay=2,
-            wait=6,
-        )
-        self.assertIn("live steering queued", result)
-        self.assertIn("second answer", result)
-        lines = self.read_session(workspace.name, "pins.jsonl")
-        tasks = [line["content"] for line in lines if line.get("role") == "_task"]
-        self.assertEqual(tasks, ["diagnose", "turn-02"])
-        notes = [
-            line["content"]
-            for line in lines
-            if line.get("role") == "user"
-            and "HUMAN STEERING DURING AI REQUEST" in line["content"]
-        ]
-        # The queued line keeps its newline, the way the tty echo left it.
-        self.assertEqual(notes, ["HUMAN STEERING DURING AI REQUEST: mid note\n"])
 
     def test_live_steering_tty_echoes_the_typed_line_once(self):
-        # The drained note now extends the turn with a continuation round,
-        # so the script needs a reply for it; /exit waits for that reply to
-        # land, or the poller would capture it as one more steering line.
-        endpoint = Endpoint([text_response("done"), text_response("after")], delay=2)
+        endpoint = Endpoint([text_response("done")], delay=2)
         self.addCleanup(endpoint.close)
         master, slave = pty.openpty()
         process = subprocess.Popen(
@@ -418,11 +367,6 @@ class SteeringTests(AgentHarness):
         output += read_until(master, b"single echo please", 5)
         os.write(master, b"\n")
         output += read_until(master, b"[live steering queued]", 10)
-        output += read_until(master, b"after", 15)
-        # /exit only once the idle prompt is back: written while the
-        # continuation round still owns stdin, the poller would capture it
-        # as one more steering line instead of the exit command.
-        output += read_until(master, b"[You]: ", 10)
         os.write(master, b"/exit\r")
         output += read_until(master, b"[bye]", 5)
         self.assertIn(b"[AI Response]", output)
@@ -508,15 +452,12 @@ class SteeringTests(AgentHarness):
         result, endpoint = self.run_agent_later(
             [text_response("first"), text_response("done")],
             "prioritize safety\nthen summarize\n\n",
-            "/exit\n\n",
-            api_timeout="8",
+            "continue\n\n/exit\n\n",
+            api_timeout="5",
             delay=2,
-            wait=6,
+            wait=3.5,
         )
         self.assertIn("live steering queued", result)
-        # The continuation round the note drew carries the whole multiline
-        # direction, embedded newlines intact.
-        self.assertEqual(len(endpoint.requests), 2)
         messages = endpoint.requests[1]["messages"]
         steering = next(
             message for message in messages

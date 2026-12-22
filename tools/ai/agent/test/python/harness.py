@@ -551,16 +551,7 @@ class AgentHarness(unittest.TestCase):
         ]
 
     def run_agent_later(self, responses, live, tail, **kwargs):
-        endpoint = Endpoint(
-            responses,
-            kwargs.pop("delay", 0),
-            # A fold reply must not eat a scripted chat response: without
-            # this the canned reply never reaches the Endpoint, compaction
-            # requests pop the script instead, and the run exhausts it
-            # into silent connection closes the client reads as protocol
-            # errors and retries against forever.
-            summarize_response=kwargs.pop("summarize_response", None),
-        )
+        endpoint = Endpoint(responses, kwargs.pop("delay", 0))
         self.addCleanup(endpoint.close)
         settings = {
             "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
@@ -569,19 +560,12 @@ class AgentHarness(unittest.TestCase):
                 "command_timeout", "2"
             ),
             "PATH": os.environ["PATH"],
-            # Sessions live under $HOME/.ai/projects, so a -S run through
-            # this helper gets the per-test scratch home too.
-            "HOME": self.scratch_home(),
         }
         command = [EXECUTABLE]
         if kwargs.pop("full_access", False):
             command.append("--full-access")
-        command.extend(kwargs.pop("flags", ()))
-        cwd = kwargs.pop("cwd", None)
-        if cwd is None:
-            scratch = tempfile.TemporaryDirectory()
-            self.addCleanup(scratch.cleanup)
-            cwd = scratch.name
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
         process = subprocess.Popen(
             command,
             stdin=subprocess.PIPE,
@@ -589,7 +573,7 @@ class AgentHarness(unittest.TestCase):
             stderr=subprocess.STDOUT,
             text=True,
             env=settings,
-            cwd=cwd,
+            cwd=scratch.name,
             # No inherited controlling terminal; see run_agent.
             start_new_session=True,
         )
@@ -603,18 +587,7 @@ class AgentHarness(unittest.TestCase):
         if tail:
             process.stdin.write(tail)
             process.stdin.flush()
-        elif tail is None:
-            # Close stdin instead of typing /exit: a /exit line written
-            # while a request is still streaming queues as steering, and
-            # the extra continuation round it buys can outlive the mocked
-            # responses into a retry hang. EOF is never steering - the
-            # agent finishes the turn and exits at the next idle read -
-            # so long-turn tests can close the pipe at any point.
-            process.stdin.close()
-            process.stdin = None
-        output, _ = process.communicate(
-            timeout=kwargs.pop("communicate_timeout", 10)
-        )
+        output, _ = process.communicate(timeout=10)
         return output, endpoint
 
     def run_clean(self, args, home):
@@ -672,15 +645,6 @@ class AgentHarness(unittest.TestCase):
             if (
                 message.get("role") == "system"
                 and "CONVERSATION SUMMARY" in (message.get("content") or "")
-            ):
-                return message
-        return None
-
-    def pinned_request(self, request):
-        for message in request["messages"]:
-            if (
-                message.get("role") == "system"
-                and "STANDING REQUEST" in (message.get("content") or "")
             ):
                 return message
         return None

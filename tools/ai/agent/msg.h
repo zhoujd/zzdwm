@@ -43,12 +43,6 @@ int msg_add (const char *json, size_t length, MsgRole role);
    system role; 0 gives the user role. Returns msg_add's result. */
 int msg_add_text (const char *role, const char *content, int system);
 
-/* Pin the session's standing request for the request builder's pinned
-   blocks, so context compaction cannot fold the task statement away.
-   The newest prompt replaces the pin; steering never re-pins. A
-   replacement logs a _task transcript line, replay excepted. */
-int msg_pin_task (const char *text);
-
 /* Window size and read access (entries stay owned by the module). */
 size_t msg_count (void);
 const Message *msg_at (size_t index);
@@ -83,11 +77,6 @@ void msg_note_compaction (void);
    the supervisor tail reads degraded at a glance. */
 int msg_compaction_count (void);
 
-/* Whether a compacted summary is pinned (folded live or restored from a
-   session): context pressure has been reached, so terse final replies
-   read as disorientation rather than brevity. */
-int msg_summary_active (void);
-
 /* Record one successful read_file or list_dir in the read ledger: the
    path as the model addressed it, the requested range for a file read,
    and whether the entry is a directory listing. The dispatcher calls
@@ -112,14 +101,6 @@ void msg_note_undo (const char *patch, const char *touched, size_t hunks, const 
 /* Withdraw the newest journal record that /undo just reverted: the
    transcript's _undopop line, mirroring msg_note_undo above. */
 void msg_note_undo_pop (const char *touched, size_t hunks, const char *first);
-
-/* Append the STANDING REQUEST pin as a standalone system block into
-   `buffer`, for the request builder to ride ahead of the window's
-   conversation messages - never behind the user's newest prompt, where
-   a restated standing request upstages the live ask. Returns 1 when the
-   block was emitted, 0 when no pin is active or the window still holds
-   the prompt itself, and -1 on a buffer error. */
-int msg_append_task_pin (Buffer *buffer);
 
 /* Append the pinned summary, read ledger, legacy plan, and structured
    task state as trailing system messages to a request's message array

@@ -193,7 +193,7 @@ line_style (const char *line)
       || strncmp (line, "[AI requests patch]", 19) == 0
       || strncmp (line, "[AI memory tool]", 16) == 0)
     return COLOR_PAIR (1) | A_BOLD;
-  if (strncmp (line, "[You]", 5) == 0)
+  if (strncmp (line, "[You]", 5) == 0 || strncmp (line, "[steer]", 7) == 0)
     return COLOR_PAIR (3) | A_BOLD;
   if (strncmp (line, "[AI request", 12) == 0 || strncmp (line, "[live steering", 14) == 0
       || strncmp (line, "[command", 8) == 0 || strncmp (line, "[context", 8) == 0 || strncmp (line, "[skill]", 7) == 0
@@ -202,8 +202,7 @@ line_style (const char *line)
       || strncmp (line, "[quiet mode", 11) == 0 || strncmp (line, "[undo", 5) == 0
       || strncmp (line, "[trust", 6) == 0
       || strncmp (line, "[file read", 10) == 0 || strncmp (line, "[dir listing", 12) == 0
-      || strncmp (line, "[patch applied", 14) == 0 || strncmp (line, "[memory]", 8) == 0
-      || strncmp (line, "[steer]", 7) == 0)
+      || strncmp (line, "[patch applied", 14) == 0 || strncmp (line, "[memory]", 8) == 0)
     return COLOR_PAIR (4) | A_BOLD;
   return 0;
 }
@@ -1362,8 +1361,8 @@ display_agent_line (const char *line)
     }
   /* The queue acknowledgment would land as the last thoughts row, reading
      as part of the command status window below, and it only repeats the
-     [steer] echo the TUI already wrote for the same submission. The
-     dropped variant is not swallowed: it reports a lost direction. */
+     [You] echo the TUI already wrote for the same submission. The dropped
+     variant is not swallowed: it reports a lost direction. */
   if (strncmp (line, "[live steering queued]", 22) == 0)
     return;
   if (is_agent_prompt (line) || hint != NULL)
@@ -1536,12 +1535,7 @@ submit_input (int agent_stdin, const char *line)
            the echo adds only the text beneath it. */
         prompt_cue_pending = 0;
       else
-        /* While the backend works, stdin belongs to the live-steering
-           poller, so this submission arrives as steering, not a prompt:
-           echo it under the steering label - the color that label picks
-           in line_style - so the pane shows which input started the task
-           and which redirected it mid-run. */
-        write_line (PANE_THOUGHTS, live_steering_active ? "[steer]:" : "[You]:");
+        write_line (PANE_THOUGHTS, "[You]:");
       write_multiline (PANE_THOUGHTS, line);
       /* The echo must reach the screen at once: a live-steering lull has
          the agent printing nothing, and the pad would otherwise hold the

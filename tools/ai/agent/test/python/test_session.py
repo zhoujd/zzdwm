@@ -228,7 +228,7 @@ class SessionTests(AgentHarness):
                 text_response("answer-01"),
                 text_response("answer-02"),
                 text_response("folded state"),
-                text_response("answer-03 with detail"),
+                text_response("answer-03"),
             ],
             "diagnose\n\nturn-02\n\n/compact\n\nturn-03\n\n/exit\n\n",
             cwd=workspace,
@@ -297,7 +297,7 @@ class SessionTests(AgentHarness):
                     text_response("answer-01"),
                     text_response("answer-02"),
                     text_response("folded state"),
-                    text_response("answer-03 with detail"),
+                    text_response("answer-03"),
                 ],
                 "turn-01\n\nturn-02\n\n/compact\n\nturn-03\n\n/exit\n\n",
                 cwd=workspace,
@@ -305,17 +305,11 @@ class SessionTests(AgentHarness):
                 timeout=30,
             )
             lines = self.read_session(workspace)
-            # Every prompt logged its _task replacement; the /compact
-            # rewrite then dropped the pre-fold lines and restated the
-            # pin ahead of the summary, and turn-03's replacement follows
-            # its own user record.
             self.assertEqual(
                 [line.get("role") for line in lines],
-                ["_task", "_summary", "user", "assistant", "user", "_task", "assistant"],
+                ["_summary", "user", "assistant", "user", "assistant"],
             )
-            self.assertEqual(lines[0]["content"], "turn-02")
-            self.assertEqual(lines[1]["content"], "folded state")
-            self.assertEqual(lines[4]["content"], "turn-03")
+            self.assertEqual(lines[0]["content"], "folded state")
             result, endpoint = self.run_agent(
                 [text_response("fresh reply")],
                 "turn-04\n\n/exit\n\n",
@@ -326,17 +320,12 @@ class SessionTests(AgentHarness):
             pinned = self.pinned_summary(endpoint.requests[0])
             self.assertIsNotNone(pinned)
             self.assertIn("folded state", pinned["content"])
-            # The replay restores the pin from the last _task line, and
-            # turn-04 replaces it on arrival; the newest prompt rides the
-            # window, so the request needs no restated block - the folded
-            # session knows what it was asked to do through the summary.
             users = [
                 message["content"]
                 for message in endpoint.requests[0]["messages"]
                 if message["role"] == "user"
             ]
             self.assertEqual(users, ["turn-02", "turn-03", "turn-04"])
-            self.assertIsNone(self.pinned_request(endpoint.requests[0]))
 
     def test_subagent_leaves_no_transcript(self):
         with tempfile.TemporaryDirectory() as workspace:
@@ -491,12 +480,9 @@ class SessionTests(AgentHarness):
             # The workspace itself is never written to: no .ai appears.
             self.assertEqual(os.listdir(workspace), [])
             lines = self.read_session(workspace)
-        # The prompt's user record lands first; its pin replacement
-        # follows between it and the reply.
-        self.assertEqual([line["role"] for line in lines], ["user", "_task", "assistant"])
+        self.assertEqual([line["role"] for line in lines], ["user", "assistant"])
         self.assertEqual(lines[0]["content"], "hello")
-        self.assertEqual(lines[1]["content"], "hello")
-        self.assertEqual(lines[2]["content"], "hi there")
+        self.assertEqual(lines[1]["content"], "hi there")
 
     def test_session_file_excludes_system_messages(self):
         with tempfile.TemporaryDirectory() as workspace:
@@ -602,9 +588,8 @@ class SessionTests(AgentHarness):
                 f"Session: {self.session_store(workspace)}/work.jsonl", result.stdout
             )
             lines = self.read_session(workspace, "work.jsonl")
-        self.assertEqual([line["role"] for line in lines], ["user", "_task", "assistant"])
-        self.assertEqual(lines[0]["content"], "hello")
-        self.assertEqual(lines[2]["content"], "named reply")
+        self.assertEqual([line["role"] for line in lines], ["user", "assistant"])
+        self.assertEqual(lines[1]["content"], "named reply")
 
     def test_named_session_continue_round_trips(self):
         with tempfile.TemporaryDirectory() as workspace:
@@ -648,9 +633,8 @@ class SessionTests(AgentHarness):
                 result.stdout,
             )
             lines = self.read_session(workspace, "work.jsonl")
-        self.assertEqual([line["role"] for line in lines], ["user", "_task", "assistant"])
-        self.assertEqual(lines[0]["content"], "hello")
-        self.assertEqual(lines[2]["content"], "fresh reply")
+        self.assertEqual([line["role"] for line in lines], ["user", "assistant"])
+        self.assertEqual(lines[1]["content"], "fresh reply")
 
     def test_continue_alone_picks_newest_session(self):
         with tempfile.TemporaryDirectory() as workspace:
@@ -1134,10 +1118,9 @@ class SessionTests(AgentHarness):
         os.write(master, b"/exit\r")
         read_until(master, b"[bye]", 5)
         lines = self.read_session(workspace.name)
-        self.assertEqual([line["role"] for line in lines], ["user", "_task", "assistant"])
+        self.assertEqual([line["role"] for line in lines], ["user", "assistant"])
         self.assertEqual(lines[0]["content"], "after")
-        self.assertEqual(lines[1]["content"], "after")
-        self.assertEqual(lines[2]["content"], "second reply")
+        self.assertEqual(lines[1]["content"], "second reply")
 
     # -- The undo journal's session records -------------------------------
 
@@ -1315,7 +1298,7 @@ class SessionTests(AgentHarness):
                 text_response("answer-01"),
                 text_response("answer-02"),
                 text_response("folded undo state"),
-                text_response("done: both patches applied"),
+                text_response("done"),
             ],
             "diagnose\n\nturn-02\n\n/compact\n\nturn-03\n\n/exit\n\n",
             full_access=True,

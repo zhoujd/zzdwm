@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #define _GNU_SOURCE
 
-#include <ctype.h>
 #include <errno.h>
 #include <limits.h>
 #include <signal.h>
@@ -413,10 +412,6 @@ add_assistant_response (const char *content, const ToolCall *calls, size_t call_
   return msg_add (json, buffer.length, call_count != 0 ? ROLE_ASSISTANT_TOOLS : ROLE_ASSISTANT);
 }
 
-/* Drain steering typed during an AI request into the conversation as
-   the harness's mid-run user note. Returns 1 when a note was added, 0
-   when nothing was queued, and -1 on a store error, so the turn loop
-   can answer the note with one more round instead of parking it. */
 static int
 add_pending_request_steering (void)
 {
@@ -433,10 +428,8 @@ add_pending_request_steering (void)
     char user_message[MAX_COMMAND + 64];
 
     snprintf (user_message, sizeof (user_message), "HUMAN STEERING DURING AI REQUEST: %s", steering);
-    if (msg_add_text ("user", user_message, 0) < 0)
-      return -1;
+    return msg_add_text ("user", user_message, 0);
   }
-  return 1;
 }
 
 /* Reasoning models re-think from scratch every round (prior reasoning is
@@ -483,47 +476,6 @@ add_wrapup_notice (int round)
                        dispatch_patches_applied () == 0 ? " (no patch applied yet)" : "");
     }
   return msg_add_text ("user", message, 0);
-}
-
-/* Count of one-word-reply recovery rounds this turn; reset per turn so a
-   genuinely terse model is asked once, never looped. */
-static int one_word_replies;
-
-/* A final reply that is nothing but a single word - "All", "Nothing" - is
-   the terminal shape of a disoriented round: the turn would end on it and
-   the user gets a word where the task's status belonged. Whitespace-bounded
-   and short: multi-word content, streamed reasoning, and tool calls are
-   never this. */
-static int
-response_is_one_word (const char *content)
-{
-  size_t start = 0;
-  size_t end = strlen (content);
-  size_t index;
-
-  while (end > start && isspace ((unsigned char) content[end - 1]))
-    end--;
-  while (start < end && isspace ((unsigned char) content[start]))
-    start++;
-  if (end - start == 0 || end - start > 16)
-    return 0;
-  for (index = start; index < end; index++)
-    if (isspace ((unsigned char) content[index]))
-      return 0;
-  return 1;
-}
-
-/* The recovery round's notice, in the harness voice like the wrap-up
-   notices: one round to restate, bounded by one_word_replies. */
-static int
-add_one_word_notice (void)
-{
-  print_formatted ("[one-word reply notice sent]\n");
-  return msg_add_text ("user",
-                       "SYSTEM NOTICE: your last reply was a single word, which is not an answer "
-                       "the user can act on. Say where the task stands and what remains, in "
-                       "plain sentences; call a tool only if a step is genuinely unfinished.",
-                       0);
 }
 
 static int
@@ -659,30 +611,6 @@ process_response (const char *body)
             }
           else
             print_formatted ("(empty response)\n");
-        }
-      /* The reply already printed or streamed; the recovery round rides
-         behind it, so the word stays visible as what the model said.
-         The guard keys on proven context pressure - this session has
-         folded - because a bare word answering a fresh short question
-         is often the right answer, and deep tool turns compact on their
-         own anyway. */
-      if (content[0] != 0 && response_is_one_word (content)
-          && (msg_compaction_count () > 0 || msg_summary_active ()))
-        {
-          if (one_word_replies == 0)
-            {
-              one_word_replies = 1;
-              if (add_one_word_notice () == 0)
-                return 1;
-            }
-          else
-            {
-              /* Same mid-line hazard as the context markers: the word
-                 itself just printed as the reply. */
-              print_line_break ();
-              print_formatted ("[context] The model answered with a single word twice; its context is "
-                               "likely disoriented - restate the task or take over.\n");
-            }
         }
       return 0;
     }
@@ -1059,8 +987,7 @@ handle_untrust_command (const char *untrust_cursor)
 
 /* One turn of the conversation: the requests that carry the prompt
    the loop just recorded, the tool rounds that answer it, and the
-   pending-request steering that follows a final reply with one more
-   round so the model takes it up. */
+   pending-request steering that follows. */
 static int
 run_conversation_turn (void)
 {
@@ -1068,12 +995,11 @@ run_conversation_turn (void)
   const char *response_start = NULL;
   int result;
   int round;
+  int pending_round = 0;
   /* Each notice fires at most once per turn: a failed request that
      retries (round--) must not send a second copy. */
   int wrapup_sent = 0;
   int final_sent = 0;
-
-  one_word_replies = 0;
 
   reap_jobs ();
   /* The working indicators name the round in flight: this turn's
@@ -1126,17 +1052,7 @@ run_conversation_turn (void)
         return 1;
       return one_shot ? agent_exit_status : 1;
     }
-  /* A final reply does not end the turn while the human steered
-     mid-request: the drained note extends the turn, exactly like a
-     pending tool round or the one-word recovery, so the model answers
-     the ask instead of parking it for a prompt the user already
-     believes they sent. */
-  if (result == 0)
-    {
-      result = add_pending_request_steering ();
-      if (result < 0)
-        return 1;
-    }
+  pending_round = result;
   for (round = 1; result == 1; round++)
     {
       if (round == max_tool_rounds)
@@ -1204,13 +1120,9 @@ run_conversation_turn (void)
             return 1;
           return one_shot ? agent_exit_status : 1;
         }
-      if (result == 0)
-        {
-          result = add_pending_request_steering ();
-          if (result < 0)
-            return 1;
-        }
     }
+  if (pending_round == 0 && add_pending_request_steering () < 0)
+    return 1;
   return TURN_DONE;
 }
 
@@ -1680,12 +1592,6 @@ ai_main (int argc, char **argv)
           print_formatted ("error: prompt cannot fit in the conversation\n");
           continue;
         }
-      /* Each prompt through this funnel becomes the session's standing
-         request: the pin follows the newest one, so a fold restates the
-         task the user last asked for. Steering never reaches this
-         funnel - it redirects the current task without redefining it,
-         so it never re-pins. */
-      (void) msg_pin_task (prompt);
       if (!one_shot)
         attachment_count = 0;
       turn_status = run_conversation_turn ();
