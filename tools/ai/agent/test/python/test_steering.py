@@ -468,6 +468,133 @@ class SteeringTests(AgentHarness):
             steering["content"],
         )
 
+    def test_live_steering_btw_runs_a_detached_side_question(self):
+        # A /btw line typed while a request runs is a command, not a
+        # direction for the model: it executes at the drain after the
+        # turn's final response, its request is self-contained, and
+        # neither the question nor the answer joins the conversation.
+        result, endpoint = self.run_agent_later(
+            [text_response("first"), text_response("side-answer"), text_response("done")],
+            "/btw what about the weather\n",
+            "continue\n\n/exit\n\n",
+            api_timeout="5",
+            delay=2,
+            wait=5.5,
+        )
+        self.assertIn("[btw] side-answer", result)
+        side = endpoint.requests[1]
+        self.assertEqual(len(side["messages"]), 2)
+        self.assertEqual(side["messages"][0]["role"], "system")
+        self.assertIn(
+            "no conversation history is attached", side["messages"][0]["content"]
+        )
+        self.assertEqual(side["messages"][1]["role"], "user")
+        self.assertEqual(side["messages"][1]["content"], "what about the weather")
+        followup = endpoint.requests[2]
+        contents = [message.get("content") or "" for message in followup["messages"]]
+        self.assertFalse(any("HUMAN STEERING" in content for content in contents))
+        joined = "\n".join(contents)
+        self.assertNotIn("what about the weather", joined)
+        self.assertNotIn("side-answer", joined)
+
+    def test_live_steering_btw_during_command_runs_after_execution(self):
+        # The same command typed while a command runs executes at the
+        # post-execution drain, between the tool output and the next
+        # round's request.
+        result, endpoint = self.run_agent_later(
+            [tool_response("sleep 1"), text_response("side-answer"), text_response("done")],
+            "/btw why sleep\n",
+            "\n\n/exit\n\n",
+            full_access=True,
+            delay=0.5,
+            wait=3.2,
+        )
+        self.assertIn("[btw] side-answer", result)
+        side = endpoint.requests[1]
+        self.assertEqual(side["messages"][1]["content"], "why sleep")
+        round_request = endpoint.requests[2]
+        contents = [message.get("content") or "" for message in round_request["messages"]]
+        self.assertFalse(any("HUMAN STEERING" in content for content in contents))
+        self.assertNotIn("/btw", "\n".join(contents))
+
+    def test_live_steering_btw_line_leaves_other_lines_as_steering(self):
+        # The /btw line is pulled out of the queued steering; the other
+        # lines still reach the model as one steering message.
+        result, endpoint = self.run_agent_later(
+            [tool_response("sleep 1"), text_response("side-answer"), text_response("done")],
+            "keep going\n/btw side question\n",
+            "\n\n/exit\n\n",
+            full_access=True,
+            delay=0.5,
+            wait=3.2,
+        )
+        self.assertIn("[btw] side-answer", result)
+        side = endpoint.requests[1]
+        self.assertEqual(side["messages"][1]["content"], "side question")
+        round_request = endpoint.requests[2]
+        steering = next(
+            message for message in round_request["messages"]
+            if "HUMAN STEERING DURING TOOL EXECUTION" in (message.get("content") or "")
+        )
+        self.assertIn("HUMAN STEERING DURING TOOL EXECUTION: keep going", steering["content"])
+        self.assertNotIn("/btw", steering["content"])
+
+    def test_live_steering_bare_btw_prints_the_usage_hint(self):
+        # Bare /btw queued as live steering matches the prompt's shape:
+        # the usage hint, and no request for it.
+        result, endpoint = self.run_agent_later(
+            [tool_response("sleep 1"), text_response("done")],
+            "/btw\n",
+            "\n\n/exit\n\n",
+            full_access=True,
+            delay=0.5,
+            wait=1.8,
+        )
+        self.assertIn(
+            "usage: /btw <question> asks the model one side question", result
+        )
+        self.assertEqual(len(endpoint.requests), 2)
+
+    def test_refused_command_btw_steer_runs_the_side_question(self):
+        # Steering composed at the [steer]: prompt rides the same blob,
+        # so its /btw line runs as the command instead of shipping to
+        # the model as a direction.
+        result, endpoint = self.run_agent(
+            [
+                tool_response("printf 'not-run\\n'"),
+                text_response("side-answer"),
+                text_response("changed"),
+            ],
+            "diagnose\n\ns\n/btw why skipped\n\n\n/exit\n\n",
+        )
+        self.assertIn("[btw] side-answer", result.stdout)
+        side = endpoint.requests[1]
+        self.assertEqual(side["messages"][1]["content"], "why skipped")
+        followup = endpoint.requests[2]
+        contents = [message.get("content") or "" for message in followup["messages"]]
+        self.assertFalse(any("HUMAN STEERING" in content for content in contents))
+        self.assertNotIn("/btw", "\n".join(contents))
+
+    def test_esc_during_command_keeps_queued_btw_line_from_running(self):
+        # An ESC that stops the command claims the post-execution break:
+        # the queued /btw line must not run as a command there - its
+        # ESC-cancel would clear the interrupt flags and let the run
+        # continue past the gesture. No side request, no [btw] line, and
+        # the turn unwinds as it would without the command.
+        result, endpoint = self.run_agent_later(
+            [tool_response("sleep 2"), text_response("unreached")],
+            "/btw why interrupted\n\x1b",
+            "\n\n/exit\n\n",
+            full_access=True,
+            command_timeout="5",
+            delay=0.5,
+            live_delay=1.2,
+            wait=3.0,
+        )
+        self.assertNotIn("[btw]", result)
+        self.assertIn("request interrupted", result)
+        self.assertEqual(len(endpoint.requests), 1)
+
     def test_apply_patch_edits_file_after_approval(self):
         workspace = self.make_workspace({"app.txt": "keep\nold line\nkeep too\n"})
         patch = (

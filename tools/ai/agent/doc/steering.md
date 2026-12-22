@@ -11,6 +11,16 @@ guide the next turn. The `[live steering queued]` acknowledgment the terminal
 prints for each queued direction is not shown in the TUI, whose `[You]` entry
 in the thoughts pane already records the submission.
 
+A line beginning `/btw` is the side-question command, not a direction for the
+model: it executes at the break where the steering drains — after tool
+execution, between one round and the next, or after the turn's final response
+— and the answer prints under `[btw]` without joining the conversation. An
+interrupt that stops the command or request ahead of that break takes the
+break instead: the line stays steering text and the turn unwinds without the
+command. See
+[Commands and Approvals](commands.md). Other slash commands still belong to
+the `[You]` prompt; typed as live steering, they are steering text.
+
 A lone `ESC` while a request or command runs is the interrupt gesture: the
 running turn unwinds with a `[request interrupted]` notice and the session
 stays alive at the next prompt, where `Ctrl+C` on a terminal would exit it.

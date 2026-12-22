@@ -412,15 +412,189 @@ add_assistant_response (const char *content, const ToolCall *calls, size_t call_
   return msg_add (json, buffer.length, call_count != 0 ? ROLE_ASSISTANT_TOOLS : ROLE_ASSISTANT);
 }
 
+/* /btw asks the model one side question without touching the running
+   conversation. The request is self-contained like the compaction
+   fold - the session's model name, a system note that no history is
+   attached, and the question as the only user turn - and it rides the
+   same buffered single-shot post, so nothing streams and no
+   live-input state moves. Neither the question nor the answer ever
+   reaches messages[]: the transcript, the next request, and /export
+   stay exactly as they were, and only the usage counters record the
+   round. The CLI --btw flag reuses this handler for its whole run, so
+   the outcome travels back: 0 once the answer is printed,
+   EXIT_CANCELLED when ESC cancelled the wait (the -e one-shot
+   contract exits 130 there too), -1 on a failed request or reply. */
+static int
+handle_btw_command (char *question)
+{
+  /* Twice the prompt buffer covers the question with its JSON escapes;
+     a longer one fails the build below instead of overflowing. */
+  static char body[2 * MAX_INITIAL_PROMPT];
+  static char reply[MAX_RESPONSE];
+  static const char btw_prompt[] =
+      "You are answering one side question asked beside a coding agent's "
+      "session; no conversation history is attached. Answer briefly, in "
+      "plain text, from the question alone.";
+  Buffer buffer = { body, sizeof (body), 0 };
+  const cJSON *message;
+  const cJSON *content;
+  cJSON *parsed;
+  cJSON *choices;
+  const char *response = NULL;
+  size_t answer_length;
+  int status;
+
+  trim_spaces (question);
+  if (question[0] == 0)
+    {
+      print_formatted ("usage: /btw <question> asks the model one side question\n");
+      return -1;
+    }
+  if (buffer_append_string (&buffer, "{\"model\":") < 0
+      || append_json_text (&buffer, msg_model_name ()) < 0
+      || buffer_append_string (&buffer, ",\"messages\":[{\"role\":\"system\",\"content\":") < 0
+      || append_json_text (&buffer, btw_prompt) < 0
+      || buffer_append_string (&buffer, "},{\"role\":\"user\",\"content\":") < 0
+      || append_json_text (&buffer, question) < 0
+      || buffer_append_string (&buffer, "}]}") < 0)
+    {
+      print_formatted ("error: the side question is too long\n");
+      return -1;
+    }
+  /* The wait can outlive a quiet API timeout, so say what is running
+     before it starts, exactly as the fold does. */
+  print_line_break ();
+  print_formatted ("[btw] asking the model a side question...\n");
+  status = transport_post_endpoint_threaded (body, buffer.length, &response, reply);
+  if (esc_interrupted)
+    {
+      /* An ESC spent in the wait cancels the side question and keeps
+         the session alive; a SIGINT keeps its flags so the run still
+         ends, as in the fold. */
+      esc_interrupted = 0;
+      interrupted = 0;
+      if (status < 0)
+        {
+          print_formatted ("[btw] cancelled\n");
+          return EXIT_CANCELLED;
+        }
+    }
+  if (status < 0)
+    {
+      print_formatted ("error: the side question request failed\n");
+      return -1;
+    }
+  parsed = cJSON_Parse (response);
+  if (parsed == NULL)
+    {
+      print_formatted ("error: the side question response was not valid JSON\n");
+      return -1;
+    }
+  msg_record_usage (parsed);
+  choices = cJSON_GetObjectItemCaseSensitive (parsed, "choices");
+  message = cJSON_GetObjectItemCaseSensitive (cJSON_GetArrayItem (choices, 0), "message");
+  content = cJSON_GetObjectItemCaseSensitive (message, "content");
+  if (!cJSON_IsString (content) || content->valuestring[0] == 0)
+    {
+      cJSON_Delete (parsed);
+      print_formatted ("error: the side question response carried no answer\n");
+      return -1;
+    }
+  answer_length = strlen (content->valuestring);
+  print_formatted ("[btw] ");
+  write_sanitized (content->valuestring, answer_length);
+  if (content->valuestring[answer_length - 1] != '\n')
+    print_formatted ("\n");
+  cJSON_Delete (parsed);
+  return 0;
+}
+
+/* A /btw line typed while the agent works is a command, not a
+   direction for the model. Live steering is the natural home for a
+   side question - the model is busy, the human wants an answer beside
+   the run - but the queue's consumers wrap every line they drain in
+   HUMAN STEERING text, which would hand the slash command to the model
+   to interpret instead of running it. This filter runs at those drain
+   breaks, where no request can be in flight, and each line beginning
+   /btw runs the side question right there. The boundary matches the
+   [You] prompt exactly - the text after the first space is the
+   question, any other shape prints the usage hint - so one rule holds
+   wherever a line can be typed: the prompt, live steering, and the
+   [steer]: prompts whose text rides the same blob. The handler owns
+   its own failure and cancel lines, so a failed or cancelled side
+   question never fails the steering around it. A pending interrupt
+   claims the break: the flags an ESC or SIGINT left behind while the
+   command or request ran mean the run is unwinding, not continuing,
+   so the /btw lines stay steering text - executing one would post a
+   request already doomed, and its ESC-cancel branch would clear the
+   flags the unwind still needs. */
+static void
+run_steered_btw_commands (char *steering)
+{
+  char *read = steering;
+  char *write = steering;
+
+  while (*read != 0)
+    {
+      char *end = read;
+      size_t length;
+      int wrapped;
+
+      while (*end != 0 && *end != '\n')
+        end++;
+      wrapped = *end == '\n';
+      length = (size_t)(end - read);
+      /* Terminate the line in place: the handler trims and JSON-escapes
+         the question from this very buffer, and the /btw line never
+         rejoins the steering text either way. */
+      read[length] = 0;
+      if (length >= 4 && strncmp (read, "/btw", 4) == 0 && !interrupted)
+        {
+          if (length == 4 || read[4] != ' ')
+            print_formatted ("usage: /btw <question> asks the model one side question\n");
+          else
+            handle_btw_command (read + 5);
+        }
+      else
+        {
+          memmove (write, read, length);
+          write += length;
+          if (wrapped)
+            *write++ = '\n';
+        }
+      read = end + (wrapped ? 1 : 0);
+    }
+  *write = 0;
+}
+
+/* Drain queued live steering into `steer` with its /btw lines executed.
+   The filter runs first - `steer` may already hold steering composed at
+   an approval or post-execution prompt, whose lines deserve the same
+   command treatment - then the ring drains in, and the loop repeats
+   while the side questions keep queueing fresh steering: each one is
+   itself a request whose live-input window accepts lines. Returns -1
+   only when the joined steering outgrows the buffer, the failure
+   steering_append has always reported. */
+static int
+drain_steering_lines (char *steer, size_t capacity)
+{
+  for (;;)
+    {
+      run_steered_btw_commands (steer);
+      if (!steering_available ())
+        return 0;
+      if (steering_append (steer, capacity) < 0)
+        return -1;
+    }
+}
+
 static int
 add_pending_request_steering (void)
 {
   char steering[MAX_COMMAND];
 
-  if (!steering_available ())
-    return 0;
   steering[0] = 0;
-  if (steering_append (steering, sizeof (steering)) < 0)
+  if (drain_steering_lines (steering, sizeof (steering)) < 0)
     return -1;
   if (steering[0] == 0)
     return 0;
@@ -752,8 +926,10 @@ setup_runtime (void)
                      workspace_root, current_directory);
   /* The dispatch module runs the tool handlers on ai.c's behalf: it
      gets the run configuration once, here, after the environment and
-     flags have settled. */
+     flags have settled, and drains its post-execution steering through
+     ai.c's line-aware consumer so /btw lines run there too. */
   dispatch_configure (command_timeout, landlock_enabled, subagent_depth);
+  dispatch_set_steering_drain (drain_steering_lines);
   transport_set_live_input (steering_begin_live_input, live_steering_prompt, steering_poll_live_input,
                             steering_end_live_input, steering_show_heartbeat, steering_erase_heartbeat,
                             ui_mode || !one_shot);
@@ -1386,103 +1562,6 @@ handle_model_command (char *name)
       request_set_model (model);
       print_formatted ("[model is now %s]\n", model);
     }
-}
-
-/* /btw asks the model one side question without touching the running
-   conversation. The request is self-contained like the compaction
-   fold - the session's model name, a system note that no history is
-   attached, and the question as the only user turn - and it rides the
-   same buffered single-shot post, so nothing streams and no
-   live-input state moves. Neither the question nor the answer ever
-   reaches messages[]: the transcript, the next request, and /export
-   stay exactly as they were, and only the usage counters record the
-   round. The CLI --btw flag reuses this handler for its whole run, so
-   the outcome travels back: 0 once the answer is printed,
-   EXIT_CANCELLED when ESC cancelled the wait (the -e one-shot
-   contract exits 130 there too), -1 on a failed request or reply. */
-static int
-handle_btw_command (char *question)
-{
-  /* Twice the prompt buffer covers the question with its JSON escapes;
-     a longer one fails the build below instead of overflowing. */
-  static char body[2 * MAX_INITIAL_PROMPT];
-  static char reply[MAX_RESPONSE];
-  static const char btw_prompt[] =
-      "You are answering one side question asked beside a coding agent's "
-      "session; no conversation history is attached. Answer briefly, in "
-      "plain text, from the question alone.";
-  Buffer buffer = { body, sizeof (body), 0 };
-  const cJSON *message;
-  const cJSON *content;
-  cJSON *parsed;
-  cJSON *choices;
-  const char *response = NULL;
-  size_t answer_length;
-  int status;
-
-  trim_spaces (question);
-  if (question[0] == 0)
-    {
-      print_formatted ("usage: /btw <question> asks the model one side question\n");
-      return -1;
-    }
-  if (buffer_append_string (&buffer, "{\"model\":") < 0
-      || append_json_text (&buffer, msg_model_name ()) < 0
-      || buffer_append_string (&buffer, ",\"messages\":[{\"role\":\"system\",\"content\":") < 0
-      || append_json_text (&buffer, btw_prompt) < 0
-      || buffer_append_string (&buffer, "},{\"role\":\"user\",\"content\":") < 0
-      || append_json_text (&buffer, question) < 0
-      || buffer_append_string (&buffer, "}]}") < 0)
-    {
-      print_formatted ("error: the side question is too long\n");
-      return -1;
-    }
-  /* The wait can outlive a quiet API timeout, so say what is running
-     before it starts, exactly as the fold does. */
-  print_line_break ();
-  print_formatted ("[btw] asking the model a side question...\n");
-  status = transport_post_endpoint_threaded (body, buffer.length, &response, reply);
-  if (esc_interrupted)
-    {
-      /* An ESC spent in the wait cancels the side question and keeps
-         the session alive; a SIGINT keeps its flags so the run still
-         ends, as in the fold. */
-      esc_interrupted = 0;
-      interrupted = 0;
-      if (status < 0)
-        {
-          print_formatted ("[btw] cancelled\n");
-          return EXIT_CANCELLED;
-        }
-    }
-  if (status < 0)
-    {
-      print_formatted ("error: the side question request failed\n");
-      return -1;
-    }
-  parsed = cJSON_Parse (response);
-  if (parsed == NULL)
-    {
-      print_formatted ("error: the side question response was not valid JSON\n");
-      return -1;
-    }
-  msg_record_usage (parsed);
-  choices = cJSON_GetObjectItemCaseSensitive (parsed, "choices");
-  message = cJSON_GetObjectItemCaseSensitive (cJSON_GetArrayItem (choices, 0), "message");
-  content = cJSON_GetObjectItemCaseSensitive (message, "content");
-  if (!cJSON_IsString (content) || content->valuestring[0] == 0)
-    {
-      cJSON_Delete (parsed);
-      print_formatted ("error: the side question response carried no answer\n");
-      return -1;
-    }
-  answer_length = strlen (content->valuestring);
-  print_formatted ("[btw] ");
-  write_sanitized (content->valuestring, answer_length);
-  if (content->valuestring[answer_length - 1] != '\n')
-    print_formatted ("\n");
-  cJSON_Delete (parsed);
-  return 0;
 }
 
 static void

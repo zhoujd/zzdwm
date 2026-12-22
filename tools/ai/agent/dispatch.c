@@ -11,6 +11,7 @@
 
 #include "cli.h"
 #include "def.h"
+#include "dispatch.h"
 #include "jobs.h"
 #include "lisp.h"
 #include "memory.h"
@@ -39,6 +40,11 @@ static int ask_user_enabled = 1;
    conversation_reset clears it through dispatch_reset_patches. */
 static int patches_applied;
 
+/* ai.c's line-aware steering drain, registered once at setup: queued
+   live lines join the dispatch blob through it, with /btw command
+   lines executed at this break instead of shipped to the model. */
+static DispatchSteeringDrain steering_drain;
+
 void
 dispatch_configure (int timeout, int landlock, int subagent)
 {
@@ -51,6 +57,12 @@ void
 dispatch_set_ask_enabled (int enabled)
 {
   ask_user_enabled = enabled;
+}
+
+void
+dispatch_set_steering_drain (DispatchSteeringDrain drain)
+{
+  steering_drain = drain;
 }
 
 void
@@ -1023,7 +1035,9 @@ dispatch_tool_calls (ToolCall *calls, size_t call_count,
      round. */
   if (run_task_pending () > 0 && drain_task_slots (steer) < 0)
     return -1;
-  if (steering_append (steer, sizeof (steer)) < 0)
+  /* The registered drain joins the queued lines and runs any /btw
+     command lines here, between the tool output and the next request. */
+  if (steering_drain (steer, sizeof (steer)) < 0)
     return -1;
   if (steer[0] != 0)
     {

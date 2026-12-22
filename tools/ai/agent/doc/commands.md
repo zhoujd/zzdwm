@@ -40,7 +40,15 @@ joins the main thread: history and transcript stay exactly as they were, and
 only usage is recorded. The answer prints with a `[btw]` prefix; `Esc`
 cancels the request mid-flight (`[btw] cancelled`), a network failure or a
 malformed reply reports a plain error and nothing else, and bare `/btw`
-prints a usage hint. The `--btw <question>` command-line flag runs the same
+prints a usage hint. The command works wherever a line can be typed: at the
+`[You]` prompt, as a live steering line while a request or command runs — it
+executes at the next break between requests, so the answer arrives without
+interrupting the run — and at the `[steer]:` prompts, whose text is filtered
+the same way; the line never joins the steering the model receives. An
+interrupt that stops the request or command on the way to that break takes
+the break instead: the line stays steering text and the turn unwinds as it
+would without the command. The
+`--btw <question>` command-line flag runs the same
 flow as a one-shot, with no conversation around it — see
 [One-Shot Mode](one-shot.md).
 
