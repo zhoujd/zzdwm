@@ -1569,7 +1569,12 @@ class AgentTests(AgentHarness):
             and "running summary" in request["messages"][0]["content"]
         )
         self.assertEqual(summarize_count, 1)
-        self.assertIn("[context] Dropped the oldest non-system message.", result.stdout)
+        # One notice per overflow episode: the window degrades
+        # one-message-per-add after the fold, and every squeeze in that
+        # episode stays silent after the first.
+        self.assertEqual(
+            result.stdout.count("[context] Dropped the oldest non-system message."), 1
+        )
         self.assertIn(", compacted ×1", result.stdout)
         followup = endpoint.requests[-1]
         self.assertIsNotNone(self.pinned_summary(followup))
@@ -1599,7 +1604,12 @@ class AgentTests(AgentHarness):
             timeout=90,
         )
         self.assertIn("[context] Compacted", result.stdout)
-        self.assertIn("[context] Dropped the oldest non-system message.", result.stdout)
+        # The successful fold closes the first drop-notice episode, so the
+        # post-fold drop opens a second one and speaks again: two episodes,
+        # two notices - never once per dropped message.
+        self.assertEqual(
+            result.stdout.count("[context] Dropped the oldest non-system message."), 2
+        )
         self.assertIn("[treadmill notice sent]", result.stdout)
         self.assertEqual(result.stdout.count("[treadmill notice sent]"), 1)
         carrying = [
@@ -1756,7 +1766,9 @@ class AgentTests(AgentHarness):
         stdin = "".join(f"turn-{index:02d}\n\n" for index in range(1, 14)) + "/exit\n\n"
         result, endpoint = self.run_agent(responses, stdin, timeout=30)
         self.assertNotIn("[context] Compacted", result.stdout)
-        self.assertIn("[context] Dropped the oldest non-system message.", result.stdout)
+        self.assertEqual(
+            result.stdout.count("[context] Dropped the oldest non-system message."), 1
+        )
         self.assertIn("answer-13", result.stdout)
         followup = endpoint.requests[-1]
         self.assertIsNone(self.pinned_summary(followup))
@@ -1764,6 +1776,28 @@ class AgentTests(AgentHarness):
         self.assertNotIn("turn-01", contents)
         self.assertIn("turn-03", contents)
         self.assertNotIn(", compacted", result.stdout)
+
+    def test_drop_notice_coalesces_across_sustained_overflow(self):
+        # The broken summarize reply leaves the window saturated, so every
+        # later add drops one more message. The notice speaks once for the
+        # whole episode, not once per drop.
+        responses = [text_response(f"answer-{index:02d}") for index in range(1, 17)]
+        stdin = "".join(f"turn-{index:02d}\n\n" for index in range(1, 17)) + "/exit\n\n"
+        result, endpoint = self.run_agent(
+            responses,
+            stdin,
+            summarize_response=text_response(""),  # every fold fails
+            timeout=90,
+        )
+        self.assertNotIn("[context] Compacted", result.stdout)
+        self.assertEqual(
+            result.stdout.count("[context] Dropped the oldest non-system message."), 1
+        )
+        self.assertIn("answer-16", result.stdout)
+        followup = endpoint.requests[-1]
+        contents = [m.get("content") or "" for m in followup["messages"]]
+        self.assertNotIn("turn-01", contents)
+        self.assertIn("turn-16", contents)
 
     def test_compact_command_folds_older_half(self):
         result, endpoint = self.run_agent(

@@ -47,6 +47,12 @@ static int compaction_count;
 static long window_loss_round = -1;
 static int treadmill_pending;
 static int treadmill_sent;
+/* One drop notice per overflow episode: the first drop after the last
+   successful fold announces the pruning; a full window degrades
+   one-message-per-add, so repeating the line on every drop would bury
+   the transcript. A successful fold closes the episode, and the next
+   squeeze speaks up again. */
+static int drop_notice_sent;
 static const char summary_header[] = "CONVERSATION SUMMARY (context compacted from earlier messages of "
                                      "this session; treat it as reliable):\n";
 static const char summarize_prompt[] =
@@ -250,10 +256,14 @@ msg_drop_oldest (void)
   note_window_loss ();
   memmove (messages + start, messages + end, (message_count - end) * sizeof (messages[0]));
   message_count -= end - start;
-  /* The drop can fire right after raw mid-line output, like a job_status
-     log tail; status markers start on their own line. */
-  print_line_break ();
-  print_formatted ("[context] Dropped the oldest non-system message.\n");
+  if (!drop_notice_sent)
+    {
+      drop_notice_sent = 1;
+      /* The drop can fire right after raw mid-line output, like a job_status
+         log tail; status markers start on their own line. */
+      print_line_break ();
+      print_formatted ("[context] Dropped the oldest non-system message.\n");
+    }
 }
 
 /* Compaction rewrote history, so the transcript is rebuilt from the live
@@ -1123,6 +1133,9 @@ msg_compact (size_t start, size_t end)
   if (ledger_count != 0)
     (void) msg_add_text ("user", compaction_directive, 0);
   session_rewrite_compacted ();
+  /* The fold closes the drop-notice episode: a window that squeezes
+     again gets a fresh one-shot announcement. */
+  drop_notice_sent = 0;
   /* Same mid-line hazard as the plain drop: compaction can fire right
      after streamed output or a raw log tail. */
   print_line_break ();
@@ -1164,6 +1177,7 @@ msg_clear (void)
   window_loss_round = -1;
   treadmill_pending = 0;
   treadmill_sent = 0;
+  drop_notice_sent = 0;
   ledger_count = 0;
   ledger_bytes = 0;
   patch_count = 0;
