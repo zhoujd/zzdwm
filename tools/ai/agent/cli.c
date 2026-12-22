@@ -18,6 +18,7 @@ static const char *workspace_directory;
 static const char *model_override;
 static const char *think_override;
 static const char *exec_prompt;
+static const char *btw_question;
 static int timeout_override = -1;
 static int no_shell;
 static int no_lisp_tools;
@@ -32,6 +33,7 @@ static const char *load_files[MAX_LISP_LOADS];
 static int load_file_count;
 
 static CliAttachmentCollector attachment_collector;
+static int attachments_queued;
 
 void
 cli_set_attachment_collector (CliAttachmentCollector collector)
@@ -63,8 +65,9 @@ usage (FILE *stream)
                    "-m, --model <name>   override AI_MODEL for this run\n"
                    "-t, --timeout <sec>  per-command timeout; 0 is unlimited\n"
                    "--think <level>      override AI_THINKING for this run (off, low, high, or max)\n"
-                   "-e, -exec <prompt>   run one non-empty one-shot prompt\n"
-                   "--init-config        write a ~/.ai/settings.json template and exit\n"
+                  "-e, -exec <prompt>   run one non-empty one-shot prompt\n"
+                  "--btw <question>     ask the model one side question and exit\n"
+                  "--init-config        write a ~/.ai/settings.json template and exit\n"
                    "--clean              remove stored job logs and exit\n"
                    "--list               list saved sessions, newest first, and exit\n"
                    "--prune <days>       remove saved sessions older than <days> (e.g. 30d) and exit\n"
@@ -347,7 +350,9 @@ parse_cwd_flag (int argc, char **argv, int *index)
   return 0;
 }
 
-/* -f queues a file through the collector registered at startup. */
+/* -f queues a file through the collector registered at startup; the
+   queue only feeds -e and the interactive loop, so the flag also
+   remembers that files were queued, for the --btw exclusion below. */
 static int
 parse_attachment_flag (int argc, char **argv, int *index)
 {
@@ -361,6 +366,7 @@ parse_attachment_flag (int argc, char **argv, int *index)
       fprintf (stderr, "error: at most %d files may be attached\n", MAX_ATTACHMENTS);
       return -1;
     }
+  attachments_queued = 1;
   return 0;
 }
 
@@ -436,6 +442,26 @@ parse_exec_flag (int argc, char **argv, int *index)
       return -1;
     }
   exec_prompt = argv[*index];
+  return 0;
+}
+
+/* --btw takes the one-shot side question, the CLI analogue of /btw: a
+   duplicate is a usage error. As with -e, the length bound is enforced
+   where the request buffer is built, not here. */
+static int
+parse_btw_flag (int argc, char **argv, int *index)
+{
+  if (btw_question != NULL)
+    {
+      usage (stderr);
+      return -1;
+    }
+  if (++*index >= argc || argv[*index][0] == 0)
+    {
+      fprintf (stderr, "error: --btw requires a non-empty question\n");
+      return -1;
+    }
+  btw_question = argv[*index];
   return 0;
 }
 
@@ -519,6 +545,11 @@ cli_parse_arguments (int argc, char **argv)
           if (parse_exec_flag (argc, argv, &index) < 0)
             return -1;
         }
+      else if (strcmp (argv[index], "--btw") == 0)
+        {
+          if (parse_btw_flag (argc, argv, &index) < 0)
+            return -1;
+        }
       else if (strcmp (argv[index], "--help") == 0)
         {
           usage (stdout);
@@ -571,6 +602,19 @@ cli_parse_arguments (int argc, char **argv)
                session_verb == 1 ? "--list" : "--prune");
       return -1;
     }
+  /* --btw still stands alone as a conversation: a one-shot prompt or any
+     named, continued, or resumed session would describe a conversation
+     the side question never touches. Attachments and the TUI are out
+     too: the side-question body carries only the question, so -f files
+    would be dropped silently, and a --ui run would wait for a
+     conversation loop this mode never enters. */
+  if (btw_question != NULL
+      && (exec_prompt != NULL || session_named () || session_continue
+          || session_resume_path != NULL || attachments_queued || ui_mode))
+    {
+      fprintf (stderr, "error: --btw cannot be combined with -e, -S, --continue, --resume, -f, or --ui\n");
+      return -1;
+    }
   return 0;
 }
 
@@ -596,6 +640,12 @@ const char *
 cli_exec_prompt (void)
 {
   return exec_prompt;
+}
+
+const char *
+cli_btw_question (void)
+{
+  return btw_question;
 }
 
 int

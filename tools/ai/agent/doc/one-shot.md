@@ -22,6 +22,15 @@ states the assumption, and runs to the end. `--no-ask` strips that
 exception — the prompt is the only user input and no follow-up answer will
 arrive — for pipes, cron, and anything else that cannot pause on an answer.
 
+`--btw <question>` asks the model one side question and exits — the CLI
+form of the interactive `/btw` command described in [Commands and
+Approvals](commands.md). The question is posted as its own one-off request,
+the answer prints with a `[btw]` prefix, and neither side is recorded
+anywhere: only usage is. The flag stands alone — combining it with `-e`,
+`-S`, `--continue`, `--resume`, `-f`, or `--ui` is a usage error (exit
+`2`), as is an empty question, while whitespace alone prints the same usage
+hint as bare `/btw` and exits `1`.
+
 Attach up to eight text files and/or pipe context while keeping the instruction
 last:
 

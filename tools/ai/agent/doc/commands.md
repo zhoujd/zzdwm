@@ -40,7 +40,9 @@ joins the main thread: history and transcript stay exactly as they were, and
 only usage is recorded. The answer prints with a `[btw]` prefix; `Esc`
 cancels the request mid-flight (`[btw] cancelled`), a network failure or a
 malformed reply reports a plain error and nothing else, and bare `/btw`
-prints a usage hint.
+prints a usage hint. The `--btw <question>` command-line flag runs the same
+flow as a one-shot, with no conversation around it — see
+[One-Shot Mode](one-shot.md).
 
 `/undo` takes back what the agent just patched. Every applied
 search_replace patch is journaled, and reverting one swaps its SEARCH and

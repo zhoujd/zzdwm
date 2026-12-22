@@ -33,12 +33,14 @@ int cli_parse_arguments (int argc, char **argv);
    NULL past cli_load_count. The --add-dir grants keep the same
    command-line order; cli_add_dir_path returns NULL past
    cli_add_dir_count. The grants mean something only under -C, and
-   parsing accepts them either way. */
+   parsing accepts them either way. The --btw side question is the
+   one-shot analogue of -e; --btw excludes -e and the session flags. */
 const char *cli_workspace_directory (void);
 const char *cli_model_override (void);
 const char *cli_think_override (void);
 const char *cli_thinking_level (const char *level);
 const char *cli_exec_prompt (void);
+const char *cli_btw_question (void);
 int cli_timeout_override (void);
 int cli_no_shell (void);
 int cli_no_lisp_tools (void);

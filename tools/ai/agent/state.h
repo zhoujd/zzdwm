@@ -34,7 +34,7 @@
    ai_main from the argument and never changed afterwards. Gates piped
    stdin prompts, /dev/tty fallbacks, and live input.
 
-   ui_mode: the ncurses TUI drives this run; set from --tui at parse time
+   ui_mode: the ncurses TUI drives this run; set from --ui at parse time
    and never changed afterwards. Gates terminal styling, prompt printing,
    and the subagent child's --no-shell fallback.
 

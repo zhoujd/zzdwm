@@ -837,11 +837,15 @@ static void
 print_one_shot_info (void)
 {
   /* The guarded history flag rides this line when set: it is the one
-     visible proof a supervised run passed --no-vcs. */
+     visible proof a supervised run passed --no-vcs. A --btw run shares
+     the line with the mode named, so the wait reads as the side
+     question it is. */
+  const char *mode = cli_btw_question () != NULL ? "side question" : "one-shot";
+
   print_formatted (cli_no_vcs ()
-                      ? "ai %s %s %s one-shot; Model: %s; Endpoint: http://%s:%d%s; git history guarded (--no-vcs)\n"
-                      : "ai %s %s %s one-shot; Model: %s; Endpoint: http://%s:%d%s\n",
-                   VERSION, BUILD_DATE, BUILD_REVISION, model, transport_api_host (),
+                      ? "ai %s %s %s %s; Model: %s; Endpoint: http://%s:%d%s; git history guarded (--no-vcs)\n"
+                      : "ai %s %s %s %s; Model: %s; Endpoint: http://%s:%d%s\n",
+                   VERSION, BUILD_DATE, BUILD_REVISION, mode, model, transport_api_host (),
                    transport_api_port (), transport_api_path ());
 }
 
@@ -1186,7 +1190,10 @@ start_lisp_and_session (char *one_shot_prompt, size_t one_shot_prompt_size)
   if (one_shot && build_one_shot_prompt (one_shot_prompt, one_shot_prompt_size) < 0)
     return 1;
   setup_runtime ();
-  if (!one_shot)
+  /* A --btw run is a one-shot in shape — one request, no [You] prompt —
+     so it takes the single info line over the banner without borrowing
+     -e's prompt building and loop guards. */
+  if (!one_shot && cli_btw_question () == NULL)
     print_startup_banner ();
   else if (!ui_mode)
     print_one_shot_info ();
@@ -1389,8 +1396,11 @@ handle_model_command (char *name)
    live-input state moves. Neither the question nor the answer ever
    reaches messages[]: the transcript, the next request, and /export
    stay exactly as they were, and only the usage counters record the
-   round. */
-static void
+   round. The CLI --btw flag reuses this handler for its whole run, so
+   the outcome travels back: 0 once the answer is printed,
+   EXIT_CANCELLED when ESC cancelled the wait (the -e one-shot
+   contract exits 130 there too), -1 on a failed request or reply. */
+static int
 handle_btw_command (char *question)
 {
   /* Twice the prompt buffer covers the question with its JSON escapes;
@@ -1414,7 +1424,7 @@ handle_btw_command (char *question)
   if (question[0] == 0)
     {
       print_formatted ("usage: /btw <question> asks the model one side question\n");
-      return;
+      return -1;
     }
   if (buffer_append_string (&buffer, "{\"model\":") < 0
       || append_json_text (&buffer, msg_model_name ()) < 0
@@ -1425,7 +1435,7 @@ handle_btw_command (char *question)
       || buffer_append_string (&buffer, "}]}") < 0)
     {
       print_formatted ("error: the side question is too long\n");
-      return;
+      return -1;
     }
   /* The wait can outlive a quiet API timeout, so say what is running
      before it starts, exactly as the fold does. */
@@ -1442,19 +1452,19 @@ handle_btw_command (char *question)
       if (status < 0)
         {
           print_formatted ("[btw] cancelled\n");
-          return;
+          return EXIT_CANCELLED;
         }
     }
   if (status < 0)
     {
       print_formatted ("error: the side question request failed\n");
-      return;
+      return -1;
     }
   parsed = cJSON_Parse (response);
   if (parsed == NULL)
     {
       print_formatted ("error: the side question response was not valid JSON\n");
-      return;
+      return -1;
     }
   msg_record_usage (parsed);
   choices = cJSON_GetObjectItemCaseSensitive (parsed, "choices");
@@ -1464,7 +1474,7 @@ handle_btw_command (char *question)
     {
       cJSON_Delete (parsed);
       print_formatted ("error: the side question response carried no answer\n");
-      return;
+      return -1;
     }
   answer_length = strlen (content->valuestring);
   print_formatted ("[btw] ");
@@ -1472,6 +1482,7 @@ handle_btw_command (char *question)
   if (content->valuestring[answer_length - 1] != '\n')
     print_formatted ("\n");
   cJSON_Delete (parsed);
+  return 0;
 }
 
 static void
@@ -1536,6 +1547,20 @@ ai_main (int argc, char **argv)
   status = start_lisp_and_session (prompt, sizeof (prompt));
   if (status != 0)
     return status;
+  /* --btw spends the whole run on one side question, asked before any
+     [You] prompt could appear. The handler's return is the exit code
+     for the answer and an ESC cancel; a failed wait keeps whatever a
+     signal or timeout already recorded, exactly as a -e run does. */
+  if (cli_btw_question () != NULL)
+    {
+      /* The accessor reads const to keep the CLI surface read-only, but
+         the question's storage is argv memory, which the handler may
+         trim in place exactly as it trims the interactive prompt. */
+      status = handle_btw_command ((char *) cli_btw_question ());
+      if (status >= 0)
+        return status;
+      return agent_exit_status != EXIT_SUCCESS ? agent_exit_status : EXIT_FAILURE;
+    }
   for (;;)
     {
       /* A signal that lands between the prompt draw and the blocking read

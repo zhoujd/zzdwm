@@ -1882,6 +1882,90 @@ class AgentTests(AgentHarness):
                 "no conversation history is attached", request["messages"][0]["content"]
             )
 
+    def test_btw_flag_asks_one_side_question(self):
+        # --btw spends the whole run on the side question before any
+        # prompt: one info line naming the mode, one request carrying
+        # only the question, and the answer printed with the [btw]
+        # prefix.
+        result, endpoint = self.run_agent(
+            [text_response("forty-two")],
+            "",
+            flags=("--btw", "the answer to life?"),
+        )
+        self.assertIn("side question; Model:", result.stdout)
+        self.assertIn("[btw] asking the model a side question...", result.stdout)
+        self.assertIn("[btw] forty-two", result.stdout)
+        self.assertEqual(len(endpoint.requests), 1)
+        request = endpoint.requests[0]
+        self.assertEqual(len(request["messages"]), 2)
+        self.assertIn("side question", request["messages"][0]["content"])
+        self.assertIn(
+            "no conversation history is attached", request["messages"][0]["content"]
+        )
+        self.assertEqual(request["messages"][1]["content"], "the answer to life?")
+
+    def test_btw_flag_requires_a_question(self):
+        # Both a trailing bare --btw and an empty question value are
+        # usage errors; whitespace-only is left to the handler's trim.
+        for argv in (["--btw"], ["--btw", ""]):
+            process = subprocess.run(
+                [EXECUTABLE, *argv],
+                input="",
+                text=True,
+                capture_output=True,
+                timeout=5,
+                env={"AI_API_URL": "http://127.0.0.1:1/v1", "PATH": os.environ["PATH"]},
+            )
+            self.assertEqual(process.returncode, 2)
+            self.assertIn("error: --btw requires a non-empty question", process.stderr)
+
+    def test_btw_flag_refuses_to_combine_with_other_modes(self):
+        # The btw request carries only the question, so --btw rejects
+        # the one-shot prompt, session selection, attachments, and the
+        # TUI, the way -e keeps its own run single-purpose.
+        for argv in (
+            ["--btw", "why", "-e", "diagnose"],
+            ["--btw", "why", "-S", "tag"],
+            ["--btw", "why", "--continue"],
+            # --resume gets a file so its own requires-a-file parse
+            # check does not fire before the combination exclusion.
+            ["--btw", "why", "--resume", "some-session.json"],
+            ["--btw", "why", "-f", "/dev/null"],
+            ["--btw", "why", "--ui"],
+        ):
+            process = subprocess.run(
+                [EXECUTABLE, *argv],
+                input="",
+                text=True,
+                capture_output=True,
+                timeout=5,
+                env={"AI_API_URL": "http://127.0.0.1:1/v1", "PATH": os.environ["PATH"]},
+            )
+            self.assertEqual(process.returncode, 2)
+            self.assertIn("error: --btw cannot be combined with", process.stderr)
+
+    def test_btw_flag_whitespace_question_prints_the_usage_hint(self):
+        # Whitespace-only is not a CLI parse error: the handler trims
+        # it and reports the /btw usage hint, so the flag matches the
+        # command's semantics instead of second-guessing them.
+        process = subprocess.run(
+            [EXECUTABLE, "--btw", "   "],
+            input="",
+            text=True,
+            capture_output=True,
+            timeout=5,
+            env={
+                "AI_API_URL": "http://127.0.0.1:1/v1",
+                "PATH": os.environ["PATH"],
+                "HOME": self.scratch_home(),
+            },
+        )
+        self.assertEqual(process.returncode, 1)
+        self.assertIn(
+            "usage: /btw <question> asks the model one side question",
+            process.stdout,
+        )
+
     def test_compact_command_folds_older_half(self):
         result, endpoint = self.run_agent(
             [
