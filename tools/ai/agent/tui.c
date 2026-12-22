@@ -1034,7 +1034,7 @@ append_pane_line (PaneId pane_id, const char *text, size_t length, chtype style,
 }
 
 static void
-write_wrapped_line (PaneId pane_id, const char *text)
+write_wrapped_span (PaneId pane_id, const char *text, size_t length)
 {
   size_t width = (size_t)(terminal_width - 2);
   size_t start = 0;
@@ -1047,7 +1047,7 @@ write_wrapped_line (PaneId pane_id, const char *text)
   chtype style = line_style (text);
   size_t span = style == 0 ? 0 : line_style_span (text);
 
-  while (text[start] != 0)
+  while (start < length)
     {
       Rune rune;
       int rune_length = chartorune (&rune, (char *)text + start);
@@ -1064,8 +1064,14 @@ write_wrapped_line (PaneId pane_id, const char *text)
       if (rune_length <= 0)
         break;
     }
-  append_pane_line (pane_id, text + rune_start, strlen (text + rune_start), style,
+  append_pane_line (pane_id, text + rune_start, length - rune_start, style,
                     span > rune_start ? span - rune_start : 0);
+}
+
+static void
+write_wrapped_line (PaneId pane_id, const char *text)
+{
+  write_wrapped_span (pane_id, text, strlen (text));
 }
 
 static void
@@ -1078,10 +1084,13 @@ write_multiline (PaneId pane_id, const char *text)
     {
       if (text[index] == '\n' || text[index] == 0)
         {
-          chtype style = line_style (text + start);
-
-          append_pane_line (pane_id, text + start, index - start, style,
-                            style == 0 ? 0 : line_style_span (text + start));
+          /* An echoed submission can carry a logical line wider than the
+             pane — the input window soft-wraps while typing, so a long
+             prompt stays one line. Writing it as a single pad row paints
+             rows the line bookkeeping never counts and the next pane
+             write erases the tail; each segment wraps the same way
+             streamed output does. */
+          write_wrapped_span (pane_id, text + start, index - start);
           if (text[index] == 0)
             break;
           start = index + 1;

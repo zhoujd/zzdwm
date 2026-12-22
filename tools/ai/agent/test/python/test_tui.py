@@ -1257,6 +1257,58 @@ class TuiTests(AgentHarness):
         # C-Q is the one-press exit; F1 needs a pair now.
         subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
 
+    def test_tui_long_prompt_echo_keeps_its_wrapped_rows(self):
+        # A prompt long enough to soft-wrap in the input window is still one
+        # logical line, and the [You] echo must wrap it into width-fitted
+        # rows the pane's line bookkeeping counts. Written as a single pad
+        # row, its paint spills onto uncounted rows and the next write —
+        # the response marker — lands mid-prompt, erasing the tail.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the long-prompt echo")
+        server = f"ai-tui-long-echo-{os.getpid()}"
+        pane_text, _ = self.launch_tui(server)
+        prompt = (
+            "please summarize the quarterly numbers paying attention to whether the "
+            "growth trend holds across every region including the northern districts "
+            "the southern coast and the faraway islands"
+        )
+        subprocess.run(["tmux", "send-keys", "-t", server, "-l", prompt], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 8
+        exchanged = ""
+        while time.monotonic() < deadline:
+            exchanged = pane_text()
+            if "done" in exchanged and exchanged.count("[You]:") >= 2:
+                break
+            time.sleep(0.2)
+        rows = [
+            line[1:].rstrip("│").rstrip()
+            for line in exchanged.splitlines()
+            if line.startswith("│")
+        ]
+        # The echo's first row sits under its cue.
+        cue = next((i for i, row in enumerate(rows) if row == "[You]:"), -1)
+        self.assertGreaterEqual(cue, 0, f"no [You]: cue row:\n{exchanged}")
+        self.assertTrue(
+            cue + 1 < len(rows) and rows[cue + 1].startswith("please summarize"),
+            f"first echo row missing under the cue:\n{exchanged}",
+        )
+        # The wrapped tail owns a row of its own, untouched by the response.
+        tail = next((i for i, row in enumerate(rows) if "faraway islands" in row), -1)
+        self.assertGreater(tail, cue, f"wrapped prompt tail row missing:\n{exchanged}")
+        self.assertNotIn(
+            "[AI Response]", rows[tail], f"response marker overwrote the tail row:\n{exchanged}"
+        )
+        marker = next(
+            (i for i, row in enumerate(rows) if row.startswith("[AI Response]")), -1
+        )
+        self.assertGreater(marker, tail, f"response marker not below the full echo:\n{exchanged}")
+        self.assertNotIn(
+            "islands", rows[marker], f"echo text smeared onto the response row:\n{exchanged}"
+        )
+        # C-Q is the one-press exit; F1 needs a pair now.
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
+
     def test_tui_quiet_toggles_command_output_folding(self):
         # /quiet means the same thing in the TUI as in the plain terminal:
         # the backend folds command output, and the reply lands in the
