@@ -125,20 +125,19 @@ print_env_help (FILE *stream)
 void
 print_cli_help (FILE *stream)
 {
-  fprintf (stream, "Usage: ai [options]\n"
-                   "       <command> | ai [options] -e <prompt>\n");
+  fprintf (stream, "Usage: ai [options]\n");
   print_common_options (stream, HELP_CLI);
   fprintf (stream, "\n"
                    "Exit status:\n"
-                   "0                    success\n"
-                   "1                    runtime, API, or file error\n"
-                   "2                    usage error\n"
-                   "124                  API or command timeout\n"
-                   "130                  cancelled by SIGINT\n"
+                   "0                       success\n"
+                   "1                       runtime, API, or file error\n"
+                   "2                       usage error\n"
+                   "124                     API or command timeout\n"
+                   "130                     cancelled by SIGINT\n"
                    "\n"
                    "Subcommands:\n"
-                   "tui                  launch the terminal user interface\n"
-                   "editor               launch the standalone multiline editor\n");
+                   "tui                     launch the terminal user interface\n"
+                   "editor                  launch the standalone multiline editor\n");
   print_env_help (stream);
 }
 
@@ -149,15 +148,15 @@ print_tui_help (FILE *stream)
   print_common_options (stream, HELP_TUI);
   fprintf (stream, "\n"
                    "Keys:\n"
-                   "F1 or Ctrl+C         quit when pressed twice\n"
-                   "C-Q                  quit immediately\n"
-                   "F2/F3                maximize pane 1/2\n"
-                   "Tab                  switch pane\n"
-                   "PgUp/PgDn            scroll\n"
-                   "C-A/E/B/F/D/K/U/W    edit\n"
-                   "C-P/N                move lines\n"
-                   "arrows, Home/End     move like C-P/N, C-B/F, C-A/E\n"
-                   "C-J                  newline\n"
-                   "Enter                submit\n");
+                   "F1 or Ctrl+C            quit when pressed twice\n"
+                   "C-Q                     quit immediately\n"
+                   "F2/F3                   maximize pane 1/2\n"
+                   "Tab                     switch pane\n"
+                   "PgUp/PgDn               scroll\n"
+                   "C-A/E/B/F/D/K/U/W       edit\n"
+                   "C-P/N                   move lines\n"
+                   "arrows, Home/End        move like C-P/N, C-B/F, C-A/E\n"
+                   "C-J                     newline\n"
+                   "Enter                   submit\n");
   print_env_help (stream);
 }
