@@ -22,7 +22,11 @@ publish chain; the agent never commits or runs build.sh.
    numbers wastes the run. Leave genuine design decisions out of the
    brief: discovering them is the point of delegating.
 2. Confirm the endpoint without printing values:
-   `grep -o "^AI_[A-Z_]*" ~/.ai/config` or the `AI_*` environment.
+   `grep -o '"AI_[A-Z_]*"' ~/.ai/settings.json` or the `AI_*`
+   environment. The config now lives in `~/.ai/settings.json` (same
+   keys, nested under an `env` object; the legacy `~/.ai/config`
+   reader is gone), and `ai --init-config` scaffolds a mode-600
+   template when the file is missing.
 3. Record the baseline: `git log --oneline -1`, clean `git status --short`,
    date. The final diff must contain exactly the intended files.
 
@@ -83,6 +87,13 @@ form of the no-commit convention, full access included); `--no-ask`
 strips ask_user, which has no timeout by design and would hang forever
 in a backgrounded run nobody answers.
 
+The `-C` scope already grants what an assignment needs: `/tmp` is
+read-write scratch (no exec under Landlock) and `~/.ai/projects`
+read-only, so the no-scratch-in-repository convention is enforced by
+the sandbox, not just stated in the prompt. `--add-dir <dir>` (up to
+eight) grants an extra read-write root for the rare brief that needs
+one.
+
 Task prompt shape — the brief carries the design, the conventions block
 carries the guardrails, and nothing mentions pacing (the system prompt
 owns that):
@@ -124,10 +135,11 @@ Conventions:
   rising fold count means the run is in verify-everything-then-patch
   pathology — steer early with a `--continue` "land the first coherent
   hunk now" instead of waiting for the budget.
-- The full suite needs ~45 minutes (455 tests, 2026-12-18; it was ~25
-  min in early December and keeps growing); `timeout 2700` jobs no
-  longer cover it — have the run use `timeout 3600` or the job kills
-  the suite at 45 min and looks like a failure.
+- The full suite needs most of an hour (511 tests across nine
+  modules, 2026-12-23; it was ~45 minutes at 455 tests on 2026-12-18
+  and keeps growing); `timeout 2700` jobs no longer cover it — have
+  the run use `timeout 3600` or the job kills the suite mid-run and
+  looks like a failure.
 
 ## Review and steering
 
@@ -138,7 +150,7 @@ Conventions:
    `test_ai.py`'s fold worked example (`make test` never runs it, and
    on 2026-12-18 it caught a landing whose window-message delivery
    evicted a live read turn while the run's own green suite watched),
-   and the Status and roadmap edits that land after the agent's own
+   and the Status edit that lands after the agent's own
    suite ran. Read the suite evidence
    in the job logs under `~/.ai/jobs/` — the OK line, not the exit
    code alone; test_lisp.py is the agent's, evidenced there, not
@@ -158,13 +170,18 @@ Conventions:
    or a pinning test — not vague directives. Expect re-verification,
    possibly of the whole suite: resumed sessions cannot see prior job
    records, and the agent prefers fresh proof over transcript memory.
+   `--btw <question>` is not a lighter steering channel: it refuses
+   `-e`, `-S`, and `--continue` (usage error), asks one context-free
+   question, and records nothing — the assigned session stays
+   untouched, reachable only through `--continue`.
 
 ## Landing
 
-1. Append a `Shipped` paragraph for the brief to
-   `tools/ai/agent/TODO/roadmap.md`'s Done flow, matching the entry
-   style there (the brief file itself stays in TODO/ with its Status
-   line set to done) before committing.
+1. Delete the landed brief file from `tools/ai/agent/TODO/` in the
+   landing commit — done briefs do not stay in the tree, and there is
+   no roadmap to append to (the 2026-12-18 cleanup retired both). The
+   durable record is git history: the brief, last touched by the run's
+   Status-done summary, stays recoverable there.
 2. Commit the sources with the `AI: ` subject prefix, no attribution
    lines. Then publish following the ai-agent-test skill: rerun
    `build.sh -p` after the source commit so `version.h` stamps it,
