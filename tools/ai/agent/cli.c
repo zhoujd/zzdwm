@@ -8,6 +8,7 @@
 #include "cli.h"
 #include "config.h"
 #include "def.h"
+#include "help.h"
 #include "jobs.h"
 #include "session.h"
 #include "state.h"
@@ -41,55 +42,12 @@ cli_set_attachment_collector (CliAttachmentCollector collector)
   attachment_collector = collector;
 }
 
+/* The text lives in help.c, shared with the TUI so the two surfaces
+   cannot drift apart. */
 static void
 usage (FILE *stream)
 {
-  fprintf (stream, "Usage: ai [options]\n"
-                   "       <command> | ai [options] -e <prompt>\n"
-                   "\n"
-                   "Options:\n"
-                   "-C, --cwd <dir>      set the workspace directory\n"
-                   "--add-dir <dir>      grant read-write access to a directory outside -C (up to 8)\n"
-                   "--full-access        run commands without approval\n"
-                   "--no-shell           file tools and task_state only; no terminal or job tools\n"
-                   "--no-vcs             git commit, git tag, and git push fail; history stays with the operator\n"
-                   "--no-lisp-tools      strip plugin-defined tools from the model's tool list\n"
-                   "--no-ask             remove the ask_user tool; the model never asks questions\n"
-                   "--quiet              fold AI command output (same as /quiet)\n"
-                   "-S, --session <name> save under ~/.ai/projects/<workspace>/<name>.jsonl\n"
-                   "--continue           resume the newest saved session, or -S <name>'s\n"
-                   "--resume <file>      resume a specific session file\n"
-                   "--ui                 use the line-oriented UI protocol\n"
-                   "-f <file>            attach a text file (up to 8 times)\n"
-                   "-l, --load <file>    evaluate a Lisp file at startup (up to 8, in order)\n"
-                   "-m, --model <name>   override AI_MODEL for this run\n"
-                   "-t, --timeout <sec>  per-command timeout; 0 is unlimited\n"
-                   "--think <level>      override AI_THINKING for this run (off, low, high, or max)\n"
-                   "-e, -exec <prompt>   run one non-empty one-shot prompt\n"
-                   "--btw <question>     ask the model one side question and exit\n"
-                   "--init-config        write a ~/.ai/settings.json template and exit\n"
-                   "--clean              remove stored job logs and exit\n"
-                   "--list               list saved sessions, newest first, and exit\n"
-                   "--prune <days>       remove saved sessions older than <days> (e.g. 30d) and exit\n"
-                   "--help               show this help\n"
-                   "--version            show version information\n"
-                   "\n"
-                   "Exit status:\n"
-                   "0                    success\n"
-                   "1                    runtime, API, or file error\n"
-                   "2                    usage error\n"
-                   "124                  API or command timeout\n"
-                   "130                  cancelled by SIGINT\n"
-                   "\n"
-                   "Subcommands:\n"
-                   "tui                  launch the terminal user interface\n"
-                   "editor               launch the standalone multiline editor\n"
-                   "\n"
-                   "Environment configures AI_API_URL, AI_MODEL, AI_API_KEY or\n"
-                   "OPENAI_API_KEY, AI_TIMEOUT_SECONDS and AI_COMMAND_TIMEOUT_SECONDS.\n"
-                   "AI_TOOL_ROUNDS is also supported. Set AI_STREAM=0 to buffer responses\n"
-                   "instead of streaming them, AI_LANDLOCK=0 to drop the OS-level workspace\n"
-                   "sandbox, and NO_COLOR to disable styling.\n");
+  print_cli_help (stream);
 }
 
 /* The session name becomes a filename in the store, so it must be a

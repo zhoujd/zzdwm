@@ -20,6 +20,7 @@
 #include "config.h"
 #include "editor.h"
 #include "execpath.h"
+#include "help.h"
 #include "jobs.h"
 #include "session.h"
 #include "version.h"
@@ -276,49 +277,12 @@ on_signal (int signal_number)
     kill (agent_pid, SIGINT);
 }
 
+/* The text lives in help.c, shared with the CLI so the two surfaces
+   cannot drift apart. */
 static void
 usage (FILE *stream)
 {
-  fprintf (stream, "Usage: ai tui [options]\n"
-                   "\n"
-                   "Options:\n"
-                   "-C, --cwd <dir>      set the workspace directory\n"
-                   "--add-dir <dir>      grant read-write access to a directory outside -C (up to 8)\n"
-                   "--full-access        run commands without approval\n"
-                   "--quiet              fold AI command output (same as /quiet)\n"
-                   "--no-ask             remove the ask_user tool; the model never asks questions\n"
-                   "-S, --session <name> save under ~/.ai/projects/<workspace>/<name>.jsonl\n"
-                   "--continue           resume the newest saved session, or -S <name>'s\n"
-                   "--resume <file>      resume a specific session file\n"
-                   "-f <file>            attach a text file (up to 8 times)\n"
-                   "-l, --load <file>    evaluate a Lisp file at startup (up to 8, in order)\n"
-                   "-m, --model <name>   override AI_MODEL for this run\n"
-                   "-t, --timeout <sec>  per-command timeout; 0 is unlimited\n"
-                   "--think <level>      override AI_THINKING for this run (off, low, high, or max)\n"
-                   "--init-config        write a ~/.ai/settings.json template and exit\n"
-                   "--clean              remove stored job logs and exit\n"
-                   "--list               list saved sessions, newest first, and exit\n"
-                   "--prune <days>       remove saved sessions older than <days> (e.g. 30d) and exit\n"
-                   "--help               show this help\n"
-                   "--version            show version information\n"
-                   "\n"
-                   "Keys:\n"
-                   "F1 or Ctrl+C         quit when pressed twice\n"
-                   "C-Q                  quit immediately\n"
-                   "F2/F3                maximize pane 1/2\n"
-                   "Tab                  switch pane\n"
-                   "PgUp/PgDn            scroll\n"
-                   "C-A/E/B/F/D/K/U/W    edit\n"
-                   "C-P/N                move lines\n"
-                   "arrows, Home/End     move like C-P/N, C-B/F, C-A/E\n"
-                   "C-J                  newline\n"
-                   "Enter                submit\n"
-                   "\n"
-                   "Environment configures AI_API_URL, AI_MODEL, AI_API_KEY or\n"
-                   "OPENAI_API_KEY, AI_TIMEOUT_SECONDS, AI_COMMAND_TIMEOUT_SECONDS and\n"
-                   "AI_THINKING. AI_TOOL_ROUNDS is also supported. Set AI_STREAM=0 to\n"
-                   "buffer responses instead of streaming them, AI_LANDLOCK=0 to drop\n"
-                   "the OS-level workspace sandbox, and NO_COLOR to disable styling.\n");
+  print_tui_help (stream);
 }
 
 /* Mirror of the backend's rule: the name becomes a filename in the
