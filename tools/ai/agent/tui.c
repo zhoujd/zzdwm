@@ -1813,7 +1813,7 @@ tui_main (int argc, char **argv)
   redraw_layout ();
   start_agent (agent_path, &agent_stdin, &agent_stdout);
   wtimeout (input_window, 100);
-  write_line (PANE_THOUGHTS, "F1 twice quits; F2/F3 max; Tab pane; PgUp/Dn scroll");
+  write_line (PANE_THOUGHTS, "F1 twice quits; F2/F3 max; Tab pane/max; F5 reset; PgUp/Dn scroll");
   refresh_content_panes ();
   draw_input (&input.editor);
   while (!interrupted && !agent_exited)
@@ -1895,8 +1895,24 @@ tui_main (int argc, char **argv)
         }
       if (key == '\t')
         {
-          select_pane (selected_pane == PANE_THOUGHTS ? PANE_COMMANDS : PANE_THOUGHTS);
-          pane_layout = PANE_LAYOUT_EQUAL;
+          /* While a pane is maximized, Tab swaps the maximization to the
+             other pane directly; the equal split comes back through F5
+             or the pane's own F-key, not through Tab. */
+          if (pane_layout == PANE_LAYOUT_MAX_THOUGHTS
+              || pane_layout == PANE_LAYOUT_MAX_COMMANDS)
+            {
+              int maximize_thoughts = pane_layout == PANE_LAYOUT_MAX_COMMANDS;
+
+              select_pane (maximize_thoughts ? PANE_THOUGHTS : PANE_COMMANDS);
+              pane_layout = maximize_thoughts ? PANE_LAYOUT_MAX_THOUGHTS
+                                              : PANE_LAYOUT_MAX_COMMANDS;
+            }
+          else
+            {
+              select_pane (selected_pane == PANE_THOUGHTS
+                             ? PANE_COMMANDS : PANE_THOUGHTS);
+              pane_layout = PANE_LAYOUT_EQUAL;
+            }
           redraw_layout ();
           draw_input (&input.editor);
           continue;
@@ -1913,6 +1929,15 @@ tui_main (int argc, char **argv)
         {
           select_pane (PANE_COMMANDS);
           pane_layout = pane_layout == PANE_LAYOUT_MAX_COMMANDS ? PANE_LAYOUT_EQUAL : PANE_LAYOUT_MAX_COMMANDS;
+          redraw_layout ();
+          draw_input (&input.editor);
+          continue;
+        }
+      if (key == KEY_F (5))
+        {
+          /* F5 is the single-key way back to the equal split from either
+             maximized layout. */
+          pane_layout = PANE_LAYOUT_EQUAL;
           redraw_layout ();
           draw_input (&input.editor);
           continue;

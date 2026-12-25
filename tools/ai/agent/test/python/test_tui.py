@@ -1146,6 +1146,59 @@ class TuiTests(AgentHarness):
         # C-Q is the one-press exit; F1 needs a pair now.
         subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
 
+    def test_tui_tab_swaps_maximized_pane_and_f5_restores_split(self):
+        # While one pane is maximized, Tab swaps the maximization directly
+        # to the other pane — the equal split never appears between the
+        # two maximized layouts — and F5 is the single-key way back.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the Tab max swap")
+        server = f"ai-tui-tab-swap-{os.getpid()}"
+        pane_text, _ = self.launch_tui(server)
+
+        def wait_for(predicate):
+            deadline = time.monotonic() + 5
+            captured = pane_text()
+            while time.monotonic() < deadline:
+                if predicate(captured):
+                    return captured
+                time.sleep(0.2)
+                captured = pane_text()
+            return captured
+
+        subprocess.run(["tmux", "send-keys", "-t", server, "F2"], check=True)
+        output = wait_for(lambda text: "AI Command Status" not in text)
+        self.assertNotIn(
+            "AI Command Status", output, f"F2 did not maximize the thoughts pane:\n{output}"
+        )
+        # Tab maximizes the commands pane directly, keeping the thoughts
+        # border out of the picture.
+        subprocess.run(["tmux", "send-keys", "-t", server, "Tab"], check=True)
+        output = wait_for(lambda text: "AI Command Status [*]" in text)
+        self.assertIn(
+            "AI Command Status [*]", output, f"Tab did not maximize the commands pane:\n{output}"
+        )
+        self.assertNotIn(
+            "User & AI Thoughts", output, f"Tab dropped back to the split:\n{output}"
+        )
+        # A second Tab swaps back to the maximized thoughts pane the same way.
+        subprocess.run(["tmux", "send-keys", "-t", server, "Tab"], check=True)
+        output = wait_for(lambda text: "User & AI Thoughts [*]" in text)
+        self.assertIn(
+            "User & AI Thoughts [*]", output, f"Tab did not swap back to the thoughts pane:\n{output}"
+        )
+        self.assertNotIn(
+            "AI Command Status", output, f"the commands pane survived the swap back:\n{output}"
+        )
+        # F5 restores the equal split: both borders visible again.
+        subprocess.run(["tmux", "send-keys", "-t", server, "F5"], check=True)
+        output = wait_for(lambda text: "AI Command Status" in text)
+        self.assertIn("AI Command Status", output, f"F5 did not restore the commands pane:\n{output}")
+        self.assertIn(
+            "User & AI Thoughts", output, f"F5 lost the thoughts pane on restore:\n{output}"
+        )
+        # C-Q is the one-press exit.
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
+
     def test_tui_prompt_cue_marks_end_of_response(self):
         # tty mode ends every response with a [You] prompt; the TUI shows
         # the same cue as the last thoughts row, so the end of a response
