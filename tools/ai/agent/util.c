@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "state.h"
+#include "style.h"
 #include "util.h"
 
 int
@@ -321,35 +322,59 @@ print_quiet (void)
   return quiet_output;
 }
 
+/* One label table for both display surfaces: this function classifies,
+   terminal_style below maps the class to an ANSI escape for the plain
+   terminal, and the TUI's line_style maps it to a color pair. */
+LineStyleClass
+line_style_class (const char *text)
+{
+  while (*text == '\n' || *text == '\r')
+    text++;
+  if (strncmp (text, "error:", 6) == 0 || strncmp (text, "Error:", 6) == 0
+      || strncmp (text, "[error]", 7) == 0)
+    return LINE_STYLE_ERROR;
+  if (strncmp (text, "[AI Response]", 13) == 0 || strncmp (text, "[AI requests command]", 21) == 0
+      || strncmp (text, "[AI requests patch]", 19) == 0 || strncmp (text, "[AI reads file]", 15) == 0
+      || strncmp (text, "[AI lists dir]", 14) == 0 || strncmp (text, "[AI starts job]", 15) == 0
+      || strncmp (text, "[AI stops job]", 14) == 0 || strncmp (text, "[AI memory tool]", 16) == 0
+      || strncmp (text, "[btw]", 5) == 0)
+    return LINE_STYLE_AI;
+  if (strncmp (text, "[You]", 5) == 0 || strncmp (text, "[steer]", 7) == 0)
+    return LINE_STYLE_USER;
+  if (strncmp (text, "[AI request", 12) == 0 || strncmp (text, "[live steering", 14) == 0
+      || strncmp (text, "[command", 8) == 0 || strncmp (text, "[context", 8) == 0
+      || strncmp (text, "[skill]", 7) == 0 || strncmp (text, "[shell", 6) == 0
+      || strncmp (text, "[job", 4) == 0 || strncmp (text, "[Task state", 11) == 0
+      || strncmp (text, "[task", 5) == 0 || strncmp (text, "[force mode", 11) == 0
+      || strncmp (text, "[quiet mode", 11) == 0 || strncmp (text, "[retrying", 9) == 0
+      || strncmp (text, "[usage]", 7) == 0 || strncmp (text, "[session]", 9) == 0
+      || strncmp (text, "[file read", 10) == 0 || strncmp (text, "[treadmill", 10) == 0
+      || strncmp (text, "[wrap-up", 8) == 0 || strncmp (text, "[final-round", 12) == 0
+      || strncmp (text, "[dir listing", 12) == 0 || strncmp (text, "[patch applied", 14) == 0
+      || strncmp (text, "[undo", 5) == 0 || strncmp (text, "[trust", 6) == 0
+      || strncmp (text, "[memory]", 8) == 0)
+    return LINE_STYLE_STATUS;
+  return LINE_STYLE_NONE;
+}
+
 static const char *
 terminal_style (const char *text)
 {
   if (!terminal_styling)
     return NULL;
-  while (*text == '\n' || *text == '\r')
-    text++;
-  if (strncmp (text, "error:", 6) == 0 || strncmp (text, "Error:", 6) == 0)
-    return "\033[1;31m";
-  if (strncmp (text, "[AI request", 12) == 0 || strncmp (text, "[live steering", 14) == 0
-      || strncmp (text, "[command", 8) == 0 || strncmp (text, "[output folded", 14) == 0
-      || strncmp (text, "[context", 8) == 0 || strncmp (text, "[skill]", 7) == 0
-      || strncmp (text, "[shell", 6) == 0
-      || strncmp (text, "[job", 4) == 0
-      || strncmp (text, "[Task state", 11) == 0 || strncmp (text, "[force mode", 11) == 0
-      || strncmp (text, "[quiet mode", 11) == 0
-      || strncmp (text, "[retrying", 9) == 0 || strncmp (text, "[usage]", 7) == 0
-      || strncmp (text, "[session]", 9) == 0 || strncmp (text, "[file read", 10) == 0
-      || strncmp (text, "[treadmill", 10) == 0
-      || strncmp (text, "[dir listing", 12) == 0 || strncmp (text, "[patch applied", 14) == 0)
-    return "\033[1;35m";
-  if (strncmp (text, "[AI requests command]", 21) == 0 || strncmp (text, "[AI Response]", 13) == 0
-      || strncmp (text, "[AI reads file]", 15) == 0 || strncmp (text, "[AI lists dir]", 14) == 0
-      || strncmp (text, "[AI starts job]", 15) == 0 || strncmp (text, "[AI stops job]", 14) == 0
-      || strncmp (text, "[AI requests patch]", 19) == 0)
-    return "\033[1;36m";
-  if (strncmp (text, "[You]", 5) == 0)
-    return "\033[1;32m";
-  return NULL;
+  switch (line_style_class (text))
+    {
+    case LINE_STYLE_ERROR:
+      return "\033[1;31m";
+    case LINE_STYLE_STATUS:
+      return "\033[1;35m";
+    case LINE_STYLE_AI:
+      return "\033[1;36m";
+    case LINE_STYLE_USER:
+      return "\033[1;32m";
+    default:
+      return NULL;
+    }
 }
 
 __attribute__ ((format (printf, 1, 2)))

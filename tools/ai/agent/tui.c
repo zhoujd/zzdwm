@@ -23,6 +23,7 @@
 #include "help.h"
 #include "jobs.h"
 #include "session.h"
+#include "style.h"
 #include "version.h"
 
 /* Not MAX_INPUT: linux/limits.h (through jobs.h's limits.h) already
@@ -183,29 +184,20 @@ static chtype
 line_style (const char *line)
 {
   if (!semantic_colors)
-    return strncmp (line, "error:", 6) == 0 || strncmp (line, "Error:", 6) == 0 || strncmp (line, "[error]", 7) == 0
-               ? A_BOLD
-               : 0;
-  if (strncmp (line, "error:", 6) == 0 || strncmp (line, "Error:", 6) == 0 || strncmp (line, "[error]", 7) == 0)
-    return COLOR_PAIR (5) | A_BOLD;
-  if (strncmp (line, "[AI Response]", 13) == 0 || strncmp (line, "[AI requests command]", 21) == 0
-      || strncmp (line, "[AI reads file]", 15) == 0 || strncmp (line, "[AI lists dir]", 14) == 0
-      || strncmp (line, "[AI starts job]", 15) == 0 || strncmp (line, "[AI stops job]", 14) == 0
-      || strncmp (line, "[AI requests patch]", 19) == 0
-      || strncmp (line, "[AI memory tool]", 16) == 0)
-    return COLOR_PAIR (1) | A_BOLD;
-  if (strncmp (line, "[You]", 5) == 0 || strncmp (line, "[steer]", 7) == 0)
-    return COLOR_PAIR (3) | A_BOLD;
-  if (strncmp (line, "[AI request", 12) == 0 || strncmp (line, "[live steering", 14) == 0
-      || strncmp (line, "[command", 8) == 0 || strncmp (line, "[context", 8) == 0 || strncmp (line, "[skill]", 7) == 0
-      || strncmp (line, "[shell", 6) == 0 || strncmp (line, "[job", 4) == 0
-      || strncmp (line, "[Task state", 11) == 0 || strncmp (line, "[force mode", 11) == 0
-      || strncmp (line, "[quiet mode", 11) == 0 || strncmp (line, "[undo", 5) == 0
-      || strncmp (line, "[trust", 6) == 0
-      || strncmp (line, "[file read", 10) == 0 || strncmp (line, "[dir listing", 12) == 0
-      || strncmp (line, "[patch applied", 14) == 0 || strncmp (line, "[memory]", 8) == 0)
-    return COLOR_PAIR (4) | A_BOLD;
-  return 0;
+    return line_style_class (line) == LINE_STYLE_ERROR ? A_BOLD : 0;
+  switch (line_style_class (line))
+    {
+    case LINE_STYLE_ERROR:
+      return COLOR_PAIR (5) | A_BOLD;
+    case LINE_STYLE_AI:
+      return COLOR_PAIR (1) | A_BOLD;
+    case LINE_STYLE_USER:
+      return COLOR_PAIR (3) | A_BOLD;
+    case LINE_STYLE_STATUS:
+      return COLOR_PAIR (4) | A_BOLD;
+    default:
+      return 0;
+    }
 }
 
 /* Byte length of the leading label that carries the line's style. A

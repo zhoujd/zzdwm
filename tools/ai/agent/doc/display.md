@@ -2,8 +2,11 @@
 
 Where printed output comes from and how it is labeled and colored.
 
-Structural labels such as user input, AI activity, commands, and errors are
-colorized in supported terminals. Set `NO_COLOR` to disable ANSI/ncurses
+Structural labels are colorized in supported terminals — errors red, AI
+activity cyan, user input green, and status and notice markers magenta.
+The plain terminal renders them as ANSI escapes and the TUI as color
+pairs, but both classify from one shared label table, so a label colors
+the same on either surface. Set `NO_COLOR` to disable ANSI/ncurses
 semantic colors.
 
 Everything the agent prints that comes from outside its own code — streamed

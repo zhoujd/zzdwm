@@ -462,6 +462,10 @@ class AgentTests(AgentHarness):
         os.write(master, b"hi\r")
         output += read_until(master, b"[AI Response]", 10)
         self.assertIn(b"\x1b[1;36m", output)
+        # Status labels ride the magenta class: /undo prints one.
+        os.write(master, b"/undo\r")
+        output += read_until(master, b"[undo]", 10)
+        self.assertIn(b"\x1b[1;35m", output)
         os.write(master, b"/exit\r")
         read_until(master, b"[bye]", 5)
 

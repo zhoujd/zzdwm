@@ -1199,6 +1199,96 @@ class TuiTests(AgentHarness):
         # C-Q is the one-press exit.
         subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
 
+    def test_tui_labels_are_colorized(self):
+        # The TUI renders the shared label classes as color pairs: user
+        # prompts green, AI responses cyan, and the [btw] side-answer
+        # channel cyan too — the same classes the plain terminal
+        # colorizes with ANSI escapes.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI label colors")
+        endpoint = Endpoint([text_response("hello there"), text_response("side answer")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        server = f"ai-tui-colors-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = self.child_env()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "10",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-s", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+
+        def pane_text():
+            return subprocess.run(
+                ["tmux", "capture-pane", "-e", "-p", "-t", server],
+                check=True, capture_output=True, text=True, timeout=5,
+            ).stdout
+
+        deadline = time.monotonic() + 5
+        output = ""
+        while time.monotonic() < deadline:
+            output = pane_text()
+            if "Every command is shown" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("Every command is shown", output)
+        subprocess.run(["tmux", "send-keys", "-t", server, "hi", "Enter"], check=True)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            output = pane_text()
+            if "hello there" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn(
+            "\x1b[1m\x1b[32m[You]", output, f"the [You] label is not green:\n{output}"
+        )
+        self.assertIn(
+            "\x1b[1m\x1b[36m[AI Response]", output,
+            f"the [AI Response] label is not cyan:\n{output}"
+        )
+        # /btw asks a side question; its [btw] answer lines ride the AI class.
+        subprocess.run(
+            ["tmux", "send-keys", "-t", server, "/btw what color is this", "Enter"],
+            check=True, timeout=5,
+        )
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            output = pane_text()
+            if "side answer" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn(
+            "\x1b[1m\x1b[36m[btw]", output, f"the [btw] label is not cyan:\n{output}"
+        )
+        # /undo with nothing applied prints a bare status line — the same
+        # magenta class the [treadmill notice sent] notice rides.
+        subprocess.run(["tmux", "send-keys", "-t", server, "/undo", "Enter"], check=True)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            output = pane_text()
+            if "nothing to revert" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn(
+            "\x1b[1m\x1b[35m[undo]", output, f"the [undo] label is not magenta:\n{output}"
+        )
+        # C-Q is the one-press exit.
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
+
     def test_tui_prompt_cue_marks_end_of_response(self):
         # tty mode ends every response with a [You] prompt; the TUI shows
         # the same cue as the last thoughts row, so the end of a response
