@@ -339,6 +339,7 @@ terminal_style (const char *text)
       || strncmp (text, "[quiet mode", 11) == 0
       || strncmp (text, "[retrying", 9) == 0 || strncmp (text, "[usage]", 7) == 0
       || strncmp (text, "[session]", 9) == 0 || strncmp (text, "[file read", 10) == 0
+      || strncmp (text, "[treadmill", 10) == 0
       || strncmp (text, "[dir listing", 12) == 0 || strncmp (text, "[patch applied", 14) == 0)
     return "\033[1;35m";
   if (strncmp (text, "[AI requests command]", 21) == 0 || strncmp (text, "[AI Response]", 13) == 0
