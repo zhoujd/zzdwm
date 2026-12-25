@@ -10,7 +10,11 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <fcntl.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
@@ -719,8 +723,25 @@ escape_key (int final, size_t parameter)
    line or walk between lines, with arrows and Home/End mapped onto the
    matching C-X keys. Returns -1 on EOF, error, or when C-D ends an
    empty input. */
+static int editor_read_input (const char *prompt,
+                              const char *continuation_prompt, char *buffer,
+                              size_t capacity, size_t prefill_length,
+                              size_t cursor);
+
 int
 editor_read (const char *prompt, const char *continuation_prompt, char *buffer, size_t capacity)
+{
+  return editor_read_input (prompt, continuation_prompt, buffer, capacity, 0, 0);
+}
+
+/* The shared reader behind editor_read. File mode calls it with the
+   file's bytes already in buffer: prefill_length seeds the buffer and
+   cursor (a byte offset) is where editing starts, so a +LINE hint
+   opens the file with the cursor sitting on that line. */
+static int
+editor_read_input (const char *prompt, const char *continuation_prompt,
+                   char *buffer, size_t capacity, size_t prefill_length,
+                   size_t cursor)
 {
   EditorBuffer editor;
   struct termios original_terminal;
@@ -732,7 +753,18 @@ editor_read (const char *prompt, const char *continuation_prompt, char *buffer, 
   TerminalView view;
   AppendCache cache;
 
-  editor_init (&editor, buffer, capacity);
+  if (prefill_length > 0)
+    {
+      /* The caller already loaded the file into buffer, so the empty
+         init must not terminate it at byte 0: seed the fields directly. */
+      editor.text = buffer;
+      editor.capacity = capacity;
+      editor.length = prefill_length;
+      editor.cursor = cursor <= prefill_length ? cursor : prefill_length;
+      buffer[prefill_length] = 0;
+    }
+  else
+    editor_init (&editor, buffer, capacity);
   view.prompt = prompt;
   view.continuation = continuation_prompt;
   view.columns = terminal_columns ();
@@ -761,6 +793,71 @@ editor_read (const char *prompt, const char *continuation_prompt, char *buffer, 
      keyboard protocol is already in effect. */
   if (prompt != NULL && prompt[0] != 0)
     print_prompt (prompt);
+  if (prefill_length > 0)
+    {
+      /* Echo the prefilled bytes verbatim, printing the continuation
+         prompt after every newline the way C-J would: the terminal
+         wraps the text exactly as it would wrap the same characters
+         typed by hand, so the screen ends in the state typing would
+         have left and the append cache starts from the layout of the
+         cursor's line. */
+      size_t line_start = editor_line_start (&editor, editor.cursor);
+      size_t line_end = editor_line_end (&editor, editor.cursor);
+      size_t width = line_prompt_width (&view, line_start);
+      size_t echoed = 0;
+      LineLayout layout;
+
+      while (echoed < prefill_length)
+        {
+          char *newline = memchr (buffer + echoed, '\n',
+                                  prefill_length - echoed);
+          size_t segment = newline != NULL
+                           ? (size_t)(newline - (buffer + echoed))
+                           : prefill_length - echoed;
+
+          write_all (STDOUT_FILENO, buffer + echoed, segment);
+          echoed += segment;
+          if (newline != NULL)
+            {
+              write_all (STDOUT_FILENO, "\r\n", 2);
+              echoed++;
+              print_prompt (view.continuation);
+            }
+        }
+      line_layout (&editor, line_start, line_end, width, view.columns, &layout);
+      refresh_append_cache (&cache, line_start, line_end, width, &layout);
+      cursor_pending = editor.cursor == prefill_length && layout.cells > 0
+                       && layout.end_column == view.columns ? 1 : 0;
+      if (editor.cursor != prefill_length)
+        {
+          /* A +LINE hint: walk every line's layout to learn how many
+             rows the input spans and how many of them sit above the
+             cursor line, then step the terminal cursor back onto that
+             line, matching where the buffer cursor now waits. */
+          size_t index = 0;
+          size_t rows_above = 0;
+          size_t rows_total = 0;
+
+          while (index < prefill_length)
+            {
+              size_t end = editor_line_end (&editor, index);
+              size_t line_width = index == 0 ? view.prompt_width
+                                             : view.continuation_width;
+              LineLayout walked;
+
+              line_layout (&editor, index, end, line_width, view.columns,
+                           &walked);
+              if (index < line_start)
+                rows_above += walked.rows;
+              rows_total += walked.rows;
+              index = end + 1;
+            }
+          if (prefill_length > 0 && buffer[prefill_length - 1] == '\n')
+            rows_total++;
+          emit_move (rows_total - 1, rows_above, width);
+          cursor_pending = 0;
+        }
+    }
   for (;;)
     {
       char character;
@@ -1238,7 +1335,262 @@ editor_usage (FILE *stream)
                    "C-U                  clear every line of the input\n"
                    "\n"
                    "Enter prints the edited text and exits with status 0; C-C,\n"
-                   "C-D on an empty input, or EOF cancels with status 130.\n");
+                   "C-D on an empty input, or EOF cancels with status 130.\n"
+                   "\n"
+                   "With FILE, edit that file in place: Enter saves it byte\n"
+                   "for byte (status 0), aborting leaves it untouched (status\n"
+                   "130), and an optional +LINE starts on that line.\n");
+}
+
+/* --- standalone file mode ----------------------------------------- */
+
+/* Walk the text as runes and reject anything the decoder reads as an
+   error: the editing and echo paths are rune-based, so content that
+   does not decode cannot round-trip byte for byte. */
+static int
+editor_valid_utf8 (const char *text, size_t length)
+{
+  size_t index = 0;
+
+  while (index < length)
+    {
+      Rune rune;
+      int rune_length = chartorune (&rune, (char *)(text + index));
+      int encoded_length;
+
+      if (rune_length <= 0)
+        return 0;
+      encoded_length = runelen (rune);
+      if (rune == Runeerror && encoded_length != rune_length)
+        return 0;
+      index += (size_t)rune_length;
+    }
+  return 1;
+}
+
+/* Load the file to edit. Returns 0 with *length set; -1 with a message
+   printed when the file exists but cannot be read; -2 with a message
+   printed when the content cannot be offered for editing. A missing
+   file starts empty: it is created only when the edit is accepted,
+   never on abort. */
+static int
+editor_file_load (const char *path, char *buffer, size_t capacity,
+                  size_t *length)
+{
+  FILE *file = fopen (path, "rb");
+  size_t read_length;
+
+  if (file == NULL)
+    {
+      if (errno == ENOENT)
+        {
+          *length = 0;
+          return 0;
+        }
+      fprintf (stderr, "error: cannot open %s: %s\n", path, strerror (errno));
+      return -1;
+    }
+  read_length = fread (buffer, 1, capacity - 1, file);
+  if (ferror (file))
+    {
+      fprintf (stderr, "error: cannot read %s: %s\n", path, strerror (errno));
+      fclose (file);
+      return -1;
+    }
+  if (fgetc (file) != EOF)
+    {
+      fprintf (stderr, "error: %s is larger than the %d-byte editor buffer\n",
+               path, (int)(capacity - 1));
+      fclose (file);
+      return -2;
+    }
+  fclose (file);
+  if (memchr (buffer, 0, read_length) != NULL)
+    {
+      fprintf (stderr, "error: %s contains a NUL byte\n", path);
+      return -2;
+    }
+  if (!editor_valid_utf8 (buffer, read_length))
+    {
+      fprintf (stderr, "error: %s is not valid UTF-8\n", path);
+      return -2;
+    }
+  *length = read_length;
+  return 0;
+}
+
+/* Byte offset where a +LINE hint places the cursor: the start of that
+   line, with line 1 the first line and hints past the last line (or +0)
+   clamped into range. */
+static size_t
+editor_file_hint_offset (const char *buffer, size_t length, long line)
+{
+  size_t offset = 0;
+  size_t current = 1;
+
+  if (line <= 1)
+    return 0;
+  size_t target = line > 0 ? (size_t)line : 1;
+
+  while (offset < length && current < target)
+    {
+      if (buffer[offset] == '\n')
+        current++;
+      offset++;
+    }
+  return offset;
+}
+
+/* Write the edited text back byte for byte. The temporary file lives in
+   the same directory so the final rename stays on one filesystem, and
+   it inherits the original mode so editing a script under $EDITOR does
+   not change its permissions. */
+static int
+editor_file_save (const char *path, const char *buffer, size_t length)
+{
+  char temporary[4096];
+  struct stat original;
+  mode_t mode = 0644;
+  const char *slash = strrchr (path, '/');
+  size_t directory_length = 0;
+  int descriptor;
+  FILE *file;
+
+  if (stat (path, &original) == 0)
+    mode = original.st_mode & 07777;
+  if (slash != NULL)
+    directory_length = (size_t)(slash - path) + 1;
+  if (directory_length + sizeof (".ai-editor.XXXXXX") > sizeof (temporary))
+    {
+      fprintf (stderr, "error: %s: path is too long\n", path);
+      return -1;
+    }
+  memcpy (temporary, path, directory_length);
+  memcpy (temporary + directory_length, ".ai-editor.XXXXXX",
+          sizeof (".ai-editor.XXXXXX"));
+  descriptor = mkstemp (temporary);
+  if (descriptor < 0)
+    {
+      fprintf (stderr, "error: %s: cannot create a temporary file: %s\n",
+               path, strerror (errno));
+      return -1;
+    }
+  if (fchmod (descriptor, mode) != 0)
+    {
+      fprintf (stderr, "error: %s: cannot set the file mode: %s\n",
+               path, strerror (errno));
+      close (descriptor);
+      unlink (temporary);
+      return -1;
+    }
+  file = fdopen (descriptor, "wb");
+  if (file == NULL)
+    {
+      fprintf (stderr, "error: %s: cannot write: %s\n", path, strerror (errno));
+      close (descriptor);
+      unlink (temporary);
+      return -1;
+    }
+  if (fwrite (buffer, 1, length, file) != length)
+    {
+      fprintf (stderr, "error: %s: cannot write: %s\n", path, strerror (errno));
+      fclose (file);
+      unlink (temporary);
+      return -1;
+    }
+  if (fclose (file) != 0)
+    {
+      fprintf (stderr, "error: %s: cannot write: %s\n", path, strerror (errno));
+      unlink (temporary);
+      return -1;
+    }
+  if (rename (temporary, path) != 0)
+    {
+      fprintf (stderr, "error: %s: cannot replace the file: %s\n",
+               path, strerror (errno));
+      unlink (temporary);
+      return -1;
+    }
+  return 0;
+}
+
+/* File mode: edit PATH in place so the command can serve as $EDITOR or
+   DVTM_EDITOR. An optional leading +LINE argument starts the cursor on
+   that line. Enter saves byte for byte and exits 0; C-C, EOF, or C-D on
+   an empty input aborts with the file untouched and exit status 130;
+   refused content and write errors exit 1; usage errors exit 2. */
+static int
+editor_file_main (int argc, char **argv)
+{
+  static char buffer[EDITOR_STANDALONE_SIZE];
+  struct sigaction action;
+  const char *path = NULL;
+  size_t length = 0;
+  size_t cursor;
+  long hint = 0;
+  int hint_seen = 0;
+  int index;
+
+  for (index = 1; index < argc; index++)
+    {
+      char *argument = argv[index];
+
+      if (!hint_seen && argument[0] == '+')
+        {
+          size_t digit = 1;
+          int digits_only = argument[1] != 0;
+
+          for (; argument[digit] != 0; digit++)
+            if (argument[digit] < '0' || argument[digit] > '9')
+              digits_only = 0;
+          if (digits_only)
+            {
+              hint = strtol (argument + 1, NULL, 10);
+              hint_seen = 1;
+              continue;
+            }
+        }
+      if (path == NULL)
+        {
+          path = argument;
+          continue;
+        }
+      editor_usage (stderr);
+      return 2;
+    }
+  if (path == NULL)
+    {
+      editor_usage (stderr);
+      return 2;
+    }
+  if (editor_file_load (path, buffer, sizeof (buffer), &length) != 0)
+    return 1;
+  if (!isatty (STDIN_FILENO))
+    {
+      fprintf (stderr, "error: editor needs a terminal\n");
+      return 1;
+    }
+  memset (&action, 0, sizeof (action));
+  action.sa_handler = editor_on_signal;
+  sigemptyset (&action.sa_mask);
+  sigaction (SIGINT, &action, NULL);
+  sigaction (SIGTERM, &action, NULL);
+  editor_interrupted = 0;
+  editor_set_interrupt_checker (editor_interrupt_is_pending);
+  cursor = length;
+  if (hint_seen)
+    cursor = editor_file_hint_offset (buffer, length, hint);
+  fprintf (stderr, "Multiline: C-J newline, Enter submit.\n");
+  if (editor_read_input ("\n[Edit]: ", "[....]: ", buffer, sizeof (buffer),
+                         length, cursor) < 0
+      || editor_interrupted)
+    {
+      fprintf (stderr, "\n[bye]\n");
+      return 130;
+    }
+  if (editor_file_save (path, buffer, strlen (buffer)) != 0)
+    return 1;
+  return 0;
 }
 
 /* Edit one multiline input on the terminal with the shared key bindings
@@ -1266,10 +1618,7 @@ editor_main (int argc, char **argv)
       return 0;
     }
   if (argc > 1)
-    {
-      editor_usage (stderr);
-      return 2;
-    }
+    return editor_file_main (argc, argv);
   if (!isatty (STDIN_FILENO))
     {
       fprintf (stderr, "error: editor needs a terminal\n");

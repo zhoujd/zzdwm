@@ -6,6 +6,7 @@ import select
 import signal
 import struct
 import subprocess
+import tempfile
 import termios
 import time
 import unicodedata
@@ -327,14 +328,17 @@ class EditorTests(AgentHarness):
         self.assertEqual(short.returncode, 0)
         self.assertIn("Usage: ai editor", short.stdout)
 
-        rejected = subprocess.run(
+        # A lone argument is a file path now; with a piped stdin the
+        # terminal check refuses before any UI starts (the two-argument
+        # usage case is covered by rejects_extra_arguments_with_usage).
+        no_tty = subprocess.run(
             [EXECUTABLE, "editor", "bogus"],
             capture_output=True,
             text=True,
             timeout=10,
         )
-        self.assertEqual(rejected.returncode, 2)
-        self.assertIn("Usage: ai editor", rejected.stderr)
+        self.assertEqual(no_tty.returncode, 1)
+        self.assertIn("editor needs a terminal", no_tty.stderr)
 
     def test_editor_version_prints_banner(self):
         # Like --help, --version answers before the terminal check, so a
@@ -689,6 +693,186 @@ class EditorTests(AgentHarness):
         output = self.submit(master, process)
         self.assertEqual(process.poll(), 0)
         self.assertEqual(self.final_line(output), text.encode())
+
+
+    # --- file mode: `ai editor [+LINE] FILE` as a drop-in $EDITOR ---
+
+    def spawn_file_editor(self, path, hint=None):
+        # The same thin shell as spawn_editor, plus the file arguments
+        # and a real window size: the prefill echo lays text out by
+        # columns, so a zero winsize would not exercise real geometry.
+        args = [EXECUTABLE, "editor"]
+        if hint is not None:
+            args.append(hint)
+        args.append(path)
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        process = subprocess.Popen(
+            args,
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={"PATH": os.environ["PATH"]},
+        )
+        os.close(slave)
+        register_pty_cleanup(self, process, master)
+        return master, process, read_until(master, b"[Edit]: ", 10)
+
+    def run_file_editor_to_exit(self, args, timeout=10):
+        # For refusals that must happen before any UI starts: no prompt
+        # is expected, so drain the pty until the process is gone.
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE, "editor"] + args,
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={"PATH": os.environ["PATH"]},
+        )
+        os.close(slave)
+        register_pty_cleanup(self, process, master)
+        output = b""
+        deadline = time.time() + timeout
+        while process.poll() is None and time.time() < deadline:
+            output += self.drain_available(master)
+        output += self.drain_available(master)
+        process.wait(timeout=5)
+        return output, process.returncode
+
+    def test_file_mode_round_trips_byte_for_byte(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "note.txt")
+            original = b"first line\n\xc3\xa9 tail, no trailing newline"
+            with open(path, "wb") as handle:
+                handle.write(original)
+            os.chmod(path, 0o600)
+            master, process, _ = self.spawn_file_editor(path)
+            os.write(master, b"!")
+            self.submit(master, process)
+            self.assertEqual(process.wait(timeout=5), 0)
+            with open(path, "rb") as handle:
+                self.assertEqual(handle.read(), original + b"!")
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+    def test_file_mode_abort_leaves_file_untouched(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "note.txt")
+            with open(path, "wb") as handle:
+                handle.write(b"keep me\n")
+            master, process, _ = self.spawn_file_editor(path)
+            os.write(master, b"doomed edits")
+            # The harness pty is not the child's controlling terminal, so
+            # a literal \x03 is not ISIG-mapped; deliver SIGINT directly,
+            # exactly what a real terminal's line discipline would do.
+            process.send_signal(signal.SIGINT)
+            read_until(master, b"[bye]", 10)
+            self.assertEqual(process.wait(timeout=5), 130)
+            with open(path, "rb") as handle:
+                self.assertEqual(handle.read(), b"keep me\n")
+
+    def test_file_mode_missing_file_is_created_on_accept_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "fresh.txt")
+            # Abort: nothing on disk, not even an empty file.
+            master, process, _ = self.spawn_file_editor(path)
+            os.write(master, b"scraps")
+            # Same non-controlling-pty caveat: signal instead of \x03.
+            process.send_signal(signal.SIGINT)
+            read_until(master, b"[bye]", 10)
+            self.assertEqual(process.wait(timeout=5), 130)
+            self.assertFalse(os.path.exists(path))
+            # Accept: the file appears with exactly what was typed.
+            master, process, _ = self.spawn_file_editor(path)
+            os.write(master, b"made")
+            self.submit(master, process)
+            self.assertEqual(process.wait(timeout=5), 0)
+            with open(path, "rb") as handle:
+                self.assertEqual(handle.read(), b"made")
+
+    def test_file_mode_line_hint_starts_the_cursor_on_that_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "poem.txt")
+            with open(path, "wb") as handle:
+                handle.write(b"one\ntwo\n")
+            master, process, first = self.spawn_file_editor(path, hint="+2")
+            first += read_until(master, b"two", 5)
+            text = first.replace(b"\r\n", b"\n")
+            self.assertIn(b"[Edit]: one", text)
+            self.assertIn(b"[....]: two", text)
+            os.write(master, b"X")
+            self.submit(master, process)
+            self.assertEqual(process.wait(timeout=5), 0)
+            with open(path, "rb") as handle:
+                self.assertEqual(handle.read(), b"one\nXtwo\n")
+
+    def test_file_mode_line_hint_past_eof_clamps_to_the_end(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "poem.txt")
+            with open(path, "wb") as handle:
+                handle.write(b"a\nb\n")
+            master, process, _ = self.spawn_file_editor(path, hint="+99")
+            os.write(master, b"Z")
+            self.submit(master, process)
+            self.assertEqual(process.wait(timeout=5), 0)
+            with open(path, "rb") as handle:
+                self.assertEqual(handle.read(), b"a\nb\nZ")
+
+    def test_file_mode_zero_line_hint_is_accepted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "poem.txt")
+            with open(path, "wb") as handle:
+                handle.write(b"a\nb\n")
+            master, process, _ = self.spawn_file_editor(path, hint="+0")
+            self.submit(master, process)
+            self.assertEqual(process.wait(timeout=5), 0)
+            with open(path, "rb") as handle:
+                self.assertEqual(handle.read(), b"a\nb\n")
+
+    def test_file_mode_refuses_oversize_files_before_the_ui(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "big.bin")
+            payload = b"x" * (64 * 1024 + 1)
+            with open(path, "wb") as handle:
+                handle.write(payload)
+            output, status = self.run_file_editor_to_exit([path])
+            self.assertEqual(status, 1)
+            self.assertIn(b"error", output)
+            self.assertNotIn(b"[Edit]:", output)
+            with open(path, "rb") as handle:
+                self.assertEqual(handle.read(), payload)
+
+    def test_file_mode_refuses_nul_bytes_and_invalid_utf8(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for payload in (b"nul\x00byte", b"bad\xffutf8"):
+                path = os.path.join(directory, "broken.bin")
+                with open(path, "wb") as handle:
+                    handle.write(payload)
+                output, status = self.run_file_editor_to_exit([path])
+                self.assertEqual(status, 1)
+                self.assertIn(b"error", output)
+                self.assertNotIn(b"[Edit]:", output)
+                with open(path, "rb") as handle:
+                    self.assertEqual(handle.read(), payload)
+                os.unlink(path)
+
+    def test_file_mode_rejects_extra_arguments_with_usage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = []
+            for name in ("a.txt", "b.txt"):
+                path = os.path.join(directory, name)
+                with open(path, "wb") as handle:
+                    handle.write(b"x")
+                paths.append(path)
+            output, status = self.run_file_editor_to_exit(paths)
+            self.assertEqual(status, 2)
+            self.assertIn(b"usage", output.lower())
+
+    def test_no_arguments_still_edits_the_prompt_buffer(self):
+        master, process, _ = self.spawn_editor()
+        os.write(master, b"regression")
+        output = self.submit(master, process)
+        self.assertEqual(process.wait(timeout=5), 0)
+        self.assertEqual(self.final_line(output), b"regression")
 
 
 if __name__ == "__main__":
