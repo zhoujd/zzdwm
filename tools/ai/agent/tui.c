@@ -1990,7 +1990,7 @@ tui_main (int argc, char **argv)
   redraw_layout ();
   start_agent (agent_path, &agent_stdin, &agent_stdout);
   wtimeout (input_window, 100);
-  write_line (PANE_THOUGHTS, "F1 twice quits; F2/F3 max; Tab pane/max; F5 reset; PgUp/Dn scroll");
+  write_line (PANE_THOUGHTS, "F1 twice quits; F2/F3 max; Tab pane/max; F5 reset; F6 pager; PgUp/Dn scroll");
   refresh_content_panes ();
   draw_input (&input.editor);
   while (!interrupted && !agent_exited)
