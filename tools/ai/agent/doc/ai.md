@@ -5,6 +5,7 @@
 * [One-Shot Mode](one-shot.md)
 * [The TUI](tui.md)
 * [The Editor](editor.md)
+* [The Viewer](viewer.md)
 * [Workspace and Sandbox](workspace.md)
 * [Sessions](sessions.md)
 * [Commands and Approvals](commands.md)
