@@ -4,6 +4,8 @@
 
 - Never include any agent attribution (e.g. Claude Code, Codex) in commit messages.
 - Never add "Co-Authored-By" lines or generation footers to any git metadata.
+- Keep master history linear: integrate branches with `git rebase` (fast-forward
+  style), never `git merge` commits.
 
 ## Workspace Instructions
 
