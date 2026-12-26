@@ -28,7 +28,10 @@ The layout keys: `F2` maximizes the thoughts pane and `F3` the commands
 one; while a pane is maximized, `Tab` swaps the maximization directly to
 the other pane — the equal split never appears between the two — and
 `F5` restores the split from either side. In the split, `Tab` moves the
-`[*]` focus between the two panes.
+`[*]` focus between the two panes. `F7` and `F8` view the thoughts and
+commands pane in a pager: the pane's rows are dumped to a temporary file
+as plain text and `less` takes over the terminal until it quits, after
+which the layout repaints.
 
 The status border carries the working wait, the jobs counts, and the
 last landed patch — `patch: +A -R N file(s)`, from the most recent

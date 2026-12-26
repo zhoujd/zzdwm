@@ -153,6 +153,7 @@ print_tui_help (FILE *stream)
                    "F2/F3                   maximize pane 1/2\n"
                    "Tab                     switch pane, swap max\n"
                    "F5                      reset panes to split\n"
+                   "F7/F8                   view pane 1/2 in pager\n"
                    "PgUp/PgDn               scroll\n"
                    "C-A/E/B/F/D/K/U/W       edit\n"
                    "C-P/N                   move lines\n"

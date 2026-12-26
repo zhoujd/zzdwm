@@ -985,6 +985,39 @@ class TuiTests(AgentHarness):
             time.sleep(0.2)
         self.assertFalse(session_alive(), "double Ctrl+C did not quit the TUI")
 
+    def test_tui_pager_shows_pane_contents_as_text(self):
+        # F7 hands the thoughts pane to less on the real tty; the dump
+        # must be readable text, not raw pad memory, and the layout must
+        # repaint once less exits.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the pager view")
+        if shutil.which("less") is None:
+            self.skipTest("less is required for the pager view")
+        server = f"ai-tui-pager-{os.getpid()}"
+        pane_text, session_alive = self.launch_tui(server)
+        subprocess.run(["tmux", "send-keys", "-t", server, "F7"], check=True)
+        deadline = time.monotonic() + 5
+        paged = ""
+        while time.monotonic() < deadline:
+            paged = pane_text()
+            if "ai-tui-pane-" in paged:
+                break
+            time.sleep(0.1)
+        # less names its file in the status line, so the dump path proves
+        # the pager is up; the banner proves the cells became text.
+        self.assertIn("ai-tui-pane-", paged, f"pager did not open:\n{paged}")
+        self.assertIn("Every command is shown", paged, f"dump lost the text:\n{paged}")
+        subprocess.run(["tmux", "send-keys", "-t", server, "q"], check=True)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            output = pane_text()
+            if "RET submit" in output and "ai-tui-pane-" not in output:
+                break
+            time.sleep(0.1)
+        self.assertIn("RET submit", output, f"layout did not repaint:\n{output}")
+        self.assertNotIn("ai-tui-pane-", output, f"pager screen lingered:\n{output}")
+        self.assertTrue(session_alive(), "the pager quit the TUI")
+
     def test_tui_ctrl_c_pair_expires(self):
         # Seconds apart, the presses are two firsts: the hint returns with
         # the second press and the session lives until C-Q.

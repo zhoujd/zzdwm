@@ -2,6 +2,7 @@
 #define _XOPEN_SOURCE 600
 
 #include <errno.h>
+#include <fcntl.h>
 #include <locale.h>
 #include <poll.h>
 #include <signal.h>
@@ -99,6 +100,10 @@ static time_t quit_press_time;
    "s) " on. */
 static char jobs_status_prefix[72];
 static char jobs_status_suffix[8];
+/* The input editor's buffer, promoted to file scope so the pager helper
+   (dump_pane_to_pager) can redraw the input line after repainting the
+   layout without plumbing a parameter through every caller. */
+static InputBuffer input = { { NULL, 0, 0, 0 }, { 0 }, 0 };
 static long jobs_longest_at_line = -1;
 static time_t jobs_line_time;
 /* The last landed patch, parsed out of the backend's [patch applied]
@@ -1797,6 +1802,97 @@ read_agent_output (int agent_stdout, int *agent_exited)
   refresh_content_panes ();
 }
 
+/* The panes keep their text only as pad rows, so the pager view means
+   copying those rows into a temporary file and handing it to less on
+   the real terminal. ncurses is suspended for the duration; less owns
+   the tty through /dev/tty, and the caller's loop repaints everything
+   once the pager exits. */
+static void
+dump_pane_to_pager (PaneId pane_id)
+{
+  Pane *pane = &panes[pane_id];
+  char path[] = "/tmp/ai-tui-pane-XXXXXX";
+  chtype row_text[512];
+  int width = terminal_width - 2;
+  int fd;
+  FILE *file;
+  pid_t child;
+  int status;
+
+  if (width < 1)
+    return;
+  if (width > (int) (sizeof (row_text) / sizeof (row_text[0])))
+    width = (int) (sizeof (row_text) / sizeof (row_text[0]));
+  fd = mkstemp (path);
+  if (fd < 0)
+    return;
+  file = fdopen (fd, "w");
+  if (file == NULL)
+    {
+      close (fd);
+      unlink (path);
+      return;
+    }
+  for (int row = 0; row < pane->line_count; row++)
+    {
+      int length = mvwinchnstr (pane->pad, row, 0, row_text, width);
+      int last = 0;
+
+      if (length == ERR)
+        continue;
+      for (int column = 0; column < length; column++)
+        {
+          char character = (char) (row_text[column] & A_CHARTEXT);
+          if (character != ' ' && character != 0)
+            last = column + 1;
+        }
+      if (last == 0)
+        continue;
+      for (int column = 0; column < last; column++)
+        fputc ((char) (row_text[column] & A_CHARTEXT), file);
+      fputc ('\n', file);
+    }
+  fclose (file);
+
+  endwin ();
+  child = fork ();
+  if (child == 0)
+    {
+      int tty = open ("/dev/tty", O_RDWR);
+      if (tty >= 0)
+        {
+          dup2 (tty, 0);
+          dup2 (tty, 1);
+          dup2 (tty, 2);
+          if (tty > 2)
+            close (tty);
+        }
+      execlp ("less", "less", path, (char *) NULL);
+      _exit (127);
+    }
+  if (child > 0)
+    {
+      while (waitpid (child, &status, 0) < 0 && errno == EINTR)
+        continue;
+    }
+  else
+    {
+      /* The fork failed; ncurses is already suspended, so restore the
+         screen without paging. */
+      clearok (curscr, TRUE);
+      refresh ();
+      redraw_layout ();
+      draw_input (&input.editor);
+      unlink (path);
+      return;
+    }
+  unlink (path);
+  clearok (curscr, TRUE);
+  refresh ();
+  redraw_layout ();
+  draw_input (&input.editor);
+}
+
 static int
 initialize_config (void)
 {
@@ -1811,7 +1907,6 @@ tui_main (int argc, char **argv)
   char executable_path[4096];
   static const char agent_exec_link[] = AGENT_EXEC_LINK;
   static char input_text[MAX_INPUT_TEXT];
-  InputBuffer input = { { NULL, 0, 0, 0 }, { 0 }, 0 };
   struct sigaction action;
   const char *agent_path;
   int agent_stdin = -1;
@@ -1999,6 +2094,16 @@ tui_main (int argc, char **argv)
           pane_layout = PANE_LAYOUT_EQUAL;
           redraw_layout ();
           draw_input (&input.editor);
+          continue;
+        }
+      if (key == KEY_F (7))
+        {
+          dump_pane_to_pager (PANE_THOUGHTS);
+          continue;
+        }
+      if (key == KEY_F (8))
+        {
+          dump_pane_to_pager (PANE_COMMANDS);
           continue;
         }
       if (key == KEY_PPAGE)
