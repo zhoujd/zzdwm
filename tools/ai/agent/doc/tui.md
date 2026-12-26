@@ -34,7 +34,8 @@ as plain text and `less` takes over the terminal until it quits, after
 which the layout repaints.
 
 The status border carries the working wait, the jobs counts, and the
-last landed patch — `patch: +A -R N file(s)`, from the most recent
+last landed patch — `Patch (+A -R N file(s))`, joined onto the rest with
+the same ` - ` separator the steering notice uses, from the most recent
 `[patch applied]` line, counted rather than named so a deep path cannot
 crowd the border, and dropped again when an undo reverts it. While `F2`
 maximizes the thoughts pane, those facts move to its border.

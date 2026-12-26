@@ -716,11 +716,21 @@ draw_pane_status (PaneId pane_id, WINDOW *border, int height, int width)
     status = "";
   /* The last landed patch rides the same border the wait and the jobs
      counts do — the commands one, or the thoughts one while F2 hides it
-     — until the next patch replaces it or an undo clears it. */
+     — until the next patch replaces it or an undo clears it. It joins
+     with the same " - " separator the steering notice uses; the base's
+     trailing space is consumed so the line reads single-spaced, and an
+     empty base gets the patch alone. */
   if (patch_file_count > 0 && pane_id == status_border_pane ())
     {
-      snprintf (composed, sizeof (composed), "%s patch: +%ld -%ld %ld file%s ", status,
-                patch_added, patch_removed, patch_file_count, patch_file_count == 1 ? "" : "s");
+      int base_length = (int)strlen (status);
+
+      if (base_length > 0)
+        snprintf (composed, sizeof (composed), "%.*s - Patch (+%ld -%ld %ld file%s) ",
+                  base_length - (status[base_length - 1] == ' '), status, patch_added,
+                  patch_removed, patch_file_count, patch_file_count == 1 ? "" : "s");
+      else
+        snprintf (composed, sizeof (composed), " Patch (+%ld -%ld %ld file%s) ", patch_added,
+                  patch_removed, patch_file_count, patch_file_count == 1 ? "" : "s");
       status = composed;
     }
   column = width - (int)strlen (status) - 2;

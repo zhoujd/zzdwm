@@ -2495,13 +2495,16 @@ class TuiTests(AgentHarness):
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline:
                 output = self.capture_tui(server)
-                if "patch: +1 -1 1 file" in output:
+                if "Patch (+1 -1 1 file)" in output:
                     break
                 time.sleep(0.2)
-            self.assertIn("patch: +1 -1 1 file", output, f"commands border never showed the patch:\n{output}")
-            # Only the border carries the "patch:" prefix: the touched
-            # file count rides there, not the names.
-            border_rows = [line for line in output.splitlines() if "patch: +1 -1" in line]
+            self.assertIn("Patch (+1 -1 1 file)", output, f"commands border never showed the patch:\n{output}")
+            # The segment joins the base with a single-spaced " - ", never
+            # a doubled space.
+            self.assertNotIn("  Patch (", output, f"border doubled the space before the patch:\n{output}")
+            # Only the border carries the "Patch (" form: the touched file
+            # count rides there, not the names.
+            border_rows = [line for line in output.splitlines() if "Patch (+1 -1" in line]
             self.assertTrue(border_rows, f"patch summary not on a border row:\n{output}")
             self.assertNotIn("app.txt", border_rows[0], f"border carried file names:\n{border_rows[0]}")
             # F2 hides the commands pane; the facts its border carried move
@@ -2510,10 +2513,10 @@ class TuiTests(AgentHarness):
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline:
                 output = self.capture_tui(server)
-                if "patch: +1 -1 1 file" in output:
+                if "Patch (+1 -1 1 file)" in output:
                     break
                 time.sleep(0.2)
-            self.assertIn("patch: +1 -1 1 file", output, f"thoughts border never showed the patch:\n{output}")
+            self.assertIn("Patch (+1 -1 1 file)", output, f"thoughts border never showed the patch:\n{output}")
             self.assertIn("User & AI Thoughts", output)
             # The undo reverts the patch, so the border drops the segment.
             subprocess.run(["tmux", "send-keys", "-t", server, "/undo"], check=True)
@@ -2521,11 +2524,11 @@ class TuiTests(AgentHarness):
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline:
                 output = self.capture_tui(server)
-                if "[undo] reverted" in output and "patch: +1 -1" not in output:
+                if "[undo] reverted" in output and "Patch (+1 -1" not in output:
                     break
                 time.sleep(0.2)
             self.assertIn("[undo] reverted", output, f"undo output never shown:\n{output}")
-            self.assertNotIn("patch: +1 -1", output, f"border kept the reverted patch:\n{output}")
+            self.assertNotIn("Patch (+1 -1", output, f"border kept the reverted patch:\n{output}")
             with open(target) as handle:
                 self.assertEqual(handle.read(), "before\n")
 
@@ -2597,11 +2600,11 @@ class TuiTests(AgentHarness):
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline:
                 output = self.capture_tui(server)
-                if "patch: +2 -2 2 files" in output:
+                if "Patch (+2 -2 2 files)" in output:
                     break
                 time.sleep(0.2)
             # The border row counts the files; the names stay pane rows.
-            border_rows = [line for line in output.splitlines() if "patch: +2 -2" in line]
+            border_rows = [line for line in output.splitlines() if "Patch (+2 -2" in line]
             self.assertTrue(border_rows, f"patch summary never reached the border:\n{output}")
             self.assertNotIn("alpha.txt", border_rows[0], f"border carried file names:\n{border_rows[0]}")
             self.assertNotIn("beta.txt", border_rows[0], f"border carried file names:\n{border_rows[0]}")
