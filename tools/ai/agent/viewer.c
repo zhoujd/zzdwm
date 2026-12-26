@@ -260,6 +260,9 @@ view_render (const ViewPage *page)
   if (page->rows_visible == 0)
     return;
   content_rows = page->rows_visible - 1;
+  /* Every repaint redraws from the home position; without this, the
+     second render lands below the status line of the first. */
+  write_all (STDOUT_FILENO, "\x1b[H", 3);
   for (row = 0; row < content_rows; row += 1)
     {
       size_t index = page->top_row + row;
@@ -289,7 +292,7 @@ view_render (const ViewPage *page)
               cells += (size_t)rune_width;
               offset += (size_t)rune_length;
             }
-          write_all (STDOUT_FILENO, "\r\x1b[K", 4);
+          write_all (STDOUT_FILENO, "\x1b[K", 3);
         }
       else
         write_all (STDOUT_FILENO, "\x1b[K", 3);
