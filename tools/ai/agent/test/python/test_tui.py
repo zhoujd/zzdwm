@@ -986,16 +986,17 @@ class TuiTests(AgentHarness):
         self.assertFalse(session_alive(), "double Ctrl+C did not quit the TUI")
 
     def test_tui_pager_shows_pane_contents_as_text(self):
-        # F7 hands the thoughts pane to less on the real tty; the dump
+        # F6 hands the focused pane to less on the real tty; the dump
         # must be readable text, not raw pad memory, and the layout must
-        # repaint once less exits.
+        # repaint once less exits. Tab moves the focus the pager follows.
         if shutil.which("tmux") is None:
             self.skipTest("tmux is required for the pager view")
         if shutil.which("less") is None:
             self.skipTest("less is required for the pager view")
         server = f"ai-tui-pager-{os.getpid()}"
         pane_text, session_alive = self.launch_tui(server)
-        subprocess.run(["tmux", "send-keys", "-t", server, "F7"], check=True)
+        # The thoughts pane holds the [*] focus at startup.
+        subprocess.run(["tmux", "send-keys", "-t", server, "F6"], check=True)
         deadline = time.monotonic() + 5
         paged = ""
         while time.monotonic() < deadline:
@@ -1017,6 +1018,29 @@ class TuiTests(AgentHarness):
         self.assertIn("RET submit", output, f"layout did not repaint:\n{output}")
         self.assertNotIn("ai-tui-pane-", output, f"pager screen lingered:\n{output}")
         self.assertTrue(session_alive(), "the pager quit the TUI")
+        # Tab moves the focus to the commands pane; F6 must follow it.
+        subprocess.run(["tmux", "send-keys", "-t", server, "Tab"], check=True)
+        time.sleep(0.3)
+        subprocess.run(["tmux", "send-keys", "-t", server, "F6"], check=True)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            paged = pane_text()
+            if "ai-tui-pane-" in paged:
+                break
+            time.sleep(0.1)
+        self.assertIn("ai-tui-pane-", paged, f"pager did not reopen:\n{paged}")
+        self.assertNotIn(
+            "Every command is shown", paged,
+            f"the pager still showed the thoughts pane after Tab:\n{paged}",
+        )
+        subprocess.run(["tmux", "send-keys", "-t", server, "q"], check=True)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            output = pane_text()
+            if "RET submit" in output and "ai-tui-pane-" not in output:
+                break
+            time.sleep(0.1)
+        self.assertTrue(session_alive(), "the second pager quit the TUI")
 
     def test_tui_ctrl_c_pair_expires(self):
         # Seconds apart, the presses are two firsts: the hint returns with

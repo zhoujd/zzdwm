@@ -2106,14 +2106,11 @@ tui_main (int argc, char **argv)
           draw_input (&input.editor);
           continue;
         }
-      if (key == KEY_F (7))
+      if (key == KEY_F (6))
         {
-          dump_pane_to_pager (PANE_THOUGHTS);
-          continue;
-        }
-      if (key == KEY_F (8))
-        {
-          dump_pane_to_pager (PANE_COMMANDS);
+          /* One key for both panes: the pager follows the same [*]
+             focus that Tab moves and PgUp/PgDn scroll. */
+          dump_pane_to_pager (selected_pane);
           continue;
         }
       if (key == KEY_PPAGE)
