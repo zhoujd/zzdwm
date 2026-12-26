@@ -67,34 +67,7 @@ with `[....]:` continuations, and on Enter prints the edited text to
 standard output, exiting with status 0. `C-C`, `C-D` on an empty
 input, EOF, or an input past the 64 KiB capacity prints `[bye]` and
 exits with status 130 — so it can back shell prompts and capture
-scripts. Stdin that is not a terminal is an error (exit 1), `--help`
+scripts. An `ai-editor` symlink works too, dispatching on the binary's
+own name. Stdin that is not a terminal is an error (exit 1), `--help`
 prints the key list and `--version` the version banner (both exit 0),
-and more than one argument prints usage to stderr (exit 2).
-
-## The standalone editor as $EDITOR
-
-With a file argument the same binary becomes a conventional editor,
-fulfilling the `$EDITOR` contract: `ai editor NOTES.md` (or
-`ai-editor NOTES.md` — an `ai-editor` symlink dispatches on the
-binary's own name) loads the file into the 64 KiB buffer — or starts
-empty when the file is missing — shows the same `[Edit]:` UI seeded
-with the text, and on Enter writes it back to the path byte for byte:
-no newline conversion, no synthesized trailing newline, the mode bits
-preserved. A leading or trailing `+<N>` argument (as `dvtm-editor`
-passes it, e.g. `ai editor +12 NOTES.md`) starts the cursor on line
-N, clamped to the last line; the file is created on accept only, so
-aborting a missing-file session leaves nothing on disk. Typical
-setup:
-
-```sh
-ln -s .../ai "$HOME/bin/ai-editor"
-export VISUAL="$HOME/bin/ai-editor"   # or EDITOR, DVTM_EDITOR
-```
-
-Exit codes: 0 after a save; 130 on abort (`C-C`, `C-D` on an empty
-buffer, EOF, interrupt — each prints `[bye]`, and the file is left
-exactly as it was); 1 when the file cannot be loaded or saved or
-stdin is not a terminal; 2 on usage errors. Content that could not
-round-trip — larger than 64 KiB, containing NUL bytes, or not valid
-UTF-8 — is refused with a clear error before any UI starts, so a
-binary file is never silently mangled.
+and any other argument prints usage to stderr (exit 2).
