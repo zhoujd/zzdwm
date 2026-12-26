@@ -78,16 +78,19 @@ class ViewerTests(AgentHarness):
                 handle.write(f"line-{index:02d} sample content\n")
         return path, lines
 
-    def spawn_viewer(self, path, columns=80, rows=24):
+    def spawn_viewer(self, path, columns=80, rows=24, extra_env=None):
         master, slave = pty.openpty()
         fcntl.ioctl(master, termios.TIOCSWINSZ,
                     struct.pack("HHHH", rows, columns, 0, 0))
+        environment = {"PATH": os.environ["PATH"]}
+        if extra_env:
+            environment.update(extra_env)
         process = subprocess.Popen(
             [EXECUTABLE, "viewer", path],
             stdin=slave,
             stdout=slave,
             stderr=subprocess.STDOUT,
-            env={"PATH": os.environ["PATH"]},
+            env=environment,
         )
         os.close(slave)
         register_pty_cleanup(self, process, master)
@@ -459,6 +462,82 @@ class ViewerTests(AgentHarness):
             f"? did not draw the key list:\n{self.screen(terminal)}",
         )
         # q quits from the help too, like less.
+        os.write(master, b"q")
+        self.assertEqual(process.wait(timeout=5), 0)
+
+    def test_viewer_hands_the_file_to_ai_pager(self):
+        # A non-empty AI_PAGER bypasses the built-in view entirely: the
+        # named command receives the file, and its exit status and
+        # output become the viewer's.
+        path, lines = self.sample_file()
+        with open(path, "rb") as handle:
+            content = handle.read()
+        process = subprocess.run(
+            [EXECUTABLE, "viewer", path],
+            capture_output=True,
+            env={"PATH": os.environ["PATH"], "AI_PAGER": "cat"},
+            timeout=5,
+        )
+        self.assertEqual(process.returncode, 0)
+        self.assertEqual(process.stdout, content)
+        process = subprocess.run(
+            [EXECUTABLE, "viewer", path],
+            capture_output=True,
+            env={"PATH": os.environ["PATH"], "AI_PAGER": "false"},
+            timeout=5,
+        )
+        self.assertEqual(process.returncode, 1)
+
+    def test_viewer_reads_ai_pager_from_settings(self):
+        # AI_PAGER can live in ~/.ai/settings.json's env object like
+        # any other key; the real environment outranks the file; a
+        # malformed file is a hard error; an empty file value leaves
+        # the built-in pager in place.
+        path, lines = self.sample_file()
+        with open(path, "rb") as handle:
+            content = handle.read()
+
+        def settings_home(payload):
+            home = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+            os.makedirs(os.path.join(home, ".ai"))
+            with open(os.path.join(home, ".ai", "settings.json"), "w") as handle:
+                handle.write(payload)
+            return home
+
+        home = settings_home('{"env": {"AI_PAGER": "cat"}}\n')
+        process = subprocess.run(
+            [EXECUTABLE, "viewer", path],
+            capture_output=True,
+            env={"PATH": os.environ["PATH"], "HOME": home},
+            timeout=5,
+        )
+        self.assertEqual(process.returncode, 0)
+        self.assertEqual(process.stdout, content)
+        process = subprocess.run(
+            [EXECUTABLE, "viewer", path],
+            capture_output=True,
+            env={"PATH": os.environ["PATH"], "HOME": home,
+                 "AI_PAGER": "false"},
+            timeout=5,
+        )
+        self.assertEqual(process.returncode, 1)
+        home = settings_home('{"env": {"AI_PAGER": "cat"}}\n{broken')
+        process = subprocess.run(
+            [EXECUTABLE, "viewer", path],
+            capture_output=True,
+            env={"PATH": os.environ["PATH"], "HOME": home},
+            timeout=5,
+        )
+        self.assertEqual(process.returncode, 1)
+        self.assertIn(b"malformed JSON", process.stderr)
+        home = settings_home('{"env": {"AI_PAGER": ""}}\n')
+        master, process = self.spawn_viewer(path, extra_env={"HOME": home})
+        terminal = ViewerTerminal(80, 24)
+        terminal.feed(self.drain(master))
+        self.assertTrue(terminal.altscreen,
+                        "empty AI_PAGER did not page in the view")
+        self.assertIn("1 / 30 lines", self.status_line(terminal))
         os.write(master, b"q")
         self.assertEqual(process.wait(timeout=5), 0)
 

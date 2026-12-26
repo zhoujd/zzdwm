@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include "def.h"
+#include "config.h"
 #include "utf.h"
 #include "viewer.h"
 #include "version.h"
@@ -697,7 +698,8 @@ viewer_usage (FILE *stream)
 
 /* The `ai viewer FILE` entry point: page FILE read-only in the
    terminal with the built-in pager, or hand it to the AI_PAGER command
-   instead when that environment variable is set. The keys follow less:
+   instead when that environment variable or the settings-file env
+   entry is set. The keys follow less:
    one line down with j, Enter, C-N or Down and up with k, y, C-P or
    Up; one page with Space, f, C-F or PageDown and back with b, C-B or
    PageUp; half a page with d, C-D or u, C-U; jumps with g or < and G
@@ -754,7 +756,13 @@ viewer_main (int argc, char **argv)
       return 0;
     }
   path = argv[1];
-  custom_pager = getenv ("AI_PAGER");
+  /* The same config layer every other surface reads: the environment
+     outranks ~/.ai/settings.json, whose env object may name AI_PAGER
+     like any other known key. A malformed file is a hard error, not a
+     silent fall-back to the built-in pager. */
+  if (config_load () < 0)
+    return 1;
+  custom_pager = config_value ("AI_PAGER");
   if (custom_pager != NULL && *custom_pager != '\0')
     return view_run_external_pager (custom_pager, path);
   if (strcmp (path, "-") == 0)

@@ -48,9 +48,13 @@ built-in defaults. The environment carries the same keys either way:
 * `AI_LANDLOCK`: enforce OS-level workspace rules (Landlock) on approved
   commands under `-C`. Default: on; set `AI_LANDLOCK=0` to rely on the
   lexical path filter alone.
+* `AI_PAGER`: hand the file to this command instead of the built-in
+  pager when `ai viewer` pages ([The Viewer](viewer.md)). Default:
+  unset; an empty value is the neutral form, leaving the built-in
+  pager in place.
 
 The same keys can live in `~/.ai/settings.json` — a JSON object whose
-`env` object holds the ten environment names above with string values
+`env` object holds the eleven environment names above with string values
 that parse exactly the same way — so a machine points every `ai` at
 its endpoint and model without shell-profile exports; a duplicate key
 keeps its last one, and an empty `env` object is the neutral file that

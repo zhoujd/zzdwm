@@ -41,6 +41,7 @@ static const char *const config_keys[] = {
   "AI_COMMAND_TIMEOUT_SECONDS",  "AI_TOOL_ROUNDS",
   "AI_WRAPUP_ROUNDS",            "AI_THINKING",
   "AI_STREAM",                   "AI_LANDLOCK",
+  "AI_PAGER",
 };
 
 static struct
@@ -73,7 +74,8 @@ static const char config_template[] =
     "    \"AI_WRAPUP_ROUNDS\": \"16\",\n"
     "    \"AI_THINKING\": \"\",\n"
     "    \"AI_STREAM\": \"1\",\n"
-    "    \"AI_LANDLOCK\": \"1\"\n"
+    "    \"AI_LANDLOCK\": \"1\",\n"
+    "    \"AI_PAGER\": \"\"\n"
     "  },\n"
     "  \"permissions\": {\n"
     "    \"additionalDirectories\": []\n"

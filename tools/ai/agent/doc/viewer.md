@@ -53,8 +53,10 @@ The keys follow `less`:
 When the `AI_PAGER` environment variable is set to a non-empty value,
 the viewer does not page the file itself: it runs that command with
 the file instead, and the pager's exit status becomes the viewer's.
-This is how the viewer stays out of the way when a preferred pager is
-already configured.
+The same key can live in the `env` object of `~/.ai/settings.json`
+([Configuration](config.md)), with the environment outranking the
+file, like every other setting. This is how the viewer stays out of
+the way when a preferred pager is already configured.
 
 ## Exit status
 

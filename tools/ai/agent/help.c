@@ -119,7 +119,9 @@ print_env_help (FILE *stream)
                   "OPENAI_API_KEY, AI_TIMEOUT_SECONDS, AI_COMMAND_TIMEOUT_SECONDS and\n"
                   "AI_THINKING. AI_TOOL_ROUNDS is also supported. Set AI_STREAM=0 to\n"
                   "buffer responses instead of streaming them, AI_LANDLOCK=0 to drop\n"
-                  "the OS-level workspace sandbox, and NO_COLOR to disable styling.\n");
+                  "the OS-level workspace sandbox, AI_PAGER to hand the viewer's\n"
+                  "file to that command instead of the built-in pager, and NO_COLOR\n"
+                  "to disable styling.\n");
 }
 
 void
