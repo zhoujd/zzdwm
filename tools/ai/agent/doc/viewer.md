@@ -32,6 +32,16 @@ The keys follow `less`:
 * `:` opens a command prompt on the status line: `:q` quits, `:g` and
   `:G` jump to the first or last line, and `:<number>` jumps to that
   hard line.
+* `/` types a pattern on the status line and jumps forward to the
+  next hard line holding it; `n` and `N` repeat the search forward and
+  backward. The comparison folds case unless the pattern holds an
+  uppercase letter, like `less`; a miss names the pattern on the
+  status line.
+* `F` follows the file like `tail -f`: the view parks on the last
+  page and repaints as the file grows until a key arrives — any key
+  stops the follow, `q` quits, and C-C stops the follow without
+  leaving the view. Following needs a real file; `-` refuses it.
+* C-L and `r` redraw the screen from scratch.
 
 ## External pager
 

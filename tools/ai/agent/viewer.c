@@ -5,6 +5,7 @@
 
 #define _XOPEN_SOURCE 600
 
+#include <ctype.h>
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
@@ -45,13 +46,19 @@ write_all (int file_descriptor, const char *data, size_t length)
    restores the terminal before exiting. */
 static volatile sig_atomic_t viewer_interrupted = 0;
 
+/* Set only by SIGINT, so follow mode can tell C-C — which stops the
+   follow but leaves the view running, like less — from SIGTERM, which
+   ends the view. */
+static volatile sig_atomic_t viewer_sigint = 0;
+
 /* Signal handler: record the interruption; the main loop does all
    terminal work. */
 static void
 viewer_on_signal (int signal_number)
 {
-  (void)signal_number;
   viewer_interrupted = 1;
+  if (signal_number == SIGINT)
+    viewer_sigint = 1;
 }
 
 /* --- built-in pager: ai viewer FILE ------------------------------- */
@@ -81,13 +88,14 @@ typedef struct
 } ViewPage;
 
 /* Read all of FILE DESCRIPTOR into a NUL-terminated heap block and
-   return it with its byte length, or NULL on failure. */
+   return it with its byte length and heap CAPACITY, or NULL on
+   failure; the capacity lets follow mode append to the block. */
 static char *
-view_read_file (int file_descriptor, size_t *length)
+view_read_file (int file_descriptor, size_t *length, size_t *capacity)
 {
-  size_t capacity = 8192;
+  size_t capacity_value = 8192;
   size_t used = 0;
-  char *text = malloc (capacity);
+  char *text = malloc (capacity_value);
 
   if (text == NULL)
     return NULL;
@@ -95,12 +103,12 @@ view_read_file (int file_descriptor, size_t *length)
     {
       ssize_t got;
 
-      if (used + 1 >= capacity)
+      if (used + 1 >= capacity_value)
         {
           char *grown;
 
-          capacity *= 2;
-          grown = realloc (text, capacity);
+          capacity_value *= 2;
+          grown = realloc (text, capacity_value);
           if (grown == NULL)
             {
               free (text);
@@ -108,7 +116,7 @@ view_read_file (int file_descriptor, size_t *length)
             }
           text = grown;
         }
-      got = read (file_descriptor, text + used, capacity - used - 1);
+      got = read (file_descriptor, text + used, capacity_value - used - 1);
       if (got < 0)
         {
           if (errno == EINTR)
@@ -122,6 +130,7 @@ view_read_file (int file_descriptor, size_t *length)
     }
   text[used] = '\0';
   *length = used;
+  *capacity = capacity_value;
   return text;
 }
 
@@ -280,6 +289,102 @@ view_row_of_line (const ViewPage *page, size_t line)
   return page->top_row;
 }
 
+/* Whether the hard line from START to END contains PATTERN; FOLD makes
+   the comparison case-insensitive. */
+static int
+view_line_matches (const ViewPage *page, size_t start, size_t end,
+                   const char *pattern, int fold)
+{
+  size_t line_length = end - start;
+  size_t pattern_length = strlen (pattern);
+  size_t at;
+  size_t index;
+
+  if (pattern_length == 0 || pattern_length > line_length)
+    return 0;
+  for (at = 0; at + pattern_length <= line_length; at += 1)
+    {
+      for (index = 0; index < pattern_length; index += 1)
+        {
+          char left = page->text[start + at + index];
+          char right = pattern[index];
+
+          if (fold)
+            {
+              left = (char)tolower ((unsigned char)left);
+              right = (char)tolower ((unsigned char)right);
+            }
+          if (left != right)
+            break;
+        }
+      if (index == pattern_length)
+        return 1;
+    }
+  return 0;
+}
+
+/* Search for PATTERN from the hard line at the screen top: forward,
+   or backward when BACKWARD, skipping the top line itself. The
+   comparison folds case unless the pattern holds an uppercase letter,
+   like less. Jumps to the first matching hard line and returns 1, or
+   returns 0 when nothing matches. */
+static int
+view_search (ViewPage *page, const char *pattern, int backward)
+{
+  int fold = 1;
+  int found = 0;
+  size_t top_line = 0;
+  size_t match_row = 0;
+  size_t line_number = 0;
+  size_t row;
+  const char *eye;
+
+  for (eye = pattern; *eye != '\0'; eye += 1)
+    if (*eye >= 'A' && *eye <= 'Z')
+      {
+        fold = 0;
+        break;
+      }
+  for (row = 0; row <= page->top_row && row < page->row_count; row += 1)
+    if (row == 0 || page->text[page->rows[row].offset - 1] == '\n')
+      top_line += 1;
+  for (row = 0; row < page->row_count; row += 1)
+    {
+      size_t start;
+      size_t end;
+
+      if (!(row == 0 || page->text[page->rows[row].offset - 1] == '\n'))
+        continue;
+      line_number += 1;
+      if (line_number == top_line)
+        continue;
+      start = page->rows[row].offset;
+      end = start;
+      while (end < page->length && page->text[end] != '\n')
+        end += 1;
+      if (!view_line_matches (page, start, end, pattern, fold))
+        continue;
+      if (backward)
+        {
+          /* The ascending pass keeps the nearest line above the top. */
+          if (line_number < top_line)
+            {
+              match_row = row;
+              found = 1;
+            }
+        }
+      else if (line_number > top_line && !found)
+        {
+          match_row = row;
+          found = 1;
+        }
+    }
+  if (!found)
+    return 0;
+  page->top_row = match_row;
+  return 1;
+}
+
 /* Write the buffer to PATH, truncating whatever is there; return 0 on
    success and -1 on failure. */
 static int
@@ -371,6 +476,139 @@ view_render (const ViewPage *page)
   write_all (STDOUT_FILENO, "\x1b[0m\x1b[K", 7);
 }
 
+/* Read whatever was appended to FILE DESCRIPTOR since the view loaded
+   it (or reload from the start after a truncate), append the bytes to
+   the heap TEXT and re-split the rows; return 1 when the view grew,
+   0 when nothing changed, -1 on failure. */
+static int
+view_follow_read (ViewPage *page, char **text, size_t *capacity,
+                  int file_descriptor)
+{
+  off_t end = lseek (file_descriptor, 0, SEEK_END);
+  size_t from;
+  size_t cursor;
+  size_t want;
+
+  if (end < 0)
+    return -1;
+  if ((size_t)end == page->length)
+    return 0;
+  from = (size_t)end < page->length ? 0 : page->length;
+  while ((size_t)end + 1 > *capacity)
+    {
+      char *grown;
+
+      *capacity = *capacity == 0 ? 8192 : *capacity * 2;
+      grown = realloc (*text, *capacity);
+      if (grown == NULL)
+        return -1;
+      *text = grown;
+    }
+  cursor = from;
+  want = (size_t)end - from;
+  while (want > 0)
+    {
+      ssize_t got = pread (file_descriptor, *text + cursor, want,
+                           (off_t)cursor);
+
+      if (got < 0)
+        {
+          if (errno == EINTR)
+            continue;
+          return -1;
+        }
+      cursor += (size_t)got;
+      want -= (size_t)got;
+    }
+  (*text)[end] = '\0';
+  page->text = *text;
+  page->length = (size_t)end;
+  free (page->rows);
+  page->rows = view_split_rows (page->text, page->length, page->columns,
+                                &page->row_count);
+  return page->rows == NULL ? -1 : 1;
+}
+
+/* Follow PATH like less's F: park on the last line and keep reading as
+   the file grows, repainting on every change, until a key arrives (any
+   key stops the follow, q quits, C-C just stops following) or SIGTERM
+   ends the view. Return 1 when the view should quit, 0 when it should
+   keep paging. */
+static int
+view_follow_loop (ViewPage *page, char **text, size_t *capacity,
+                  const char *path)
+{
+  int file_descriptor = open (path, O_RDONLY);
+  int quit = 0;
+
+  if (file_descriptor < 0)
+    {
+      snprintf (page->message, sizeof (page->message),
+                "cannot follow %.60s", path);
+      return 0;
+    }
+  view_scroll (page, (long)page->row_count);
+  view_render (page);
+  while (!quit)
+    {
+      fd_set pending;
+      struct timeval timeout = { 0, 500000 };
+      int ready;
+
+      /* SIGINT also set viewer_interrupted; C-C stops the follow and
+         both flags come back down, leaving the view running. SIGTERM
+         leaves viewer_interrupted set, so the main loop exits. */
+      if (viewer_sigint)
+        {
+          viewer_sigint = 0;
+          viewer_interrupted = 0;
+          break;
+        }
+      if (viewer_interrupted)
+        break;
+      FD_ZERO (&pending);
+      FD_SET (STDIN_FILENO, &pending);
+      ready = select (STDIN_FILENO + 1, &pending, NULL, NULL, &timeout);
+      if (ready < 0)
+        {
+          if (errno == EINTR)
+            continue;
+          break;
+        }
+      if (ready > 0)
+        {
+          char keys[64];
+          ssize_t got = read (STDIN_FILENO, keys, sizeof (keys));
+          ssize_t index;
+
+          for (index = 0; got > 0 && index < got; index += 1)
+            if (keys[index] == 'q' || keys[index] == 'Q')
+              {
+                quit = 1;
+                break;
+              }
+          continue;             /* any key stops the follow */
+        }
+      {
+        int grew = view_follow_read (page, text, capacity, file_descriptor);
+
+        if (grew < 0)
+          {
+            snprintf (page->message, sizeof (page->message),
+                      "out of memory");
+            break;
+          }
+        if (grew > 0)
+          {
+            view_scroll (page, (long)page->row_count);
+            view_render (page);
+          }
+      }
+    }
+  close (file_descriptor);
+  return quit;
+}
+
 /* Run COMMAND as an external pager over PATH and wait for it; map the
    child status to an editor exit status. */
 static int
@@ -421,7 +659,10 @@ viewer_usage (FILE *stream)
                    "G / > / End              jump to the last line\n"
                    "q / Esc / C-C            quit (status 0, or 130 on C-C)\n"
                    "s                        save buffer to a log file\n"
-                   ":                        command prompt (:q, :g, :G, :<number>)\n");
+                   ":                        command prompt (:q, :g, :G, :<number>)\n"
+                   "/                        search forward (n / N for next / prev)\n"
+                   "F                        follow output (C-C to stop following)\n"
+                   "C-L / r                  redraw screen\n");
 }
 
 /* The `ai viewer FILE` entry point: page FILE read-only in the
@@ -432,7 +673,9 @@ viewer_usage (FILE *stream)
    PageUp; half a page with d, C-D or u, C-U; jumps with g or < and G
    or >, Home and End; q, Esc or C-C quits (status 0, or 130 on C-C).
    s saves the buffer to a log file and : opens a command prompt over
-   the status line (:q, :g, :G, :<number>).
+   the status line (:q, :g, :G, :<number>); / searches forward with n
+   and N repeating the match, F follows the file as it grows, and C-L
+   or r redraws the screen.
    "-" pages standard input. */
 int
 viewer_main (int argc, char **argv)
@@ -441,9 +684,12 @@ viewer_main (int argc, char **argv)
   struct termios original_terminal;
   char *text;
   size_t length;
+  size_t text_capacity = 0;
   ViewPage page;
   char prompt_buffer[280];
+  char search_pattern[80];
   size_t prompt_length = 0;
+  int have_search = 0;
   int restored = 0;
   int entered_alternate = 0;
   int prompting = 0;
@@ -489,7 +735,7 @@ viewer_main (int argc, char **argv)
           return 1;
         }
     }
-  text = view_read_file (file_descriptor, &length);
+  text = view_read_file (file_descriptor, &length, &text_capacity);
   if (file_descriptor != STDIN_FILENO)
     close (file_descriptor);
   if (text == NULL)
@@ -605,6 +851,21 @@ viewer_main (int argc, char **argv)
                       else
                         snprintf (page.message, sizeof (page.message),
                                   "save failed: %.66s", prompt_buffer);
+                    }
+                  else if (prompting == '/')
+                    {
+                      if (prompt_length == 0)
+                        page.message[0] = '\0';
+                      else
+                        {
+                          snprintf (search_pattern, sizeof (search_pattern),
+                                    "%.70s", prompt_buffer);
+                          have_search = 1;
+                          if (view_search (&page, search_pattern, 0) == 0)
+                            snprintf (page.message, sizeof (page.message),
+                                      "pattern not found: %.60s",
+                                      search_pattern);
+                        }
                     }
                   else
                     {
@@ -761,6 +1022,51 @@ viewer_main (int argc, char **argv)
               prompting = ':';
               prompt_length = 0;
               break;
+            case '/':
+              prompting = '/';
+              prompt_length = 0;
+              break;
+            case 'n':
+              if (have_search)
+                {
+                  if (view_search (&page, search_pattern, 0) == 0)
+                    snprintf (page.message, sizeof (page.message),
+                              "pattern not found: %.60s", search_pattern);
+                  changed = 1;
+                }
+              else
+                snprintf (page.message, sizeof (page.message),
+                          "no search pattern");
+              break;
+            case 'N':
+              if (have_search)
+                {
+                  if (view_search (&page, search_pattern, 1) == 0)
+                    snprintf (page.message, sizeof (page.message),
+                              "pattern not found: %.60s", search_pattern);
+                  changed = 1;
+                }
+              else
+                snprintf (page.message, sizeof (page.message),
+                          "no search pattern");
+              break;
+            case 'F':             /* follow the file as it grows, like less */
+              if (strcmp (path, "-") == 0)
+                snprintf (page.message, sizeof (page.message),
+                          "cannot follow standard input");
+              else if (view_follow_loop (&page, &text, &text_capacity, path)
+                       != 0)
+                {
+                  quit = 1;
+                  quit_status = 0;
+                }
+              changed = 1;
+              break;
+            case '\x0c':          /* C-L, redraw the screen */
+            case 'r':
+              write_all (STDOUT_FILENO, "\x1b[2J", 4);
+              changed = 1;
+              break;
             default:
               break;
             }
@@ -777,7 +1083,9 @@ viewer_main (int argc, char **argv)
           view_render (&page);
         }
       if (prompting)
-        view_draw_prompt (&page, prompting == 's' ? "save to: " : ":",
+        view_draw_prompt (&page,
+                          prompting == 's' ? "save to: "
+                          : prompting == '/' ? "/" : ":",
                           prompt_buffer);
     }
 

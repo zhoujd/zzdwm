@@ -30,6 +30,12 @@ class ViewerTerminal(StrictTerminal):
         self.altscreen = False
 
     def _csi(self, parameter, final):
+        if final == "J" and parameter == "2":
+            # ED2 clears the whole display, not from the cursor; the
+            # redraw key sends it before repainting.
+            self.grid = []
+            self.pending = False
+            return
         if final == "K":
             if self.row < len(self.grid):
                 del self.grid[self.row][self.column:]
@@ -288,6 +294,94 @@ class ViewerTests(AgentHarness):
         self.assertIn("60 / 60 lines", self.status_line(terminal))
         self.assertTrue(self.screen(terminal)[0].startswith("line-59"))
         os.write(master, b":q\r")
+        self.assertEqual(process.wait(timeout=5), 0)
+
+    def test_viewer_searches_forward_and_back(self):
+        # / types its pattern on the status line and jumps forward past
+        # the screen top; n and N repeat it; the comparison folds case
+        # unless the pattern holds an uppercase letter, like less.
+        path, lines = self.sample_file(lines=60)
+        master, process = self.spawn_viewer(path)
+        terminal = ViewerTerminal(80, 24)
+        terminal.feed(self.drain(master))
+        os.write(master, b"/")
+        terminal.feed(self.drain(master))
+        self.assertEqual(self.status_line(terminal), "/")
+        os.write(master, b"line-4\r")
+        terminal.feed(self.drain(master))
+        self.assertIn("41 / 60 lines", self.status_line(terminal))
+        self.assertTrue(
+            self.screen(terminal)[0].startswith("line-40"),
+            f"search did not land on the match:\n{self.screen(terminal)[:3]}",
+        )
+        os.write(master, b"n")
+        terminal.feed(self.drain(master))
+        self.assertIn("42 / 60 lines", self.status_line(terminal))
+        os.write(master, b"N")
+        terminal.feed(self.drain(master))
+        self.assertIn("41 / 60 lines", self.status_line(terminal))
+        os.write(master, b"/LINE-40\r")
+        terminal.feed(self.drain(master))
+        self.assertIn("pattern not found", self.status_line(terminal))
+        os.write(master, b"/zebra\r")
+        terminal.feed(self.drain(master))
+        self.assertIn("pattern not found: zebra", self.status_line(terminal))
+        os.write(master, b"q")
+        self.assertEqual(process.wait(timeout=5), 0)
+
+    def test_viewer_follows_a_growing_file(self):
+        # F parks on the last line and repaints as the file grows; C-C
+        # (SIGINT) stops the follow without leaving the view, so q
+        # still quits with status 0 afterwards.
+        path, lines = self.sample_file(lines=60)
+        master, process = self.spawn_viewer(path)
+        terminal = ViewerTerminal(80, 24)
+        terminal.feed(self.drain(master))
+        os.write(master, b"F")
+        terminal.feed(self.drain(master))
+        self.assertIn("38 / 60 lines", self.status_line(terminal))
+        with open(path, "a") as handle:
+            handle.write("followed line one\nfollowed line two\n")
+        # The follow loop polls for growth on a half-second timeout, so
+        # give it one cycle before reading the repaint.
+        time.sleep(1.0)
+        terminal.feed(self.drain(master))
+        self.assertIn("40 / 62 lines", self.status_line(terminal))
+        rendered = self.screen(terminal)
+        self.assertTrue(
+            rendered[0].startswith("line-39"),
+            f"follow did not park on the final page:\n{rendered[:3]}",
+        )
+        self.assertIn("followed line two", rendered)
+        process.send_signal(signal.SIGINT)
+        time.sleep(0.2)
+        self.assertIsNone(process.poll(),
+                          "SIGINT during follow quit the view")
+        os.write(master, b"q")
+        self.assertEqual(process.wait(timeout=5), 0)
+
+    def test_viewer_redraws_the_screen(self):
+        # C-L clears the display and repaints; r is the same redraw.
+        path, lines = self.sample_file(lines=60)
+        master, process = self.spawn_viewer(path)
+        terminal = ViewerTerminal(80, 24)
+        terminal.feed(self.drain(master))
+        os.write(master, b"jjj")
+        terminal.feed(self.drain(master))
+        os.write(master, b"\x0c")
+        terminal.feed(self.drain(master))
+        self.assertIn("4 / 60 lines", self.status_line(terminal))
+        self.assertTrue(
+            self.screen(terminal)[0].startswith("line-03"),
+            f"redraw lost the view:\n{self.screen(terminal)[:3]}",
+        )
+        os.write(master, b"r")
+        terminal.feed(self.drain(master))
+        self.assertTrue(
+            self.screen(terminal)[0].startswith("line-03"),
+            f"r lost the view:\n{self.screen(terminal)[:3]}",
+        )
+        os.write(master, b"q")
         self.assertEqual(process.wait(timeout=5), 0)
 
     def test_viewer_dash_pages_standard_input(self):
