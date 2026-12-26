@@ -62,8 +62,6 @@ viewer_on_signal (int signal_number)
     viewer_sigint = 1;
 }
 
-/* --- built-in pager: ai viewer FILE ------------------------------- */
-
 /* One terminal row of the file view: the byte offset where the row
    starts and its display width in cells, both measured after
    soft-wrapping the hard line to the terminal width. */
