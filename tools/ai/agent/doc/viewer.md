@@ -9,9 +9,12 @@ opens it with F6 to read a pane's dump ([The TUI](tui.md)), and
 ## Usage
 
 `ai viewer FILE` pages FILE read-only in the terminal; `ai viewer -`
-pages standard input instead. Called with no argument it prints the
-usage summary on stderr and exits with status 2. `--help` shows the
-option and key list, and `--version` prints version information.
+pages standard input instead — piped data (`cat log | ai viewer -`)
+still pages interactively, because the keys and termios come from the
+controlling terminal while the data stays on standard input. Called
+with no argument it prints the usage summary on stderr and exits with
+status 2. `--help` shows the option and key list, and `--version`
+prints version information.
 
 ## Keys
 
@@ -58,8 +61,10 @@ the argument is missing, and 130 when a signal ended the view.
 
 ## Terminal protocol
 
-On a terminal the viewer switches stdin to raw mode for the read so
-it owns echo and line editing, and restores the original terminal
+On a terminal the viewer switches the controlling terminal to raw mode
+for the read so it owns echo and line editing — the controlling
+terminal is `/dev/tty` when the data arrives on a piped standard
+input — and restores the original terminal
 before exiting — including when SIGINT or SIGTERM interrupts the
 view loop, so a quit never leaves the terminal in a broken state. The
 view draws on the alternate screen buffer (`?1049`): the content that

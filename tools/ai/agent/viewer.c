@@ -134,24 +134,25 @@ view_read_file (int file_descriptor, size_t *length, size_t *capacity)
   return text;
 }
 
-/* The terminal width in cells, like the editor renderer uses. */
+/* The terminal width in cells of the controlling terminal TTY, like
+   the editor renderer uses. */
 static size_t
-view_columns (void)
+view_columns (int tty)
 {
   struct winsize size;
 
-  if (ioctl (STDIN_FILENO, TIOCGWINSZ, &size) == 0 && size.ws_col > 0)
+  if (ioctl (tty, TIOCGWINSZ, &size) == 0 && size.ws_col > 0)
     return (size_t)size.ws_col;
   return 80;
 }
 
-/* The terminal height in rows, at least one. */
+/* The terminal height in rows of TTY, at least one. */
 static size_t
-view_rows_visible (void)
+view_rows_visible (int tty)
 {
   struct winsize size;
 
-  if (ioctl (STDIN_FILENO, TIOCGWINSZ, &size) == 0 && size.ws_row > 0)
+  if (ioctl (tty, TIOCGWINSZ, &size) == 0 && size.ws_row > 0)
     return (size_t)size.ws_row;
   return 24;
 }
@@ -532,11 +533,11 @@ view_follow_read (ViewPage *page, char **text, size_t *capacity,
 /* Follow PATH like less's F: park on the last line and keep reading as
    the file grows, repainting on every change, until a key arrives (any
    key stops the follow, q quits, C-C just stops following) or SIGTERM
-   ends the view. Return 1 when the view should quit, 0 when it should
-   keep paging. */
+   ends the view. Keys arrive on TTY, which need not be standard input.
+   Return 1 when the view should quit, 0 when it should keep paging. */
 static int
 view_follow_loop (ViewPage *page, char **text, size_t *capacity,
-                  const char *path)
+                  int tty, const char *path)
 {
   int file_descriptor = open (path, O_RDONLY);
   int quit = 0;
@@ -567,8 +568,8 @@ view_follow_loop (ViewPage *page, char **text, size_t *capacity,
       if (viewer_interrupted)
         break;
       FD_ZERO (&pending);
-      FD_SET (STDIN_FILENO, &pending);
-      ready = select (STDIN_FILENO + 1, &pending, NULL, NULL, &timeout);
+      FD_SET (tty, &pending);
+      ready = select (tty + 1, &pending, NULL, NULL, &timeout);
       if (ready < 0)
         {
           if (errno == EINTR)
@@ -695,6 +696,8 @@ viewer_main (int argc, char **argv)
   int prompting = 0;
   int status = 0;
   int file_descriptor;
+  int tty_fd = -1;
+  int tty_opened = 0;
   const char *custom_pager;
   const char *path;
 
@@ -743,7 +746,27 @@ viewer_main (int argc, char **argv)
       fprintf (stderr, "error: cannot read %s\n", path);
       return 1;
     }
-  if (!isatty (STDIN_FILENO) || !isatty (STDOUT_FILENO))
+  if (!isatty (STDOUT_FILENO))
+    {
+      write_all (STDOUT_FILENO, text, length);
+      free (text);
+      return 0;
+    }
+
+  /* The interactive view needs a terminal for keys and termios. With
+     "-" the data stream already sits on standard input, so the keys
+     come from the controlling terminal (/dev/tty) instead, like less;
+     without any controlling terminal the view falls back to copying
+     the buffer to standard output. */
+  if (isatty (STDIN_FILENO))
+    tty_fd = STDIN_FILENO;
+  else
+    {
+      tty_fd = open ("/dev/tty", O_RDWR);
+      if (tty_fd >= 0)
+        tty_opened = 1;
+    }
+  if (tty_fd < 0)
     {
       write_all (STDOUT_FILENO, text, length);
       free (text);
@@ -753,8 +776,8 @@ viewer_main (int argc, char **argv)
   memset (&page, 0, sizeof (page));
   page.text = text;
   page.length = length;
-  page.columns = view_columns ();
-  page.rows_visible = view_rows_visible ();
+  page.columns = view_columns (tty_fd);
+  page.rows_visible = view_rows_visible (tty_fd);
   page.rows = view_split_rows (text, length, page.columns, &page.row_count);
   if (page.rows == NULL)
     {
@@ -769,14 +792,14 @@ viewer_main (int argc, char **argv)
   sigaction (SIGINT, &action, NULL);
   sigaction (SIGTERM, &action, NULL);
   viewer_interrupted = 0;
-  if (tcgetattr (STDIN_FILENO, &original_terminal) == 0)
+  if (tcgetattr (tty_fd, &original_terminal) == 0)
     {
       struct termios raw_terminal = original_terminal;
 
       raw_terminal.c_lflag &= ~(ECHO | ICANON);
       raw_terminal.c_cc[VMIN] = 1;
       raw_terminal.c_cc[VTIME] = 0;
-      if (tcsetattr (STDIN_FILENO, TCSANOW, &raw_terminal) == 0)
+      if (tcsetattr (tty_fd, TCSANOW, &raw_terminal) == 0)
         restored = 1;
     }
 
@@ -796,7 +819,7 @@ viewer_main (int argc, char **argv)
          a driver), so every byte of the read is processed, not just
          the first; the screen repaints once per batch. */
       char keys[64];
-      ssize_t got = read (STDIN_FILENO, keys, sizeof (keys));
+      ssize_t got = read (tty_fd, keys, sizeof (keys));
       ssize_t index = 0;
       int changed = 0;
       int quit = 0;
@@ -1054,8 +1077,8 @@ viewer_main (int argc, char **argv)
               if (strcmp (path, "-") == 0)
                 snprintf (page.message, sizeof (page.message),
                           "cannot follow standard input");
-              else if (view_follow_loop (&page, &text, &text_capacity, path)
-                       != 0)
+              else if (view_follow_loop (&page, &text, &text_capacity, tty_fd,
+                                         path) != 0)
                 {
                   quit = 1;
                   quit_status = 0;
@@ -1092,7 +1115,9 @@ viewer_main (int argc, char **argv)
   if (entered_alternate)
     write_all (STDOUT_FILENO, "\x1b[?1049l", 8);
   if (restored)
-    tcsetattr (STDIN_FILENO, TCSANOW, &original_terminal);
+    tcsetattr (tty_fd, TCSANOW, &original_terminal);
+  if (tty_opened)
+    close (tty_fd);
   if (viewer_interrupted)
     status = 130;
   free (page.rows);

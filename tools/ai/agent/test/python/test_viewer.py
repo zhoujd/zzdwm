@@ -384,6 +384,45 @@ class ViewerTests(AgentHarness):
         os.write(master, b"q")
         self.assertEqual(process.wait(timeout=5), 0)
 
+    def test_viewer_pipes_data_with_keys_on_the_tty(self):
+        # "-" with a pipe on stdin and a tty on stdout pages
+        # interactively like less: the data stream stays on stdin while
+        # termios and keys come from the controlling terminal, so the
+        # child must own the pty as its ctty for /dev/tty to resolve.
+        path, lines = self.sample_file(lines=60)
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ,
+                    struct.pack("HHHH", 24, 80, 0, 0))
+
+        def acquire_controlling_terminal():
+            os.setsid()
+            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+        process = subprocess.Popen(
+            [EXECUTABLE, "viewer", "-"],
+            stdin=subprocess.PIPE,
+            stdout=slave,
+            stderr=slave,
+            pass_fds=(slave,),
+            preexec_fn=acquire_controlling_terminal,
+            env={"PATH": os.environ["PATH"]},
+        )
+        os.close(slave)
+        register_pty_cleanup(self, process, master)
+        with open(path, "rb") as handle:
+            process.stdin.write(handle.read())
+        process.stdin.close()
+        terminal = ViewerTerminal(80, 24)
+        terminal.feed(self.drain(master))
+        self.assertTrue(terminal.altscreen,
+                        "piped view did not enter the alternate screen")
+        self.assertIn("1 / 60 lines", self.status_line(terminal))
+        os.write(master, b"j")
+        terminal.feed(self.drain(master))
+        self.assertIn("2 / 60 lines", self.status_line(terminal))
+        os.write(master, b"q")
+        self.assertEqual(process.wait(timeout=5), 0)
+
     def test_viewer_dash_pages_standard_input(self):
         # "-" with a pipe has no tty at either end, so the viewer is a
         # plain cat: the content must come through untouched.
