@@ -2,9 +2,7 @@
 
 The read-only pager behind the `ai viewer` subcommand: one command
 line, one key set, and the hand-off to an external pager. The TUI
-opens it with F6 to read a pane's dump ([The TUI](tui.md)), and
-`ai editor --view FILE` is a thin delegate that reaches the same code
-([The Editor](editor.md)), so the two entry points always agree.
+opens it with F6 to read a pane's dump ([The TUI](tui.md)).
 
 ## Usage
 
