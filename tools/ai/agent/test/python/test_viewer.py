@@ -423,6 +423,45 @@ class ViewerTests(AgentHarness):
         os.write(master, b"q")
         self.assertEqual(process.wait(timeout=5), 0)
 
+    def test_viewer_shows_help_in_view(self):
+        # h and ? draw the key list over the view; one key returns to
+        # the paging with the position untouched.
+        path, lines = self.sample_file(lines=60)
+        master, process = self.spawn_viewer(path)
+        terminal = ViewerTerminal(80, 24)
+        terminal.feed(self.drain(master))
+        os.write(master, b"h")
+        terminal.feed(self.drain(master))
+        rendered = self.screen(terminal)
+        self.assertTrue(
+            any("Keys:" in text for text in rendered),
+            f"h did not draw the key list:\n{rendered}",
+        )
+        self.assertTrue(
+            any("scroll one line down" in text for text in rendered),
+            f"help lost the key rows:\n{rendered}",
+        )
+        self.assertTrue(
+            any("press any key to return" in text for text in rendered),
+            f"help lost the return hint:\n{rendered}",
+        )
+        os.write(master, b"x")
+        terminal.feed(self.drain(master))
+        self.assertIn("1 / 60 lines", self.status_line(terminal))
+        self.assertTrue(
+            self.screen(terminal)[0].startswith("line-00"),
+            f"returning from help lost the view:\n{self.screen(terminal)[:3]}",
+        )
+        os.write(master, b"?")
+        terminal.feed(self.drain(master))
+        self.assertTrue(
+            any("show this help" in text for text in self.screen(terminal)),
+            f"? did not draw the key list:\n{self.screen(terminal)}",
+        )
+        # q quits from the help too, like less.
+        os.write(master, b"q")
+        self.assertEqual(process.wait(timeout=5), 0)
+
     def test_viewer_dash_pages_standard_input(self):
         # "-" with a pipe has no tty at either end, so the viewer is a
         # plain cat: the content must come through untouched.

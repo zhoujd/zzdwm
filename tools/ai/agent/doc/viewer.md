@@ -45,6 +45,8 @@ The keys follow `less`:
   stops the follow, `q` quits, and C-C stops the follow without
   leaving the view. Following needs a real file; `-` refuses it.
 * C-L and `r` redraw the screen from scratch.
+* `h` and `?` show the key list in the view; any key returns to the
+  paging, and `q`, Esc or C-C quit from there too.
 
 ## External pager
 

@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
-/* Read-only pager behind `ai viewer FILE`, extracted from editor.c so
-   the editor and the view share no private state. */
+/* Built-in read-only pager, extracted from editor.c: pages a file (or
+   standard input for "-") with the editor's scrolling model, or hands
+   the path to the AI_PAGER command when that environment is set. */
 
 #define _XOPEN_SOURCE 600
 
@@ -635,12 +636,54 @@ view_run_external_pager (const char *command, const char *path)
   return 130;
 }
 
+/* The key list, shared by the usage summary and the in-view help
+   screen so the two can never disagree. */
+static const char *const viewer_keys[] = {
+  "Keys:",
+  "j / C-N / Enter / Down   scroll one line down",
+  "k / C-P / y / Up         scroll one line up",
+  "Space / f / C-F / PgDn   scroll one page down",
+  "b / C-B / PgUp           scroll one page up",
+  "d / u                    scroll half a page down or up",
+  "g / < / Home             jump to the first line",
+  "G / > / End              jump to the last line",
+  "q / Esc / C-C            quit (status 0, or 130 on C-C)",
+  "s                        save buffer to a log file",
+  ":                        command prompt (:q, :g, :G, :<number>)",
+  "/                        search forward (n / N for next / prev)",
+  "F                        follow output (C-C to stop following)",
+  "C-L / r                  redraw screen",
+  "h / ?                    show this help",
+};
+
+#define VIEWER_KEY_COUNT \
+  (sizeof (viewer_keys) / sizeof (viewer_keys[0]))
+
+/* Draw the in-view help screen: the key list over the cleared screen
+   and the return hint, like less's h. */
+static void
+view_render_help (void)
+{
+  size_t index;
+
+  write_all (STDOUT_FILENO, "\x1b[2J\x1b[H", 8);
+  for (index = 0; index < VIEWER_KEY_COUNT; index += 1)
+    {
+      write_all (STDOUT_FILENO, viewer_keys[index],
+                 strlen (viewer_keys[index]));
+      write_all (STDOUT_FILENO, "\n", 1);
+    }
+  write_all (STDOUT_FILENO, "\npress any key to return to the view\n", 37);
+}
+
 /* Print the `ai viewer` usage summary to STREAM: the one-argument
    command line, the self-describing options, and the paging keys. */
 
 void
 viewer_usage (FILE *stream)
 {
+  size_t index;
+
   fprintf (stream, "Usage: ai viewer FILE\n"
                    "\n"
                    "Page FILE read-only in the terminal; \"-\" pages standard\n"
@@ -649,21 +692,9 @@ viewer_usage (FILE *stream)
                    "Options:\n"
                    "--help               shows this list\n"
                    "--version            shows version information\n"
-                   "\n"
-                   "Keys:\n"
-                   "j / C-N / Enter / Down   scroll one line down\n"
-                   "k / C-P / y / Up         scroll one line up\n"
-                   "Space / f / C-F / PgDn   scroll one page down\n"
-                   "b / C-B / PgUp           scroll one page up\n"
-                   "d / u                    scroll half a page down or up\n"
-                   "g / < / Home             jump to the first line\n"
-                   "G / > / End              jump to the last line\n"
-                   "q / Esc / C-C            quit (status 0, or 130 on C-C)\n"
-                   "s                        save buffer to a log file\n"
-                   ":                        command prompt (:q, :g, :G, :<number>)\n"
-                   "/                        search forward (n / N for next / prev)\n"
-                   "F                        follow output (C-C to stop following)\n"
-                   "C-L / r                  redraw screen\n");
+                   "\n");
+  for (index = 0; index < VIEWER_KEY_COUNT; index += 1)
+    fprintf (stream, "%s\n", viewer_keys[index]);
 }
 
 /* The `ai viewer FILE` entry point: page FILE read-only in the
@@ -675,8 +706,8 @@ viewer_usage (FILE *stream)
    or >, Home and End; q, Esc or C-C quits (status 0, or 130 on C-C).
    s saves the buffer to a log file and : opens a command prompt over
    the status line (:q, :g, :G, :<number>); / searches forward with n
-   and N repeating the match, F follows the file as it grows, and C-L
-   or r redraws the screen.
+   and N repeating the match, F follows the file as it grows, C-L or r
+   redraws the screen, and h or ? shows the key help in the view.
    "-" pages standard input. */
 int
 viewer_main (int argc, char **argv)
@@ -694,6 +725,7 @@ viewer_main (int argc, char **argv)
   int restored = 0;
   int entered_alternate = 0;
   int prompting = 0;
+  int helping = 0;
   int status = 0;
   int file_descriptor;
   int tty_fd = -1;
@@ -1090,6 +1122,10 @@ viewer_main (int argc, char **argv)
               write_all (STDOUT_FILENO, "\x1b[2J", 4);
               changed = 1;
               break;
+            case 'h':
+            case '?':             /* the in-view help, like less */
+              helping = 1;
+              break;
             default:
               break;
             }
@@ -1110,6 +1146,39 @@ viewer_main (int argc, char **argv)
                           prompting == 's' ? "save to: "
                           : prompting == '/' ? "/" : ":",
                           prompt_buffer);
+      if (helping)
+        {
+          /* The help owns the screen until one key arrives; q, Esc and
+             C-C quit from there too, like less, and anything else
+             repaints the view over the cleared display. */
+          view_render_help ();
+          {
+            char ignored[64];
+            ssize_t taken = read (tty_fd, ignored, sizeof (ignored));
+            ssize_t scan;
+
+            for (scan = 0; taken > 0 && scan < taken; scan += 1)
+              if (ignored[scan] == 'q' || ignored[scan] == 'Q'
+                  || ignored[scan] == '\x1b' || ignored[scan] == '\x03')
+                {
+                  quit = 1;
+                  if (ignored[scan] == '\x03')
+                    quit_status = 130;
+                  break;
+                }
+          }
+          helping = 0;
+          if (!quit)
+            {
+              write_all (STDOUT_FILENO, "\x1b[2J\x1b[H", 8);
+              view_render (&page);
+            }
+        }
+      if (quit)
+        {
+          status = quit_status;
+          break;
+        }
     }
 
   if (entered_alternate)
