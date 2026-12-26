@@ -27,6 +27,11 @@ The keys follow `less`:
   the last.
 * `q`, Esc and `C-C` quit — status 0 for `q` and Esc, 130 for `C-C`
   and a signal.
+* `s` saves the buffer to a log file: the view prompts for the path
+  on its status line, Enter saves, Esc or `C-C` cancels.
+* `:` opens a command prompt on the status line: `:q` quits, `:g` and
+  `:G` jump to the first or last line, and `:<number>` jumps to that
+  hard line.
 
 ## External pager
 

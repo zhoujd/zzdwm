@@ -66,8 +66,8 @@ typedef struct
 } ViewRow;
 
 /* The full rendering state of one view: the loaded text, the
-   precomputed rows, the terminal geometry, and which row sits at the
-   screen top. */
+   precomputed rows, the terminal geometry, which row sits at the
+   screen top, and the transient status-line message. */
 typedef struct
 {
   const char *text;
@@ -77,6 +77,7 @@ typedef struct
   size_t top_row;
   size_t columns;
   size_t rows_visible;
+  char message[96];
 } ViewPage;
 
 /* Read all of FILE DESCRIPTOR into a NUL-terminated heap block and
@@ -247,13 +248,76 @@ view_scroll_to_line (ViewPage *page)
   page->top_row = row;
 }
 
+/* Count the hard lines in the view: display rows that begin a hard
+   line, which is the first row and every row right after a newline. */
+static size_t
+view_line_count (const ViewPage *page)
+{
+  size_t lines = 0;
+  size_t row;
+
+  for (row = 0; row < page->row_count; row += 1)
+    if (row == 0 || page->text[page->rows[row].offset - 1] == '\n')
+      lines += 1;
+  return lines;
+}
+
+/* The first display row of the LINE-th hard line (1-based); the count
+   check belongs to the caller, so LINE is expected in range. */
+static size_t
+view_row_of_line (const ViewPage *page, size_t line)
+{
+  size_t current = 0;
+  size_t row;
+
+  for (row = 0; row < page->row_count; row += 1)
+    if (row == 0 || page->text[page->rows[row].offset - 1] == '\n')
+      {
+        current += 1;
+        if (current == line)
+          return row;
+      }
+  return page->top_row;
+}
+
+/* Write the buffer to PATH, truncating whatever is there; return 0 on
+   success and -1 on failure. */
+static int
+view_save_buffer (const ViewPage *page, const char *path)
+{
+  int file_descriptor = open (path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  int result;
+
+  if (file_descriptor < 0)
+    return -1;
+  result = write_all (file_descriptor, page->text, page->length) == 0
+    ? close (file_descriptor) : (close (file_descriptor), -1);
+  return result;
+}
+
+/* Draw the prompt line over the status row: PROMPT then BUFFER in
+   inverse video, tail erased. */
+static void
+view_draw_prompt (const ViewPage *page, const char *prompt,
+                  const char *buffer)
+{
+  char scratch[32];
+
+  snprintf (scratch, sizeof (scratch), "\x1b[%zu;1H", page->rows_visible);
+  write_all (STDOUT_FILENO, scratch, strlen (scratch));
+  write_all (STDOUT_FILENO, "\r\x1b[7m", 5);
+  write_all (STDOUT_FILENO, prompt, strlen (prompt));
+  write_all (STDOUT_FILENO, buffer, strlen (buffer));
+  write_all (STDOUT_FILENO, "\x1b[0m\x1b[K", 7);
+}
+
 /* Repaint the screen: one terminal row per display row from the top of
    the view, each truncated to the view width, with an inverse status
    line on the final terminal row. */
 static void
 view_render (const ViewPage *page)
 {
-  char scratch[64];
+  char scratch[128];
   size_t content_rows;
   size_t row;
 
@@ -298,8 +362,11 @@ view_render (const ViewPage *page)
         write_all (STDOUT_FILENO, "\x1b[K", 3);
     }
   write_all (STDOUT_FILENO, "\n\r\x1b[7m", 6);
-  snprintf (scratch, sizeof (scratch), " %zu / %zu lines  [q] quit ",
-            page->top_row + 1, page->row_count);
+  if (page->message[0] != '\0')
+    snprintf (scratch, sizeof (scratch), " %s ", page->message);
+  else
+    snprintf (scratch, sizeof (scratch), " %zu / %zu lines  [q] quit ",
+              page->top_row + 1, page->row_count);
   write_all (STDOUT_FILENO, scratch, strlen (scratch));
   write_all (STDOUT_FILENO, "\x1b[0m\x1b[K", 7);
 }
@@ -352,7 +419,9 @@ viewer_usage (FILE *stream)
                    "d / u                    scroll half a page down or up\n"
                    "g / < / Home             jump to the first line\n"
                    "G / > / End              jump to the last line\n"
-                   "q / Esc / C-C            quit (status 0, or 130 on C-C)\n");
+                   "q / Esc / C-C            quit (status 0, or 130 on C-C)\n"
+                   "s                        save buffer to a log file\n"
+                   ":                        command prompt (:q, :g, :G, :<number>)\n");
 }
 
 /* The `ai viewer FILE` entry point: page FILE read-only in the
@@ -362,6 +431,8 @@ viewer_usage (FILE *stream)
    Up; one page with Space, f, C-F or PageDown and back with b, C-B or
    PageUp; half a page with d, C-D or u, C-U; jumps with g or < and G
    or >, Home and End; q, Esc or C-C quits (status 0, or 130 on C-C).
+   s saves the buffer to a log file and : opens a command prompt over
+   the status line (:q, :g, :G, :<number>).
    "-" pages standard input. */
 int
 viewer_main (int argc, char **argv)
@@ -371,8 +442,11 @@ viewer_main (int argc, char **argv)
   char *text;
   size_t length;
   ViewPage page;
+  char prompt_buffer[280];
+  size_t prompt_length = 0;
   int restored = 0;
   int entered_alternate = 0;
+  int prompting = 0;
   int status = 0;
   int file_descriptor;
   const char *custom_pager;
@@ -495,6 +569,101 @@ viewer_main (int argc, char **argv)
         {
           char key = keys[index];
 
+          if (prompting)
+            {
+              /* The prompt owns the keys: printable input builds the
+                 buffer, Backspace deletes, Enter runs it, Esc or C-C
+                 cancels. Nothing scrolls while it is open. */
+              if (key == '\x1b')
+                {
+                  if (index + 2 < got && keys[index + 1] == '[')
+                    index += 3;   /* a sequence cancels as one unit */
+                  else
+                    index += 1;
+                  prompting = 0;
+                  changed = 1;
+                  continue;
+                }
+              if (key == '\x03')
+                {
+                  prompting = 0;
+                  changed = 1;
+                  index += 1;
+                  continue;
+                }
+              if (key == '\r' || key == '\n')
+                {
+                  prompt_buffer[prompt_length] = '\0';
+                  if (prompting == 's')
+                    {
+                      if (prompt_length == 0)
+                        snprintf (page.message, sizeof (page.message),
+                                  "save cancelled");
+                      else if (view_save_buffer (&page, prompt_buffer) == 0)
+                        snprintf (page.message, sizeof (page.message),
+                                  "saved to %.70s", prompt_buffer);
+                      else
+                        snprintf (page.message, sizeof (page.message),
+                                  "save failed: %.66s", prompt_buffer);
+                    }
+                  else
+                    {
+                      int digits_only = prompt_length > 0;
+                      size_t position;
+
+                      for (position = 0; position < prompt_length && digits_only;
+                           position += 1)
+                        if (prompt_buffer[position] < '0'
+                            || prompt_buffer[position] > '9')
+                          digits_only = 0;
+                      if (prompt_length == 0)
+                        page.message[0] = '\0';
+                      else if (digits_only)
+                        {
+                          /* :<number> jumps to that hard line. */
+                          size_t total = view_line_count (&page);
+                          unsigned long line_number
+                            = strtoul (prompt_buffer, NULL, 10);
+
+                          if (line_number == 0)
+                            line_number = 1;
+                          if (line_number > (unsigned long)total)
+                            line_number = (unsigned long)total;
+                          page.top_row = view_row_of_line (&page,
+                                                           (size_t)line_number);
+                        }
+                      else if (prompt_length == 1 && prompt_buffer[0] == 'q')
+                        {
+                          quit = 1;
+                          quit_status = 0;
+                          break;
+                        }
+                      else if (prompt_length == 1 && prompt_buffer[0] == 'g')
+                        page.top_row = 0;
+                      else if (prompt_length == 1 && prompt_buffer[0] == 'G')
+                        view_scroll (&page, (long)page.row_count);
+                      else
+                        snprintf (page.message, sizeof (page.message),
+                                  "unknown command: %.60s", prompt_buffer);
+                    }
+                  prompting = 0;
+                  changed = 1;
+                  index += 1;
+                  continue;
+                }
+              if ((key == '\x7f' || key == '\b') && prompt_length > 0)
+                prompt_length -= 1;
+              else if ((unsigned char) key >= 0x20 && (unsigned char) key != 0x7f
+                       && prompt_length + 1 < sizeof (prompt_buffer))
+                {
+                  prompt_buffer[prompt_length] = key;
+                  prompt_length += 1;
+                }
+              prompt_buffer[prompt_length] = '\0';
+              index += 1;
+              continue;
+            }
+          page.message[0] = '\0';
           if (key == 'q' || key == 'Q' || key == '\x03')
             {
               /* C-C means interrupted, like the signal path: the same
@@ -584,6 +753,14 @@ viewer_main (int argc, char **argv)
               view_scroll (&page, (long)page.row_count);
               changed = 1;
               break;
+            case 's':
+              prompting = 's';
+              prompt_length = 0;
+              break;
+            case ':':
+              prompting = ':';
+              prompt_length = 0;
+              break;
             default:
               break;
             }
@@ -599,6 +776,9 @@ viewer_main (int argc, char **argv)
           view_scroll_to_line (&page);
           view_render (&page);
         }
+      if (prompting)
+        view_draw_prompt (&page, prompting == 's' ? "save to: " : ":",
+                          prompt_buffer);
     }
 
   if (entered_alternate)

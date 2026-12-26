@@ -111,11 +111,8 @@ class ViewerTests(AgentHarness):
         return [terminal.line_text(row) for row in range(terminal.rows)]
 
     def status_line(self, terminal):
-        rows = self.screen(terminal)
-        for text in rows:
-            if "/ " in text and "lines" in text:
-                return text
-        return ""
+        # The status or prompt line is always the last terminal row.
+        return self.screen(terminal)[-1]
 
     def test_viewer_renders_file_content(self):
         # The regression: the repaint once emitted CR before the erase,
@@ -238,6 +235,60 @@ class ViewerTests(AgentHarness):
         termios.tcsetattr(master, termios.TCSANOW, attrs)
         os.write(master, b"\x03")
         self.assertEqual(process.wait(timeout=5), 130)
+
+    def test_viewer_saves_buffer_to_a_log_file(self):
+        # s prompts on the status line; the typed path receives the
+        # exact bytes of the buffer, and cancel saves nothing.
+        path, lines = self.sample_file(lines=60)
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        log_path = os.path.join(directory, "copy.log")
+        master, process = self.spawn_viewer(path)
+        terminal = ViewerTerminal(80, 24)
+        terminal.feed(self.drain(master))
+        os.write(master, b"s")
+        terminal.feed(self.drain(master))
+        self.assertIn("save to:", self.status_line(terminal))
+        os.write(master, log_path.encode() + b"\r")
+        terminal.feed(self.drain(master))
+        self.assertIn(f"saved to {log_path}", self.status_line(terminal))
+        with open(log_path, "rb") as handle:
+            saved = handle.read()
+        with open(path, "rb") as handle:
+            self.assertEqual(saved, handle.read())
+        os.write(master, b"q")
+        self.assertEqual(process.wait(timeout=5), 0)
+
+    def test_viewer_command_prompt_jumps_and_quits(self):
+        # : takes only q, g, G, and a line number; anything else is an
+        # unknown command, named on the status line.
+        path, lines = self.sample_file(lines=60)
+        master, process = self.spawn_viewer(path)
+        terminal = ViewerTerminal(80, 24)
+        terminal.feed(self.drain(master))
+        os.write(master, b":")
+        terminal.feed(self.drain(master))
+        self.assertEqual(self.status_line(terminal), ":")
+        os.write(master, b"25\r")
+        terminal.feed(self.drain(master))
+        self.assertIn("25 / 60 lines", self.status_line(terminal))
+        self.assertTrue(self.screen(terminal)[0].startswith("line-24"))
+        os.write(master, b":G\r")
+        terminal.feed(self.drain(master))
+        self.assertIn("38 / 60 lines", self.status_line(terminal))
+        os.write(master, b":g\r")
+        terminal.feed(self.drain(master))
+        self.assertIn("1 / 60 lines", self.status_line(terminal))
+        os.write(master, b":x\r")
+        terminal.feed(self.drain(master))
+        self.assertIn("unknown command: x", self.status_line(terminal))
+        # A past-the-end number clamps to the last line.
+        os.write(master, b":999\r")
+        terminal.feed(self.drain(master))
+        self.assertIn("60 / 60 lines", self.status_line(terminal))
+        self.assertTrue(self.screen(terminal)[0].startswith("line-59"))
+        os.write(master, b":q\r")
+        self.assertEqual(process.wait(timeout=5), 0)
 
     def test_viewer_dash_pages_standard_input(self):
         # "-" with a pipe has no tty at either end, so the viewer is a
