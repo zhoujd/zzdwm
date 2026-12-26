@@ -101,6 +101,16 @@ static char jobs_status_prefix[72];
 static char jobs_status_suffix[8];
 static long jobs_longest_at_line = -1;
 static time_t jobs_line_time;
+/* The last landed patch, parsed out of the backend's [patch applied]
+   line: the added/removed counts and how many files it touched. The
+   count grows as a patch spans more files but the segment never does —
+   file names, deep or many, would shove the base status off the border.
+   The segment stays until the next patch replaces it — or an undo
+   clears it, since the border would then advertise a patch that no
+   longer landed. */
+static long patch_file_count;
+static long patch_added;
+static long patch_removed;
 static int terminal_height;
 static int terminal_width;
 static volatile sig_atomic_t interrupted;
@@ -670,7 +680,8 @@ draw_pane_status (PaneId pane_id, WINDOW *border, int height, int width)
 {
   char working[96];
   char jobs[128];
-  char composed[160];
+  char steering[128];
+  char composed[224];
   const char *status;
   int column;
 
@@ -680,11 +691,11 @@ draw_pane_status (PaneId pane_id, WINDOW *border, int height, int width)
       /* Every TUI request opens live steering alongside it, so while F2
          maximizes the thoughts pane the wait the hidden commands border
          carried joins the steering notice on this one border. */
-      snprintf (composed, sizeof (composed),
+      snprintf (steering, sizeof (steering),
                 ai_reconnecting ? " Live steering - AI is reconnecting (%lds%s) "
                                 : " Live steering - AI is working (%lds%s) ",
                 working_wait (), ai_round_progress);
-      status = composed;
+      status = steering;
     }
   else if (pane_id == PANE_THOUGHTS && live_steering_active)
     status = " Live steering ";
@@ -698,6 +709,15 @@ draw_pane_status (PaneId pane_id, WINDOW *border, int height, int width)
                                : jobs_status_text (jobs, sizeof (jobs));
   else
     status = "";
+  /* The last landed patch rides the same border the wait and the jobs
+     counts do — the commands one, or the thoughts one while F2 hides it
+     — until the next patch replaces it or an undo clears it. */
+  if (patch_file_count > 0 && pane_id == status_border_pane ())
+    {
+      snprintf (composed, sizeof (composed), "%s patch: +%ld -%ld %ld file%s ", status,
+                patch_added, patch_removed, patch_file_count, patch_file_count == 1 ? "" : "s");
+      status = composed;
+    }
   column = width - (int)strlen (status) - 2;
 
   if (column < 3)
@@ -857,6 +877,49 @@ update_jobs_status (const char *text)
     }
   else
     snprintf (jobs_status_prefix, sizeof (jobs_status_prefix), " jobs: %.60s ", text);
+  redraw_pane_border (status_border_pane ());
+}
+
+/* The [patch applied] marker feeds the status border the way [jobs]
+   does; the pane keeps the line itself. The border carries the touched
+   file count, not the names. */
+static void
+update_patch_status (const char *line)
+{
+  const char *files;
+  const char *detail;
+  const char *next;
+  const char *scan;
+  long count = 1;
+  int offset;
+
+  if (sscanf (line, "[patch applied: %*[^+]+%ld -%ld lines] to %n", &patch_added,
+              &patch_removed, &offset) != 2 || offset <= 0)
+    return;
+  files = line + offset;
+  if (*files == 0)
+    return;
+  /* A single-file patch carries its hunk-range table on the same line,
+     and its ", " separators would count as files; stop there. */
+  detail = strstr (files, " (");
+  scan = files;
+  while ((next = strstr (scan, ", ")) != NULL && (detail == NULL || next < detail))
+    {
+      count++;
+      scan = next + 1;
+    }
+  patch_file_count = count;
+  redraw_pane_border (status_border_pane ());
+}
+
+/* An undo reverts what the border still advertises; drop the segment so
+   it never counts a patch that no longer landed. */
+static void
+clear_patch_status (void)
+{
+  if (patch_file_count == 0)
+    return;
+  patch_file_count = 0;
   redraw_pane_border (status_border_pane ());
 }
 
@@ -1268,6 +1331,10 @@ display_agent_line (const char *line)
       update_jobs_status (line + 7);
       return;
     }
+  if (strncmp (line, "[patch applied", 14) == 0)
+    update_patch_status (line);
+  else if (strncmp (line, "[undo] reverted", 15) == 0 || strncmp (line, "[undo] deleted", 14) == 0)
+    clear_patch_status ();
   if (strncmp (line, "[AI request active", 18) == 0)
     {
       size_t length = strlen (line);

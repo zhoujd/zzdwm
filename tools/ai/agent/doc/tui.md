@@ -29,3 +29,9 @@ one; while a pane is maximized, `Tab` swaps the maximization directly to
 the other pane — the equal split never appears between the two — and
 `F5` restores the split from either side. In the split, `Tab` moves the
 `[*]` focus between the two panes.
+
+The status border carries the working wait, the jobs counts, and the
+last landed patch — `patch: +A -R N file(s)`, from the most recent
+`[patch applied]` line, counted rather than named so a deep path cannot
+crowd the border, and dropped again when an undo reverts it. While `F2`
+maximizes the thoughts pane, those facts move to its border.

@@ -2398,6 +2398,184 @@ class TuiTests(AgentHarness):
                 time.sleep(0.2)
             self.assertEqual(count, 2)
 
+    def test_tui_patch_landed_updates_status_border(self):
+        # The [patch applied] line feeds the commands border — and the
+        # thoughts border while F2 hides the commands pane — with the
+        # patch summary; an undo drops it again, since the border must
+        # not advertise a patch that no longer landed.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the TUI patch border")
+        with tempfile.TemporaryDirectory() as workspace:
+            target = os.path.join(workspace, "app.txt")
+            with open(target, "w") as handle:
+                handle.write("before\n")
+            patch = (
+                "app.txt\n"
+                "<<<<<<< SEARCH\n"
+                "before\n"
+                "=======\n"
+                "after\n"
+                ">>>>>>> REPLACE\n"
+            )
+            endpoint = Endpoint(
+                [
+                    named_tool_response("search_replace", {"patch": patch}),
+                    text_response("done"),
+                ]
+            )
+            self.addCleanup(endpoint.thread.join, timeout=2)
+            self.addCleanup(endpoint.close)
+            server = f"ai-tui-patch-border-{os.getpid()}"
+            quiet_tmux_kill_server()
+            self.addCleanup(quiet_tmux_kill_server)
+            environment = self.child_env()
+            environment.update(
+                {
+                    "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                    "AI_TIMEOUT_SECONDS": "2",
+                    "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                    "PATH": os.environ["PATH"],
+                }
+            )
+            subprocess.run(
+                [
+                    "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                    "-n", server, TUI_EXECUTABLE, "tui", "-C", workspace,
+                ],
+                env=environment,
+                check=True,
+                timeout=5,
+            )
+            self.addCleanup(quiet_tmux_kill_session, server)
+            time.sleep(0.5)
+            subprocess.run(["tmux", "send-keys", "-t", server, "patch it"], check=True)
+            subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                output = self.capture_tui(server)
+                if "Patch decision: a allow" in output:
+                    break
+                time.sleep(0.2)
+            self.assertIn("Patch decision: a allow", output, f"decision prompt not shown:\n{output}")
+            subprocess.run(["tmux", "send-keys", "-t", server, "a"], check=True)
+            subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                output = self.capture_tui(server)
+                if "patch: +1 -1 1 file" in output:
+                    break
+                time.sleep(0.2)
+            self.assertIn("patch: +1 -1 1 file", output, f"commands border never showed the patch:\n{output}")
+            # Only the border carries the "patch:" prefix: the touched
+            # file count rides there, not the names.
+            border_rows = [line for line in output.splitlines() if "patch: +1 -1" in line]
+            self.assertTrue(border_rows, f"patch summary not on a border row:\n{output}")
+            self.assertNotIn("app.txt", border_rows[0], f"border carried file names:\n{border_rows[0]}")
+            # F2 hides the commands pane; the facts its border carried move
+            # to the thoughts one — the landed patch included.
+            subprocess.run(["tmux", "send-keys", "-t", server, "F2"], check=True)
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                output = self.capture_tui(server)
+                if "patch: +1 -1 1 file" in output:
+                    break
+                time.sleep(0.2)
+            self.assertIn("patch: +1 -1 1 file", output, f"thoughts border never showed the patch:\n{output}")
+            self.assertIn("User & AI Thoughts", output)
+            # The undo reverts the patch, so the border drops the segment.
+            subprocess.run(["tmux", "send-keys", "-t", server, "/undo"], check=True)
+            subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                output = self.capture_tui(server)
+                if "[undo] reverted" in output and "patch: +1 -1" not in output:
+                    break
+                time.sleep(0.2)
+            self.assertIn("[undo] reverted", output, f"undo output never shown:\n{output}")
+            self.assertNotIn("patch: +1 -1", output, f"border kept the reverted patch:\n{output}")
+            with open(target) as handle:
+                self.assertEqual(handle.read(), "before\n")
+
+    def test_tui_patch_border_counts_files(self):
+        # A multi-file patch keeps the border short: the count grows with
+        # the patch, the names never ride the border.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the TUI patch border")
+        with tempfile.TemporaryDirectory() as workspace:
+            for name, body in (("alpha.txt", "before-a\n"), ("beta.txt", "before-b\n")):
+                with open(os.path.join(workspace, name), "w") as handle:
+                    handle.write(body)
+            patch = (
+                "alpha.txt\n"
+                "<<<<<<< SEARCH\n"
+                "before-a\n"
+                "=======\n"
+                "after-a\n"
+                ">>>>>>> REPLACE\n"
+                "beta.txt\n"
+                "<<<<<<< SEARCH\n"
+                "before-b\n"
+                "=======\n"
+                "after-b\n"
+                ">>>>>>> REPLACE\n"
+            )
+            endpoint = Endpoint(
+                [
+                    named_tool_response("search_replace", {"patch": patch}),
+                    text_response("done"),
+                ]
+            )
+            self.addCleanup(endpoint.thread.join, timeout=2)
+            self.addCleanup(endpoint.close)
+            server = f"ai-tui-patch-count-{os.getpid()}"
+            quiet_tmux_kill_server()
+            self.addCleanup(quiet_tmux_kill_server)
+            environment = self.child_env()
+            environment.update(
+                {
+                    "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                    "AI_TIMEOUT_SECONDS": "2",
+                    "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                    "PATH": os.environ["PATH"],
+                }
+            )
+            subprocess.run(
+                [
+                    "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                    "-n", server, TUI_EXECUTABLE, "tui", "-C", workspace,
+                ],
+                env=environment,
+                check=True,
+                timeout=5,
+            )
+            self.addCleanup(quiet_tmux_kill_session, server)
+            time.sleep(0.5)
+            subprocess.run(["tmux", "send-keys", "-t", server, "patch it"], check=True)
+            subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                output = self.capture_tui(server)
+                if "Patch decision: a allow" in output:
+                    break
+                time.sleep(0.2)
+            self.assertIn("Patch decision: a allow", output, f"decision prompt not shown:\n{output}")
+            subprocess.run(["tmux", "send-keys", "-t", server, "a"], check=True)
+            subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                output = self.capture_tui(server)
+                if "patch: +2 -2 2 files" in output:
+                    break
+                time.sleep(0.2)
+            # The border row counts the files; the names stay pane rows.
+            border_rows = [line for line in output.splitlines() if "patch: +2 -2" in line]
+            self.assertTrue(border_rows, f"patch summary never reached the border:\n{output}")
+            self.assertNotIn("alpha.txt", border_rows[0], f"border carried file names:\n{border_rows[0]}")
+            self.assertNotIn("beta.txt", border_rows[0], f"border carried file names:\n{border_rows[0]}")
+            for name, body in (("alpha.txt", "after-a\n"), ("beta.txt", "after-b\n")):
+                with open(os.path.join(workspace, name)) as handle:
+                    self.assertEqual(handle.read(), body)
+
     def test_tui_multiline_banner_matches_input_keys(self):
         if shutil.which("tmux") is None:
             self.skipTest("tmux is required for TUI input rendering")
