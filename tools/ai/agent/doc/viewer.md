@@ -15,12 +15,18 @@ option and key list, and `--version` prints version information.
 
 ## Keys
 
-* `C-N` / `C-P` / `j` / `k` and the arrow keys scroll one line down
-  or up.
-* Space, `C-F`, `C-B`, `b`, PageUp and PageDown scroll one page.
-* `g`, `G`, Home and End jump to the first or last line.
-* `q`, Esc, `C-C` and `C-D` quit — status 0 normally, 130 when a
-  signal ended the view.
+The keys follow `less`:
+
+* `j`, `C-N`, Enter and Down scroll one line down; `k`, `C-P`, `y`
+  and Up scroll one line up.
+* Space, `f`, `C-F` and PgDn scroll one page down; `b`, `C-B` and
+  PgUp scroll one page up.
+* `d` and `C-D` scroll half a page down; `u` and `C-U` half a page
+  up.
+* `g` and `<` jump to the first line; `G`, `>`, End and Home jump to
+  the last.
+* `q`, Esc and `C-C` quit — status 0 for `q` and Esc, 130 for `C-C`
+  and a signal.
 
 ## External pager
 
@@ -40,4 +46,8 @@ the argument is missing, and 130 when a signal ended the view.
 On a terminal the viewer switches stdin to raw mode for the read so
 it owns echo and line editing, and restores the original terminal
 before exiting — including when SIGINT or SIGTERM interrupts the
-view loop, so a quit never leaves the terminal in a broken state.
+view loop, so a quit never leaves the terminal in a broken state. The
+view draws on the alternate screen buffer (`?1049`): the content that
+was on the screen before the view stays untouched in the primary
+buffer and comes back when the view leaves, so paging a file never
+litters the scrollback.

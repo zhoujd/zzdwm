@@ -4,6 +4,7 @@ import os
 import pty
 import select
 import shutil
+import signal
 import struct
 import subprocess
 import tempfile
@@ -18,15 +19,31 @@ from test_editor import StrictTerminal
 
 
 class ViewerTerminal(StrictTerminal):
-    """StrictTerminal plus K (erase from the cursor to end of line) and
-    H (cursor home), which the viewer repaint uses; without honoring K
-    a broken repaint that erases its own text looks like content, and
-    without H a repaint that forgets to home drifts below the screen."""
+    """StrictTerminal plus K (erase from the cursor to end of line), H
+    (cursor home), and the ?1049 private-mode enter/leave of the
+    alternate screen; without honoring K a broken repaint that erases
+    its own text looks like content, and without H a repaint that
+    forgets to home drifts below the screen."""
+
+    def __init__(self, columns, rows):
+        super().__init__(columns, rows)
+        self.altscreen = False
 
     def _csi(self, parameter, final):
         if final == "K":
             if self.row < len(self.grid):
                 del self.grid[self.row][self.column:]
+            return
+        if final in ("h", "l") and parameter.lstrip("?") == "1049":
+            self.altscreen = final == "h"
+            if not self.altscreen:
+                # Leaving the alternate screen restores the saved
+                # primary content, which the model never saw: nothing
+                # the view drew may remain.
+                self.grid = []
+                self.row = 0
+                self.column = 0
+                self.pending = False
             return
         if final == "H":
             parts = parameter.split(";") if parameter else []
@@ -108,6 +125,7 @@ class ViewerTests(AgentHarness):
         master, process = self.spawn_viewer(path)
         terminal = ViewerTerminal(80, 24)
         terminal.feed(self.drain(master))
+        self.assertTrue(terminal.altscreen, "view did not enter the alternate screen")
         rendered = self.screen(terminal)
         self.assertTrue(
             rendered[0].startswith("line-00 sample content"),
@@ -120,7 +138,27 @@ class ViewerTests(AgentHarness):
         )
         self.assertIn("1 / 30 lines", self.status_line(terminal))
         os.write(master, b"q")
+        terminal.feed(self.drain(master))
         self.assertEqual(process.wait(timeout=5), 0)
+        self.assertFalse(terminal.altscreen, "quit left the alternate screen")
+        self.assertEqual(self.screen(terminal), [""] * 24)
+
+    def test_viewer_signal_leaves_the_alternate_screen(self):
+        # A signal — SIGINT, the C-C of a real terminal, or SIGTERM —
+        # must not strand the terminal on the alternate screen: the
+        # loop unwinds through the same restore as a clean quit.
+        for signal_number in (signal.SIGINT, signal.SIGTERM):
+            path, lines = self.sample_file()
+            master, process = self.spawn_viewer(path)
+            terminal = ViewerTerminal(80, 24)
+            terminal.feed(self.drain(master))
+            self.assertTrue(terminal.altscreen,
+                            "view did not enter the alternate screen")
+            process.send_signal(signal_number)
+            terminal.feed(self.drain(master, quiet_rounds=5))
+            self.assertEqual(process.wait(timeout=5), 130)
+            self.assertFalse(terminal.altscreen,
+                             "signal left the alternate screen")
 
     def test_viewer_scrolls_lines_and_pages(self):
         # 60 lines keeps the scroll target away from the final-page
@@ -163,6 +201,43 @@ class ViewerTests(AgentHarness):
         )
         os.write(master, b"q")
         self.assertEqual(process.wait(timeout=5), 0)
+
+    def test_viewer_less_keys_scroll_and_quit(self):
+        # The key set mirrors less: y/Enter/f/d/u/< >/ plus the arrows,
+        # and C-C quits with the interrupted status instead of 0.
+        path, lines = self.sample_file(lines=60)
+        master, process = self.spawn_viewer(path)
+        terminal = ViewerTerminal(80, 24)
+        terminal.feed(self.drain(master))
+        for key, expected, top in [
+            (b"\r", "2 / 60 lines", "line-01"),   # Enter: one line down
+            (b"\x1b[A", "1 / 60 lines", "line-00"),  # Up arrow
+            (b"y", "1 / 60 lines", "line-00"),    # y: up clamps at the top
+            (b"f", "24 / 60 lines", "line-23"),   # f: one page down
+            (b"b", "1 / 60 lines", "line-00"),    # b: one page up
+            (b"d", "12 / 60 lines", "line-11"),   # d: half a page (11 rows)
+            (b"u", "1 / 60 lines", "line-00"),    # u: half a page back
+            (b"\x1b[B", "2 / 60 lines", "line-01"),  # Down arrow
+            (b">", "38 / 60 lines", "line-37"),   # >: jump to the last line
+            (b"<", "1 / 60 lines", "line-00"),    # <: jump to the first
+        ]:
+            os.write(master, key)
+            terminal.feed(self.drain(master))
+            self.assertIn(expected, self.status_line(terminal),
+                          f"key {key!r} did not report {expected}:\n"
+                          f"{self.status_line(terminal)}")
+            self.assertTrue(
+                self.screen(terminal)[0].startswith(top),
+                f"key {key!r} did not put {top} on top:\n{self.screen(terminal)[:3]}",
+            )
+        # The pty has ISIG on, so a raw C-C byte becomes SIGINT before
+        # it reaches the viewer; turn it off to exercise the in-band
+        # fallback the viewer keeps for terminals without ISIG.
+        attrs = termios.tcgetattr(master)
+        attrs[3] &= ~termios.ISIG
+        termios.tcsetattr(master, termios.TCSANOW, attrs)
+        os.write(master, b"\x03")
+        self.assertEqual(process.wait(timeout=5), 130)
 
     def test_viewer_dash_pages_standard_input(self):
         # "-" with a pipe has no tty at either end, so the viewer is a

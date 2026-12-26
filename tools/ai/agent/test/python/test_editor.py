@@ -49,7 +49,9 @@ class StrictTerminal:
                     continue
                 index += 2
                 end = index
-                while end < len(text) and text[end] in "0123456789;":
+                # "?" marks private-mode sequences like ?1049h (the
+                # alternate screen); subclasses may honor them.
+                while end < len(text) and text[end] in "0123456789;?":
                     end += 1
                 if end >= len(text):
                     self.partial_escape = text[index - 2:]

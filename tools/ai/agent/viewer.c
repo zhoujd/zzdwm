@@ -345,20 +345,24 @@ viewer_usage (FILE *stream)
                    "--version            shows version information\n"
                    "\n"
                    "Keys:\n"
-                   "C-N / C-P / j / k    scroll one line down or up\n"
-                   "arrows               scroll like C-N / C-P\n"
-                   "space / C-F / C-B    scroll one page\n"
-                   "b / PageUp / PageDn  scroll one page\n"
-                   "g / G / Home / End   jump to the first or last line\n"
-                   "q / Esc / C-C / C-D  quit (status 0, or 130 on a signal)\n");
+                   "j / C-N / Enter / Down   scroll one line down\n"
+                   "k / C-P / y / Up         scroll one line up\n"
+                   "Space / f / C-F / PgDn   scroll one page down\n"
+                   "b / C-B / PgUp           scroll one page up\n"
+                   "d / u                    scroll half a page down or up\n"
+                   "g / < / Home             jump to the first line\n"
+                   "G / > / End              jump to the last line\n"
+                   "q / Esc / C-C            quit (status 0, or 130 on C-C)\n");
 }
 
 /* The `ai viewer FILE` entry point: page FILE read-only in the
    terminal with the built-in pager, or hand it to the AI_PAGER command
-   instead when that environment variable is set. Scrolls one line with
-   the arrows, C-N/C-P or j/k, one page with space/C-F/C-B, b, PageUp
-   and PageDown, jumps with g/G, Home and End; q, Esc, C-C or C-D quits
-   (status 0, or 130 on a signal). "-" pages standard input. */
+   instead when that environment variable is set. The keys follow less:
+   one line down with j, Enter, C-N or Down and up with k, y, C-P or
+   Up; one page with Space, f, C-F or PageDown and back with b, C-B or
+   PageUp; half a page with d, C-D or u, C-U; jumps with g or < and G
+   or >, Home and End; q, Esc or C-C quits (status 0, or 130 on C-C).
+   "-" pages standard input. */
 int
 viewer_main (int argc, char **argv)
 {
@@ -368,6 +372,7 @@ viewer_main (int argc, char **argv)
   size_t length;
   ViewPage page;
   int restored = 0;
+  int entered_alternate = 0;
   int status = 0;
   int file_descriptor;
   const char *custom_pager;
@@ -455,8 +460,16 @@ viewer_main (int argc, char **argv)
         restored = 1;
     }
 
-  write_all (STDOUT_FILENO, "\x1b[2J\x1b[H", 7);
+  /* The view draws on the alternate screen buffer, like less: the
+     previous terminal content stays untouched in the primary buffer
+     and comes back when the view leaves, so paging never litters the
+     scrollback. The leave sequence rides the same exit path as the
+     termios restore below. */
+  if (write_all (STDOUT_FILENO, "\x1b[?1049h\x1b[2J\x1b[H", 15) == 0)
+    entered_alternate = 1;
   view_render (&page);
+  long half_page = page.rows_visible > 1
+    ? (long)((page.rows_visible - 1) / 2) : 1;
   while (!viewer_interrupted)
     {
       /* Keys can arrive coalesced (key repeat, paste, one write from
@@ -467,6 +480,7 @@ viewer_main (int argc, char **argv)
       ssize_t index = 0;
       int changed = 0;
       int quit = 0;
+      int quit_status = 0;
 
       if (got < 0)
         {
@@ -481,9 +495,14 @@ viewer_main (int argc, char **argv)
         {
           char key = keys[index];
 
-          if (key == 'q' || key == 'Q' || key == '\x03' || key == '\x04')
+          if (key == 'q' || key == 'Q' || key == '\x03')
             {
+              /* C-C means interrupted, like the signal path: the same
+                 130 the view reports when ISIG turned the byte into
+                 SIGINT before it ever reached this loop. */
               quit = 1;
+              if (key == '\x03')
+                quit_status = 130;
               break;
             }
           if (key == '\x1b')
@@ -522,16 +541,20 @@ viewer_main (int argc, char **argv)
           switch (key)
             {
             case 'j':
+            case '\r':            /* Enter, like less */
+            case '\n':            /* C-J */
             case '\x0e':          /* C-N, like the editor binding */
               view_scroll (&page, 1);
               changed = 1;
               break;
             case 'k':
+            case 'y':             /* like less */
             case '\x10':          /* C-P, like the editor binding */
               view_scroll (&page, -1);
               changed = 1;
               break;
             case ' ':
+            case 'f':             /* like less */
             case '\x06':          /* C-F, like the editor binding */
               view_scroll (&page, (long)(page.rows_visible - 1));
               changed = 1;
@@ -541,11 +564,23 @@ viewer_main (int argc, char **argv)
               view_scroll (&page, -(long)(page.rows_visible - 1));
               changed = 1;
               break;
+            case 'd':             /* half page down, like less */
+            case '\x04':          /* C-D, like less */
+              view_scroll (&page, half_page);
+              changed = 1;
+              break;
+            case 'u':             /* half page up, like less */
+            case '\x15':          /* C-U, like less */
+              view_scroll (&page, -half_page);
+              changed = 1;
+              break;
             case 'g':
+            case '<':             /* like less */
               page.top_row = 0;
               changed = 1;
               break;
             case 'G':
+            case '>':             /* like less */
               view_scroll (&page, (long)page.row_count);
               changed = 1;
               break;
@@ -555,7 +590,10 @@ viewer_main (int argc, char **argv)
           index += 1;
         }
       if (quit)
-        break;
+        {
+          status = quit_status;
+          break;
+        }
       if (changed)
         {
           view_scroll_to_line (&page);
@@ -563,6 +601,8 @@ viewer_main (int argc, char **argv)
         }
     }
 
+  if (entered_alternate)
+    write_all (STDOUT_FILENO, "\x1b[?1049l", 8);
   if (restored)
     tcsetattr (STDIN_FILENO, TCSANOW, &original_terminal);
   if (viewer_interrupted)
