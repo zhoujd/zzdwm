@@ -29,9 +29,11 @@ one; while a pane is maximized, `Tab` swaps the maximization directly to
 the other pane — the equal split never appears between the two — and
 `F5` restores the split from either side. In the split, `Tab` moves the
 `[*]` focus between the two panes. `F6` views the focused pane in a
-pager: the pane's rows are dumped to a temporary file as plain text and
-`less` takes over the terminal until it quits, after which the layout
-repaints.
+pager: the pane's rows are dumped to a temporary file as plain text,
+the binary re-execs itself as `ai viewer` on that file, and the
+built-in viewer takes over the terminal until it quits, after which
+the layout repaints. If the executable path cannot be resolved, the
+dump falls back to `less`.
 
 The status border carries the working wait, the jobs counts, and the
 last landed patch — `Patch (+A -R N file(s))`, joined onto the rest with

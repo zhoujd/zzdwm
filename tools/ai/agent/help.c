@@ -137,7 +137,8 @@ print_cli_help (FILE *stream)
                    "\n"
                    "Subcommands:\n"
                    "tui                     launch the terminal user interface\n"
-                   "editor                  launch the standalone multiline editor\n");
+                   "editor                  launch the standalone multiline editor\n"
+                   "viewer                  page a file read-only\n");
   print_env_help (stream);
 }
 

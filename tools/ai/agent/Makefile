@@ -25,6 +25,7 @@ OBJ := \
 	cli.o \
 	help.o \
 	editor.o \
+	viewer.o \
 	export.o \
 	dispatch.o \
 	request.o \
@@ -51,7 +52,7 @@ OBJ := \
 
 HEADERS = def.h cli.h help.h style.h execpath.h editor.h export.h dispatch.h tool.h toolcall.h \
 	landlock.h config.h util.h json.h jobs.h prompt.h run.h roots.h session.h state.h \
-	skill.h memory.h msg.h steering.h transport.h tasks.h lisp.h
+	skill.h memory.h msg.h steering.h transport.h tasks.h lisp.h viewer.h
 
 # Compiler, linker, and their flags. DEBUG keeps the static link and
 # the hardening flags but swaps -Os for -g -O0 and drops the link-time

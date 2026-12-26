@@ -8,11 +8,13 @@
 extern int ai_main (int argc, char **argv);
 extern int tui_main (int argc, char **argv);
 extern int editor_main (int argc, char **argv);
+extern int viewer_main (int argc, char **argv);
 
 // Forward declarations
 static int run_backend (int argc, char *argv[]);
 static int run_tui (int argc, char *argv[]);
 static int run_editor (int argc, char *argv[]);
+static int run_viewer (int argc, char *argv[]);
 
 int
 main (int argc, char *argv[])
@@ -32,6 +34,10 @@ main (int argc, char *argv[])
     {
       return run_editor (argc, argv);
     }
+  if (strcmp (prog_name, "ai-viewer") == 0)
+    {
+      return run_viewer (argc, argv);
+    }
   // Explicit CLI Subcommand Fallback
   if (argc > 1)
     {
@@ -42,6 +48,10 @@ main (int argc, char *argv[])
       if (strcmp (argv[1], "editor") == 0)
         {
           return run_editor (argc - 1, argv + 1);
+        }
+      if (strcmp (argv[1], "viewer") == 0)
+        {
+          return run_viewer (argc - 1, argv + 1);
         }
     }
   // Notify user of TUI availability; --help lists the subcommands
@@ -68,4 +78,10 @@ int
 run_editor (int argc, char *argv[])
 {
   return editor_main (argc, argv);
+}
+
+int
+run_viewer (int argc, char *argv[])
+{
+  return viewer_main (argc, argv);
 }

@@ -1822,6 +1822,7 @@ dump_pane_to_pager (PaneId pane_id)
 {
   Pane *pane = &panes[pane_id];
   char path[] = "/tmp/ai-tui-pane-XXXXXX";
+  char executable_path[4096];
   chtype row_text[512];
   int width = terminal_width - 2;
   int fd;
@@ -1876,6 +1877,18 @@ dump_pane_to_pager (PaneId pane_id)
           dup2 (tty, 2);
           if (tty > 2)
             close (tty);
+        }
+      /* Prefer the built-in read-only pager in this same binary so
+         F6 works even when `less` is not installed; resolve the
+         sibling `ai` executable the same way the agent backend is
+         launched, and fall back to `less` only if that fails. */
+      const char *self = agent_executable_path (AGENT_EXEC_LINK,
+                                                executable_path,
+                                                sizeof (executable_path));
+      if (self != NULL)
+        {
+          execl (self, "ai", "viewer", path, (char *) NULL);
+          _exit (127);
         }
       execlp ("less", "less", path, (char *) NULL);
       _exit (127);
