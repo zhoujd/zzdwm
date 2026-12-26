@@ -640,20 +640,20 @@ view_run_external_pager (const char *command, const char *path)
    screen so the two can never disagree. */
 static const char *const viewer_keys[] = {
   "Keys:",
-  "j / C-N / Enter / Down   scroll one line down",
-  "k / C-P / y / Up         scroll one line up",
-  "Space / f / C-F / PgDn   scroll one page down",
-  "b / C-B / PgUp           scroll one page up",
-  "d / u                    scroll half a page down or up",
-  "g / < / Home             jump to the first line",
-  "G / > / End              jump to the last line",
-  "q / Esc / C-C            quit (status 0, or 130 on C-C)",
-  "s                        save buffer to a log file",
-  ":                        command prompt (:q, :g, :G, :<number>)",
-  "/                        search forward (n / N for next / prev)",
-  "F                        follow output (C-C to stop following)",
-  "C-L / r                  redraw screen",
-  "h / ?                    show this help",
+  "j / C-N / Enter / Down  scroll one line down",
+  "k / C-P / y / Up        scroll one line up",
+  "Space / f / C-F / PgDn  scroll one page down",
+  "b / C-B / PgUp          scroll one page up",
+  "d / u                   scroll half a page down or up",
+  "g / < / Home            jump to the first line",
+  "G / > / End             jump to the last line",
+  "q / Esc / C-C           quit (status 0, or 130 on C-C)",
+  "s                       save buffer to a log file",
+  ":                       command prompt (:q, :g, :G, :<number>)",
+  "/                       search forward (n / N for next / prev)",
+  "F                       follow output (C-C to stop following)",
+  "C-L / r                 redraw screen",
+  "h / ?                   show this help",
 };
 
 #define VIEWER_KEY_COUNT \
@@ -690,8 +690,8 @@ viewer_usage (FILE *stream)
                    "input instead.\n"
                    "\n"
                    "Options:\n"
-                   "--help               shows this list\n"
-                   "--version            shows version information\n"
+                   "--help                  shows this list\n"
+                   "--version               shows version information\n"
                    "\n");
   for (index = 0; index < VIEWER_KEY_COUNT; index += 1)
     fprintf (stream, "%s\n", viewer_keys[index]);
