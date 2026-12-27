@@ -1480,6 +1480,111 @@ class ToolTests(AgentHarness):
         self.assertIn("Error: invalid pattern", replies[0]["content"])
         self.assertIn("resolves outside the workspace scope", replies[1]["content"])
 
+    def test_grep_context_pins_surrounding_lines(self):
+        # Context rows: one grep reply holds the lines around each match
+        # in path:line:text shape, a -- row separates disjoint groups,
+        # and the status still counts matches only — the point is
+        # pinning exact SEARCH text without a follow-up read_file.
+        far = "\n".join(
+            [f"filler {i}" for i in range(1, 9)]
+            + ["needle one"]
+            + [f"filler {i}" for i in range(10, 18)]
+            + ["needle two"]
+            + [f"filler {i}" for i in range(19, 25)]
+        ) + "\n"
+        near = "\n".join(
+            ["one", "two", "needle a", "three", "needle b", "four", "five"]
+        ) + "\n"
+        edge = "top needle\nsecond\nthird\n"
+        workspace = self.make_workspace(
+            {"src/app.c": far, "src/near.c": near, "src/edge.c": edge}
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response(
+                    "grep", {"pattern": "needle", "path": "src/app.c", "context": 2}
+                ),
+                named_tool_response(
+                    "grep", {"pattern": "needle", "path": "src/near.c", "context": 1}
+                ),
+                named_tool_response(
+                    "grep", {"pattern": "needle", "path": "src/edge.c", "context": 2}
+                ),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint, 3)
+        far_body = replies[0]["content"]
+        # The first group holds the match plus two rows each side.
+        self.assertIn("src/app.c:7:filler 7", far_body)
+        self.assertIn("src/app.c:9:needle one", far_body)
+        self.assertIn("src/app.c:11:filler 11", far_body)
+        self.assertNotIn("src/app.c:12", far_body)
+        # The second group sits past the context span, so a separator
+        # names the gap and the rows resume at its edge.
+        self.assertIn("\n--\n", far_body)
+        self.assertIn("src/app.c:16:filler 16", far_body)
+        self.assertIn("src/app.c:18:needle two", far_body)
+        self.assertIn("src/app.c:20:filler 20", far_body)
+        self.assertNotIn("src/app.c:21", far_body)
+        self.assertIn(
+            "[grep: src/app.c, 2 matching line(s) in 1 of 1 searched file(s)]",
+            far_body,
+        )
+        # Overlapping groups merge into one run: matches a and b are
+        # close enough that their contexts cover the lines between, so
+        # no separator appears.
+        near_body = replies[1]["content"]
+        for row in (
+            "src/near.c:2:two",
+            "src/near.c:3:needle a",
+            "src/near.c:4:three",
+            "src/near.c:5:needle b",
+            "src/near.c:6:four",
+        ):
+            self.assertIn(row, near_body)
+        self.assertNotIn("--", near_body)
+        self.assertIn(
+            "[grep: src/near.c, 2 matching line(s) in 1 of 1 searched file(s)]",
+            near_body,
+        )
+        # A match at the top of the file clips its before-context: the
+        # rows start at line 1 and nothing negative is fabricated.
+        edge_body = replies[2]["content"]
+        self.assertIn("src/edge.c:1:top needle", edge_body)
+        self.assertIn("src/edge.c:2:second", edge_body)
+        self.assertIn("src/edge.c:3:third", edge_body)
+        self.assertNotIn("--", edge_body)
+
+    def test_grep_context_clamps_at_sixteen(self):
+        # The schema promises 0-16 with larger values clamping: a
+        # context of 99 on a lone mid-file match yields exactly sixteen
+        # rows each side, not an error and not the asked span.
+        lines = [f"row {i}" for i in range(1, 61)]
+        lines[29] = "the needle"
+        workspace = self.make_workspace({"big.c": "\n".join(lines) + "\n"})
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response(
+                    "grep", {"pattern": "the needle", "path": "big.c", "context": 99}
+                ),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        body = self.tool_replies(endpoint, 1)[0]["content"]
+        self.assertIn("big.c:14:row 14", body)
+        self.assertNotIn("big.c:13", body)
+        self.assertIn("big.c:30:the needle", body)
+        self.assertIn("big.c:46:row 46", body)
+        self.assertNotIn("big.c:47", body)
+        self.assertIn(
+            "[grep: big.c, 1 matching line(s) in 1 of 1 searched file(s)]", body
+        )
+
     def test_searches_join_the_read_ledger(self):
         # A sweep joins the ledger through the command side door: the
         # entry names the root and the pattern, so a compacted model
@@ -3763,6 +3868,19 @@ class SearchCliTests(AgentHarness):
         self.assertEqual(result.returncode, 2)
         self.assertIn("cannot search", result.stderr)
         result = self.run_search(["grep"])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Usage: ai grep", result.stderr)
+
+    def test_grep_command_context_rows(self):
+        # -C rides the tool's own context: rows around the match, the --
+        # separator between disjoint groups, the shared 16 clamp, and a
+        # negative count a usage error rather than a silent zero.
+        result = self.run_search(["grep", "-C", "1", "needle", "a.c"])
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "a.c:1:needle\na.c:2:plain\n")
+        result = self.run_search(["grep", "-C", "99", "needle", "a.c"])
+        self.assertEqual(result.stdout, "a.c:1:needle\na.c:2:plain\n")
+        result = self.run_search(["grep", "-C", "-1", "needle", "a.c"])
         self.assertEqual(result.returncode, 2)
         self.assertIn("Usage: ai grep", result.stderr)
 

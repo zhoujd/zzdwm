@@ -409,7 +409,8 @@ handle_grep (ToolCall *call, const char *scope_root, char *steer)
 
   snprintf (what, sizeof (what), "%.200s in %.380s", call->pattern, call->path);
   print_labeled_data ("\n[AI greps]: ", what);
-  if (tool_grep (scope_root, call->path, call->pattern, call->glob, call->case_fold, &tool) < 0
+  if (tool_grep (scope_root, call->path, call->pattern, call->glob, call->case_fold, call->context, &tool)
+        < 0
       || tool.failed)
     {
       print_data_line (tool.status, strlen (tool.status));

@@ -146,6 +146,16 @@ toolcall_append_call_arguments (Buffer *buffer, const ToolCall *call)
             }
           if (call->case_fold && buffer_append_string (&inner, ",\"case_fold\":true") < 0)
             return -1;
+          if (call->context > 0)
+            {
+              char optionals[32];
+
+              if (snprintf (optionals, sizeof (optionals), ",\"context\":%d", call->context)
+                  >= (int)sizeof (optionals))
+                return -1;
+              if (buffer_append_string (&inner, optionals) < 0)
+                return -1;
+            }
         }
       if (call->kind == TOOL_FIND_FILES)
         {
@@ -305,10 +315,12 @@ parse_path_arguments (ToolCall *call, cJSON *argument_object)
   return 0;
 }
 
-/* grep carries a pattern plus an optional path, glob, and case fold; a
-   missing path means the workspace itself. An oversized pattern or glob
-   fails the copy and lands as the malformed-arguments reply, like every
-   other over-long field. */
+/* grep carries a pattern plus an optional path, glob, case fold, and
+   context row count; a missing path means the workspace itself. An
+   oversized pattern or glob fails the copy and lands as the
+   malformed-arguments reply, like every other over-long field; a
+   negative or non-number context reads as none, and the engine owns
+   the top clamp. */
 static int
 parse_grep_arguments (ToolCall *call, cJSON *argument_object)
 {
@@ -316,6 +328,7 @@ parse_grep_arguments (ToolCall *call, cJSON *argument_object)
   const cJSON *path = cJSON_GetObjectItemCaseSensitive (argument_object, "path");
   const cJSON *glob = cJSON_GetObjectItemCaseSensitive (argument_object, "glob");
   const cJSON *fold = cJSON_GetObjectItemCaseSensitive (argument_object, "case_fold");
+  const cJSON *context = cJSON_GetObjectItemCaseSensitive (argument_object, "context");
 
   if (copy_json_string (pattern, call->pattern, sizeof (call->pattern)) < 0)
     {
@@ -335,6 +348,11 @@ parse_grep_arguments (ToolCall *call, cJSON *argument_object)
       return -1;
     }
   call->case_fold = cJSON_IsTrue (fold) ? 1 : 0;
+  call->context = 0;
+  if (cJSON_IsNumber (context))
+    call->context = (int)context->valuedouble;
+  if (call->context < 0)
+    call->context = 0;
   cJSON_Delete (argument_object);
   call->valid = call->pattern[0] != 0;
   return 0;

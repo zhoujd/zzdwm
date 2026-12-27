@@ -21,6 +21,60 @@
 #include "find.h"
 #include "grep.h"
 
+/* Context rows: a grep that asks for context holds the unemitted lines
+   between matches so one reply can pin the text around a hit — the
+   model then holds exact SEARCH text without a follow-up read_file.
+   The ring is static like the tool's own output buffer: the walk is
+   single-threaded and grep_file never recurses, so one ring serves
+   every file, reset per file through its locals. A neighbor line
+   longer than MAX_CONTEXT_LINE simply is not context — a match row is
+   never buffered, so only neighbors pay this bound, and a
+   line-limit-sized ring would outweigh the capture it feeds. */
+#define MAX_GREP_CONTEXT 16
+#define MAX_CONTEXT_LINE 4096
+
+typedef struct
+{
+  long number;
+  size_t length;
+  char text[MAX_CONTEXT_LINE];
+} ContextRow;
+
+static ContextRow context_ring[MAX_GREP_CONTEXT];
+
+/* One path:line:text row, with the -- separator first when context
+   mode left unemitted lines between it and the previous row — a gap is
+   either more non-matching lines than the context asked for or a line
+   too long to be one. Returns 1 when the row landed, 0 when snprintf
+   failed and the row is dropped whole, and -1 when the capture window
+   ran out, leaving the truncation flag to the caller. */
+static int
+emit_grep_row (const char *relative, long number, const char *text, size_t length, int context,
+               long *last_emitted, WalkState *state, char *output)
+{
+  size_t room;
+  int used;
+
+  if (context > 0 && *last_emitted > 0 && number > *last_emitted + 1)
+    {
+      room = TOOL_OUTPUT_SIZE - state->captured;
+      used = snprintf (output + state->captured, room + 1, "--\n");
+      if (used < 0 || (size_t)used > room)
+        return -1;
+      state->captured += (size_t)used;
+    }
+  room = TOOL_OUTPUT_SIZE - state->captured;
+  used = snprintf (output + state->captured, room + 1, "%s:%ld:%.*s\n", relative, number, (int)length,
+                   text);
+  if (used < 0)
+    return 0;
+  if ((size_t)used > room)
+    return -1;
+  state->captured += (size_t)used;
+  *last_emitted = number;
+  return 1;
+}
+
 /* Grep one file. getline keeps NUL bytes visible (fgets would hide them
    behind strlen), so a binary file is detected and skipped whole rather
    than matched through its printable stretches; the return is 1 for a
@@ -28,9 +82,13 @@
    unmatched: matching a truncated line could report a false hit or miss
    a real one past the cut. Matching lines print whole or not at all:
    one that would not fit the remaining window ends the capture with the
-   truncation flag set. */
+   truncation flag set. Context (0: none) buffers the last few unemitted
+   lines ahead of each match and owes the same count after it, so a hit
+   arrives with its neighbors already in the reply; context rows count
+   against the capture but never as matches. */
 static int
-grep_file (const char *absolute, const char *relative, regex_t *expression, WalkState *state, char *output)
+grep_file (const char *absolute, const char *relative, regex_t *expression, int context, WalkState *state,
+           char *output)
 {
   FILE *file = fopen (absolute, "r");
   char *line = NULL;
@@ -38,15 +96,17 @@ grep_file (const char *absolute, const char *relative, regex_t *expression, Walk
   ssize_t length;
   long number = 0;
   long before = state->matches;
+  long last_emitted = 0;
+  int ring_count = 0;
+  int ring_next = 0;
+  int after = 0;
+  int stop = 0;
   int binary = 0;
 
   if (file == NULL)
     return 0; /* unreadable entries are skipped, like rg's quiet ones */
   while ((length = getline (&line, &capacity, file)) >= 0)
     {
-      size_t room;
-      int used;
-
       number++;
       if (memchr (line, '\0', (size_t)length) != NULL)
         {
@@ -59,19 +119,66 @@ grep_file (const char *absolute, const char *relative, regex_t *expression, Walk
         continue;
       line[length] = 0;
       if (regexec (expression, line, 0, NULL, 0) != 0)
-        continue;
-      room = TOOL_OUTPUT_SIZE - state->captured;
-      used = snprintf (output + state->captured, room + 1, "%s:%ld:%.*s\n", relative, number, (int)length,
-                       line);
-      if (used < 0)
-        continue;
-      if ((size_t)used > room)
         {
-          state->truncated = 1;
-          break;
+          if (context > 0)
+            {
+              if (after > 0)
+                {
+                  if (emit_grep_row (relative, number, line, (size_t)length, context, &last_emitted,
+                                     state, output) < 0)
+                    {
+                      state->truncated = 1;
+                      break;
+                    }
+                  after--;
+                }
+              else if (length < (ssize_t) MAX_CONTEXT_LINE)
+                {
+                  ContextRow *slot = &context_ring[ring_next];
+
+                  slot->number = number;
+                  slot->length = (size_t)length;
+                  memcpy (slot->text, line, (size_t)length + 1);
+                  ring_next = (ring_next + 1) % context;
+                  if (ring_count < context)
+                    ring_count++;
+                }
+            }
+          continue;
         }
-      state->captured += (size_t)used;
-      state->matches++;
+      {
+        int index;
+        int oldest = ring_count > 0 ? ((ring_next - ring_count) % context + context) % context : 0;
+        int emitted;
+
+        /* Before-context: the held lines precede the match, oldest
+           first, and the ring empties into the reply. */
+        for (index = 0; index < ring_count; index++)
+          {
+            const ContextRow *held = &context_ring[(oldest + index) % context];
+
+            if (emit_grep_row (relative, held->number, held->text, held->length, context, &last_emitted,
+                               state, output) < 0)
+              {
+                state->truncated = 1;
+                stop = 1;
+                break;
+              }
+          }
+        if (stop)
+          break;
+        ring_count = 0;
+        emitted = emit_grep_row (relative, number, line, (size_t)length, context, &last_emitted, state,
+                                 output);
+        if (emitted < 0)
+          {
+            state->truncated = 1;
+            break;
+          }
+        if (emitted > 0)
+          state->matches++;
+        after = context;
+      }
     }
   free (line);
   fclose (file);
@@ -85,7 +192,7 @@ grep_file (const char *absolute, const char *relative, regex_t *expression, Walk
    to each file's path relative to the search root. */
 static void
 walk_grep (const char *absolute, const char *relative, int depth, regex_t *expression, const char *glob,
-           WalkState *state, char *output)
+           int context, WalkState *state, char *output)
 {
   char **names;
   size_t count = 0;
@@ -101,7 +208,7 @@ walk_grep (const char *absolute, const char *relative, int depth, regex_t *expre
       if (S_ISREG (info.st_mode))
         {
           state->searched++;
-          if (grep_file (absolute, relative, expression, state, output) != 0)
+          if (grep_file (absolute, relative, expression, context, state, output) != 0)
             state->binary_files++;
         }
       return;
@@ -155,13 +262,13 @@ walk_grep (const char *absolute, const char *relative, int depth, regex_t *expre
               && ignore_matches (&state->ignore, child_absolute, names[index], S_ISDIR (child_info.st_mode)))
             continue;
           if (S_ISDIR (child_info.st_mode))
-            walk_grep (child_absolute, child_relative, depth + 1, expression, glob, state, output);
+            walk_grep (child_absolute, child_relative, depth + 1, expression, glob, context, state, output);
           else if (S_ISREG (child_info.st_mode))
             {
               if (glob[0] != 0 && fnmatch (glob, child_relative, 0) != 0)
                 continue;
               state->searched++;
-              if (grep_file (child_absolute, child_relative, expression, state, output) != 0)
+              if (grep_file (child_absolute, child_relative, expression, context, state, output) != 0)
                 state->binary_files++;
             }
         }
@@ -405,7 +512,7 @@ external_grep (const char *root, const char *path, const char *pattern, const ch
 
 int
 tool_grep (const char *root, const char *path, const char *pattern, const char *glob, int case_fold,
-           ToolResult *result)
+           int context, ToolResult *result)
 {
   static char output[TOOL_OUTPUT_SIZE + 1];
   char resolved[PATH_MAX];
@@ -415,6 +522,10 @@ tool_grep (const char *root, const char *path, const char *pattern, const char *
   WalkState state;
   int compiled;
 
+  if (context < 0)
+    context = 0;
+  else if (context > MAX_GREP_CONTEXT)
+    context = MAX_GREP_CONTEXT;
   memset (&state, 0, sizeof (state));
   result->body = output;
   result->body_length = 0;
@@ -428,11 +539,15 @@ tool_grep (const char *root, const char *path, const char *pattern, const char *
     }
   /* The external engine pays off on directory sweeps; a lone file
      stays with the in-process reader, and a directory sweep falls back
-     to it on any engine trouble. */
+     to it on any engine trouble. Context rides the built-in walker
+     too: rg's -C stream carries match and context rows in one shape,
+     so the row filter would count neighbors as matches and the status
+     tallies would lie — and a sweep's context rows would spend the
+     capture on files the pattern never hit. */
   {
     struct stat info;
 
-    if (search_engine_external () && stat (resolved, &info) == 0 && S_ISDIR (info.st_mode)
+    if (context == 0 && search_engine_external () && stat (resolved, &info) == 0 && S_ISDIR (info.st_mode)
         && external_grep (resolved, path, pattern, glob, case_fold, output, result) == 0)
       return 0;
   }
@@ -452,7 +567,7 @@ tool_grep (const char *root, const char *path, const char *pattern, const char *
     relative[0] = 0;
   else
     snprintf (relative, sizeof (relative), "%s", path);
-  walk_grep (resolved, relative, 0, &expression, glob, &state, output);
+  walk_grep (resolved, relative, 0, &expression, glob, context, &state, output);
   regfree (&expression);
   result->body_length = state.captured;
   {
@@ -487,10 +602,12 @@ grep_usage (FILE *stream)
            "directory is searched recursively, a single file as itself. Hidden\n"
            "entries and symlinks are skipped, binary files are skipped whole, and\n"
            ".gitignore rules apply inside a git repository; output is capped like\n"
-           "the tool's, with the truncation note on stderr.\n"
+           "the tool's, with the truncation note on stderr. With -C, context rows\n"
+           "ride the same shape and a -- row separates disjoint groups.\n"
            "\n"
            "  -i          match case-insensitively\n"
            "  -g GLOB     only search files whose path matches GLOB\n"
+           "  -C N        show N lines of context around each match (max 16)\n"
            "  -h, --help  show this help\n"
            "\n"
            "With AI_SEARCH_ENGINE=external host rg answers instead, falling back to\n"
@@ -510,6 +627,7 @@ grep_main (int argc, char **argv)
   char entry[PATH_MAX];
   struct stat info;
   int case_fold = 0;
+  int context = 0;
   int index = 1;
 
   while (index < argc && argv[index][0] == '-' && argv[index][1] != 0)
@@ -530,6 +648,23 @@ grep_main (int argc, char **argv)
         }
       else if (strcmp (option, "-g") == 0 && index + 1 < argc)
         glob = argv[++index];
+      else if (strcmp (option, "-C") == 0 && index + 1 < argc)
+        {
+          char *end = NULL;
+          long value = strtol (argv[++index], &end, 10);
+
+          if (end == argv[index] || *end != 0 || value < 0)
+            {
+              grep_usage (stderr);
+              return 2;
+            }
+          /* The top is the engine's own clamp, shared with the tool; the
+             bound here also keeps the cast into an int exact for any
+             long the operator types. */
+          if (value > MAX_GREP_CONTEXT)
+            value = MAX_GREP_CONTEXT;
+          context = (int)value;
+        }
       else
         {
           grep_usage (stderr);
@@ -576,7 +711,7 @@ grep_main (int argc, char **argv)
       snprintf (root, sizeof (root), "%.*s", (int)(split > 1 ? split - 1 : 1), absolute);
       snprintf (entry, sizeof (entry), "%s", absolute + split);
     }
-  if (tool_grep (root, entry, pattern, glob, case_fold, &result) < 0 || result.failed)
+  if (tool_grep (root, entry, pattern, glob, case_fold, context, &result) < 0 || result.failed)
     {
       fprintf (stderr, "ai grep: %s\n", result.status);
       return 2;

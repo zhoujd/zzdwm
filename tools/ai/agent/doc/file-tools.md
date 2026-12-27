@@ -9,8 +9,14 @@ rules, and find_files; [Grep](grep.md) for the content matcher.
 The file tools work directly on paths instead of shell strings.
 `read_file path [offset] [limit]` returns tab-numbered lines from one
 workspace file (the same lines stream to your terminal, so nothing is
-concealed), `list_dir path` returns sorted entries with type and size, and
-both run without approval. `search_replace` edits files
+concealed) — one reply carries up to 64 KiB, well over a thousand lines
+of source, so a target region is one call, not a stack of narrow
+windows, and the status names the exact range returned —
+`list_dir path` returns sorted entries with type and size, and
+both run without approval. `grep` takes a `context` count (0-16)
+that pulls the lines around each match into the same reply
+([Grep](grep.md)), pinning exact SEARCH text without a follow-up
+read_file. `search_replace` edits files
 with whole-line SEARCH/REPLACE hunks: the file path on its own line, then
 `<<<<<<< SEARCH`, the exact existing lines, `=======`, the replacement
 lines, and `>>>>>>> REPLACE`. Each SEARCH block must match exactly one

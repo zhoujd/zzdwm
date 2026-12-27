@@ -36,6 +36,13 @@
   "files.\n"                                                                   \
   "- Use read_file (with offset/limit instead of sed -n or head; check the "   \
   "returned line range for truncation), list_dir, grep, and find_files.\n"     \
+  "- One read_file reply carries up to 64 KiB — well over a thousand lines "   \
+  "of source — so request the whole target region, or the whole file, in "    \
+  "one call instead of stacking narrow limit windows; the status names the "  \
+  "exact range returned.\n"                                                    \
+  "- Call grep with context (0-16) to pull the lines around each match in "   \
+  "the same reply — one call pins exact SEARCH text without a follow-up "     \
+  "read_file.\n"                                                               \
   "- Create new files with write_file in one shot; edit existing files "       \
   "only with search_replace (never overwrite an existing file with "           \
   "write_file).\n"                                                             \

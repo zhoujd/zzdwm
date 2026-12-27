@@ -85,6 +85,8 @@ typedef struct
   long limit;
   int job_id;
   int case_fold;
+  /* grep context rows: 0 none; the engine clamps the top itself. */
+  int context;
   /* find_files type filter: 0 any, 1 regular files, 2 directories. */
   int find_type;
   ToolKind kind;
