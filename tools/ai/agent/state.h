@@ -59,12 +59,17 @@ extern bool full_access;
    compaction fold runs between the turn's rounds and deliberately
    leaves the counter as the turn left it, so a fold's wait keeps the
    segments under their rounds-consumed reading.
-   round_limit mirrors max_tool_rounds and wrapup_limit wrapup_rounds
-   (0: the wrap-up advisory is off, the wrapup pair is then omitted).
-   All written by ai.c before each request, all main-thread only. */
+   round_limit mirrors max_tool_rounds. wrapup_limit holds the wrap-up
+   window's length in requests — the configured AI_WRAPUP_ROUNDS
+   clamped to a quarter of the budget (0: no window, the pair is then
+   omitted) — and window_start is the request number the entered window
+   opened at (0: not entered yet). The patch count the indicators show
+   comes from dispatch_patches_applied, the turn's landed edits. All
+   written by ai.c before each request, all main-thread only. */
 extern int round_current;
 extern int round_limit;
 extern int wrapup_limit;
+extern int window_start;
 
 /* Trust list: the session-scoped set of command first words the human
    answered 't' to at the approval prompt. A command whose first word is

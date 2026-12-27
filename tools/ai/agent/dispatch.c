@@ -37,10 +37,17 @@ static int landlock_enabled = 1;
 static int subagent_depth;
 static int ask_user_enabled = 1;
 
-/* Successful search_replace calls this conversation. The wrap-up
-   notice in ai.c reads it through dispatch_patches_applied, and
-   conversation_reset clears it through dispatch_reset_patches. */
+/* Successful search_replace and write_file calls this turn. The
+   round-budget ladder in ai.c reads it through
+   dispatch_patches_applied, the conversation reset and each turn's
+   start clear it through dispatch_reset_patches, and the working
+   indicators print it as the patch segment. */
 static int patches_applied;
+
+/* The wrap-up window's gate: the ladder in ai.c raises it when the
+   window enters, and the dispatcher then refuses the mutating and
+   shell tools above the handlers — one check, every path. */
+static int wrapup_refusals;
 
 /* ai.c's line-aware steering drain, registered once at setup: queued
    live lines join the dispatch blob through it, with /btw command
@@ -80,6 +87,12 @@ int
 dispatch_patches_applied (void)
 {
   return patches_applied;
+}
+
+void
+dispatch_set_wrapup_window (int active)
+{
+  wrapup_refusals = active;
 }
 
 /* Read the last `capacity` bytes of a job log for job_status; bytes
@@ -1135,6 +1148,37 @@ static const struct
   {TOOL_ASK_USER, handle_ask_user},
 };
 
+/* The wrap-up window refuses the mutating and shell tools at the door:
+   the turn is closing, and a tool that changes the workspace or spawns
+   work would land after the model's last chance to read the result.
+   Read-only tools, and ask_user, still go through their handlers. */
+static int
+wrapup_refuse_call (ToolCall *call)
+{
+  switch (call->kind)
+    {
+    case TOOL_TERMINAL:
+    case TOOL_APPLY_PATCH:
+    case TOOL_WRITE_FILE:
+    case TOOL_START_JOB:
+    case TOOL_TASK:
+      {
+        char message[MAX_NAME + 320];
+
+        snprintf (message, sizeof (message),
+                  "Error: the wrap-up window is active: %s is refused for the rest of this turn. "
+                  "Finish your answer in text; read-only tools still answer.",
+                  call->name);
+        print_formatted ("[wrap-up window] %s refused\n", call->name);
+        if (toolcall_append_result (call, message) < 0)
+          return -1;
+        return 1;
+      }
+    default:
+      return 0;
+    }
+}
+
 int
 dispatch_tool_calls (ToolCall *calls, size_t call_count,
                      const char *workspace_root, const char *current_directory)
@@ -1160,6 +1204,19 @@ dispatch_tool_calls (ToolCall *calls, size_t call_count,
             }
       if (handler != NULL)
         {
+          int refused;
+
+          if (wrapup_refusals)
+            {
+              refused = wrapup_refuse_call (call);
+              if (refused < 0)
+                {
+                  run_task_cancel ();
+                  return -1;
+                }
+              if (refused > 0)
+                continue;
+            }
           if (handler (call, scope_root, steer) < 0)
             {
               /* Quit or fatal error: no spawned subagent may outlive

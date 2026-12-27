@@ -12,6 +12,7 @@ bool full_access; /* Always default to secure mode */
 int round_current;
 int round_limit;
 int wrapup_limit;
+int window_start;
 
 /* The trust list: whole first words, one fixed slot each. Everything
    about it is session-scoped — plain storage, no allocation, no file. */

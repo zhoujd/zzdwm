@@ -26,6 +26,7 @@ static char thinking_effort[8];
 static int streaming_enabled = 1;
 static int subagent_depth;
 static int ask_user_enabled = 1;
+static int tools_suppressed;
 static const char *workspace_root = "";
 static const char *current_directory = "";
 
@@ -54,6 +55,16 @@ void
 request_set_ask_enabled (int enabled)
 {
   ask_user_enabled = enabled;
+}
+
+/* The wrap-up window's final request carries no tools array at all —
+   the model cannot plan another round, so the turn is guaranteed to
+   end in text. The ladder in ai.c raises this for that one request and
+   the next turn's start clears it. */
+void
+request_set_tools_suppressed (int suppressed)
+{
+  tools_suppressed = suppressed;
 }
 
 int
@@ -224,8 +235,13 @@ build_request (char *request, size_t capacity, size_t *length)
     }
   if (msg_append_context (&buffer) < 0)
     return -1;
-  if (buffer_append_string (&buffer, "],\"tools\":[{\"type\":\"function\",\"function\":{"
-                                     "\"name\":\"read_file\",\"description\":"
+  if (buffer_append_string (&buffer, "]") < 0)
+    return -1;
+  /* The tools array, suppressed only for the wrap-up window's final
+     request: a model that cannot see tools cannot plan another round. */
+  if (!tools_suppressed
+      && buffer_append_string (&buffer, ",\"tools\":[{\"type\":\"function\",\"function\":{"
+                                         "\"name\":\"read_file\",\"description\":"
                                      "\"Read one text file inside the workspace and return numbered lines. "
                                      "Cheaper and safer than cat: no shell quoting and no approval needed. "
                                      "Files read this session are pinned in the [read this session] ledger "
@@ -371,8 +387,9 @@ build_request (char *request, size_t capacity, size_t *length)
       < 0)
     return -1;
   /* The shell-touching tools disappear under --no-shell, leaving the
-     read-only analyst set. */
-  if (!cli_no_shell ()
+     read-only analyst set, and the wrap-up window's final request
+     carries no tools array at all. */
+  if (!tools_suppressed && !cli_no_shell ()
       && buffer_append_string (&buffer, ",{\"type\":\"function\",\"function\":{"
                                         "\"name\":\"run_terminal_command\",\"description\":"
                                         "\"Execute one shell command on the user's host and return bounded live "
@@ -419,8 +436,10 @@ build_request (char *request, size_t capacity, size_t *length)
       < 0)
     return -1;
   /* Durable memory stays visible in every run, subagents included: the
-     store is per-workspace, not per-conversation. */
-  if (buffer_append_string (&buffer, ",{\"type\":\"function\",\"function\":{"
+     store is per-workspace, not per-conversation — except the wrap-up
+     window's final request, which carries no tools array at all. */
+  if (!tools_suppressed
+      && buffer_append_string (&buffer, ",{\"type\":\"function\",\"function\":{"
                                         "\"name\":\"memory\",\"description\":"
                                         "\"Save or delete one durable memory fact for this workspace. "
                                         "action save takes name (kebab-case, at most 64 bytes), "
@@ -440,8 +459,9 @@ build_request (char *request, size_t capacity, size_t *length)
                                         "\"required\":[\"action\",\"name\"]}}}")
       < 0)
     return -1;
-  /* Delegation never nests: subagents do not see the task tool. */
-  if (!subagent_depth
+  /* Delegation never nests: subagents do not see the task tool, and the
+     wrap-up window's final request carries no tools array at all. */
+  if (!subagent_depth && !tools_suppressed
       && buffer_append_string (&buffer, ",{\"type\":\"function\",\"function\":{"
                                         "\"name\":\"task\",\"description\":"
                                         "\"Delegate one self-contained subtask to a fresh nested agent with its own "
@@ -459,7 +479,7 @@ build_request (char *request, size_t capacity, size_t *length)
      it (the brief they were delegated is their only question channel),
      and a --no-ask run or an /ask-off session drops it, so the model
      never plans around a channel nobody answers. */
-  if (!subagent_depth && ask_user_enabled && !cli_no_ask ()
+  if (!subagent_depth && !tools_suppressed && ask_user_enabled && !cli_no_ask ()
       && buffer_append_string (&buffer, ",{\"type\":\"function\",\"function\":{"
                                         "\"name\":\"ask_user\",\"description\":"
                                         "\"Ask the human user one specific question mid-run, when "
@@ -488,7 +508,7 @@ build_request (char *request, size_t capacity, size_t *length)
   {
     size_t tool_index;
 
-    for (tool_index = 0; !cli_no_lisp_tools () && tool_index < lisp_tool_count ();
+    for (tool_index = 0; !tools_suppressed && !cli_no_lisp_tools () && tool_index < lisp_tool_count ();
          tool_index++)
       {
         const LispTool *tool = lisp_tool_at (tool_index);
@@ -528,7 +548,7 @@ build_request (char *request, size_t capacity, size_t *length)
           return -1;
       }
   }
-  if (buffer_append_string (&buffer, "],\"tool_choice\":\"auto\"") < 0)
+  if (!tools_suppressed && buffer_append_string (&buffer, "],\"tool_choice\":\"auto\"") < 0)
     return -1;
   if (thinking_effort[0] != 0
       && (buffer_append_string (&buffer, ",\"reasoning_effort\":") < 0

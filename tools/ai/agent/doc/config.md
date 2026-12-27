@@ -16,26 +16,33 @@ built-in defaults. The environment carries the same keys either way:
   `-t` / `--timeout` overrides it for one run (`0` = unlimited).
 * `AI_TOOL_ROUNDS`: maximum consecutive tool/model rounds per user task,
   1--1024. Default: 128.
-* `AI_WRAPUP_ROUNDS`: advisory wrap-up notices to the model, 0--1024.
-  Reasoning models re-think from scratch every round (reasoning is never
-  stored), so a complex task can drift into endless information collection
-  until the round limit cuts the model off mid-stride with no answer at
-  all. Once a turn crosses this many tool rounds the model gets a user
-  message asking it to answer from what it already has, and on the last
-  round before the limit it is warned that this response is final — a
-  tool call there is wasted, because the conversation stops before its
-  result could be read. The wrap-up message names a reading-only stall
-  when no `search_replace` has landed yet — endless collecting is the exact
-  drift this guard exists for. Default: 16; `0` disables both notices.
+* `AI_WRAPUP_ROUNDS`: the wrap-up window's length in requests, 0--1024,
+  clamped to a quarter of `AI_TOOL_ROUNDS` so the window never swallows
+  more than the budget's tail. Reasoning models re-think from scratch
+  every round (reasoning is never stored), so a complex task can drift
+  into endless information collection until the round limit cuts the
+  model off mid-stride with no answer at all. A turn with zero edits
+  landed now escalates on its own: an advisory stall nudge at an eighth
+  of the budget asks the model to start landing edits, and at a quarter
+  the wrap-up window starts early — for the rest of the turn, editing
+  and shell tools are refused (read-only tools, `ask_user`, lisp, and
+  memory still answer) and the window's final request carries no tools
+  at all, so the turn ends in text. A turn that has landed edits hears
+  nothing until the budget's own window — the last wrap-up requests,
+  same rules. Set to `0` the whole ladder is off and the plain endgame
+  remains: a final-round warning on the last request before the limit,
+  then the hard stop. Default: 16.
 
   Both limits surface live in the working indicators — the plain-terminal
   heartbeat and the TUI's working border — as
-  `AI is working (12s, round 3/128, wrapup 3/16)`: the response in flight,
-  1-based within its turn, against the round limit and against the wrap-up
-  advisory (capped at `16/16` once past it; the wrapup pair is omitted when
-  the advisory is off). A compaction fold runs between the turn's rounds
-  and keeps the segments — the counter reads the rounds consumed so far,
-  holding there until the turn's next request advances it.
+  `AI is working (12s, round 3/128, wrapup 3/16, patch 2)`: the response
+  in flight, 1-based within its turn, against the round limit; the
+  wrap-up pair counts the window once it opens (0 until then, capped at
+  the clamped length, and omitted when the window is off); the patch
+  count is the turn's landed edits — `search_replace` and `write_file`
+  alike. A compaction fold runs between the turn's rounds and keeps the
+  segments — the counter reads the rounds consumed so far, holding
+  there until the turn's next request advances it.
 * `AI_THINKING`: `reasoning_effort` sent with every request — `off`, `low`,
   `high`, or `max` — to bound how deeply the model thinks. `off` sends
   `reasoning_effort: none`, asking the model not to think at all, and an

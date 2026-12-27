@@ -3399,6 +3399,23 @@ class ToolTests(AgentHarness):
         self.assertEqual(process.returncode, 2)
         self.assertIn("AI_TOOL_ROUNDS is invalid", process.stdout + process.stderr)
 
+    def test_tool_round_limit_zero_is_rejected_up_front(self):
+        # The ladder's arithmetic never sees a zero budget: rounds are
+        # strictly positive, so 0 fails validation before any request.
+        process = subprocess.run(
+            [EXECUTABLE, "-e", "diagnose"],
+            input="",
+            text=True,
+            capture_output=True,
+            env={
+                "AI_API_URL": "http://127.0.0.1:1/v1",
+                "AI_TOOL_ROUNDS": "0",
+            },
+            timeout=5,
+        )
+        self.assertEqual(process.returncode, 2)
+        self.assertIn("AI_TOOL_ROUNDS is invalid", process.stdout + process.stderr)
+
     def test_tool_round_limit_accepts_long_tasks(self):
         result, _ = self.run_agent(
             [text_response("done")],
@@ -3407,9 +3424,11 @@ class ToolTests(AgentHarness):
         )
         self.assertIn("tool rounds: 512", result.stdout)
 
-    def test_wrapup_notice_standard_text_once_a_patch_landed(self):
+    def test_landed_patch_hears_nothing_until_the_window(self):
         # A landed patch proves the session is not stalled in reading, so
-        # the soft notice stays the generic budget warning.
+        # the ladder stays silent until the budget's own window — no
+        # nudge, no stall clause, just the closing rules at the tail —
+        # and the working indicators count the landed edit from then on.
         workspace = self.make_workspace({"app.txt": "old\n"})
         patch = (
             "app.txt\n"
@@ -3424,7 +3443,7 @@ class ToolTests(AgentHarness):
                 named_tool_response("search_replace", {"patch": patch}),
                 named_tool_response("list_dir", {"path": "."}),
                 named_tool_response("list_dir", {"path": "."}),
-                named_tool_response("list_dir", {"path": "."}),
+                text_response("done"),
             ],
             full_access=True,
             exec_prompt="diagnose",
@@ -3432,12 +3451,16 @@ class ToolTests(AgentHarness):
             extra_env={"AI_WRAPUP_ROUNDS": "2"},
             workspace=workspace,
         )
-        self.assertIn("[wrap-up notice sent after 2 tool rounds]", result.stdout)
-        self.assertNotIn("(no patch applied yet)", result.stdout)
-        messages = endpoint.requests[2]["messages"]
-        users = [message for message in messages if message["role"] == "user"]
-        self.assertIn("you have already used 2 tool rounds", users[-1]["content"])
-        self.assertNotIn("You have not applied a patch yet", users[-1]["content"])
+        self.assertNotIn("[stall nudge", result.stdout)
+        self.assertNotIn("zero edits landed", result.stdout)
+        self.assertIn("[wrap-up window entered: 1 requests left]", result.stdout)
+        # One-shot mode prints no working indicators, so the patch count
+        # shows in the transcript the window notice interrupts: the patch
+        # landed, then two read-only rounds, then the closing window.
+        self.assertIn("[patch applied: 1 hunk", result.stdout)
+        users = [m for m in endpoint.requests[3]["messages"] if m["role"] == "user"]
+        self.assertIn("the wrap-up window starts now", users[-1]["content"])
+        self.assertNotIn("tools", endpoint.requests[3])
 
     def test_global_skill_loads_and_injects(self):
         home = tempfile.mkdtemp()

@@ -65,6 +65,10 @@ executed commit's message subject rides along when the command carried `-m`.
 The tree state comes from one read-only `git status --porcelain` in the
 workspace root at exit, and a workspace that is not a repository prints the
 counts with no tree verdict. `--no-vcs` runs report the zero tally for the
-same reason. A run stopped at the tool-round budget prints the same line after
-the stop notice, and interactive runs print it at the final idle prompt before
-exit (see [Sessions](sessions.md)).
+same reason. A run stopped by the round budget prints the same line after
+the stop notice — the wrap-up window can end a stalled run well before the
+budget (the notice says the window closed with zero edits landed), while a
+run that lands its edits runs to the budget's own window, whose final
+request carries no tools so the answer arrives as text (see
+[Configuration](config.md) for the ladder) — and interactive runs print it
+at the final idle prompt before exit (see [Sessions](sessions.md)).

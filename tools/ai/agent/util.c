@@ -9,6 +9,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include "dispatch.h"
 #include "state.h"
 #include "style.h"
 #include "util.h"
@@ -593,22 +594,35 @@ output_drain_deferred (void (*erase) (void), void (*show) (const char *))
     }
 }
 
-/* The round/wrap-up segment the working indicators share: ", round
-   3/128, wrapup 3/16" when a model round is in flight, "" otherwise (the
-   compaction fold's side request), and no wrapup pair when the advisory
-   is off. The wrapup numerator caps at its limit so a run past the
-   advisory reads 16/16 — in the wrap-up zone — rather than 17/16. */
+/* The round/wrap-up/patch segment the working indicators share: ",
+   round 3/128, wrapup 0/16, patch 1" when a model round is in flight,
+   "" otherwise (the compaction fold's side request), and no wrapup
+   pair when the window is off. The wrapup numerator counts requests
+   since the window opened and rebases through it — 1/16 on the
+   window's first request — clamped at the length, and 0 before entry
+   (the window is reserved, not running). The patch count is the turn's
+   landed edits, so a zero-patch stall reads patch 0 while it happens. */
 void
 round_progress_text (char *buffer, size_t capacity)
 {
+  int patches = dispatch_patches_applied ();
+
   buffer[0] = 0;
   if (round_current <= 0)
     return;
   if (wrapup_limit > 0)
-    snprintf (buffer, capacity, ", round %d/%d, wrapup %d/%d", round_current, round_limit,
-              round_current < wrapup_limit ? round_current : wrapup_limit, wrapup_limit);
+    {
+      int window_round = window_start > 0 ? round_current - window_start + 1 : 0;
+
+      if (window_round < 0)
+        window_round = 0;
+      if (window_round > wrapup_limit)
+        window_round = wrapup_limit;
+      snprintf (buffer, capacity, ", round %d/%d, wrapup %d/%d, patch %d", round_current, round_limit,
+                window_round, wrapup_limit, patches);
+    }
   else
-    snprintf (buffer, capacity, ", round %d/%d", round_current, round_limit);
+    snprintf (buffer, capacity, ", round %d/%d, patch %d", round_current, round_limit, patches);
 }
 
 void
