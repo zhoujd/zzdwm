@@ -23,6 +23,8 @@
   "- When target files are unknown, call grep, find_files, or list_dir on "    \
   "turn one; they run in-process with no approval and no host binaries, so "   \
   "prefer them over rg, fd, grep, and find in the terminal.\n"                 \
+  "- To search text inside specific file types, call grep with 'pattern' and " \
+  "'glob' directly instead of piping find/find_files into grep.\n"             \
   "- Do not over-read unrelated files or stall in analysis.\n"                 \
   "- Split large tasks into independent sub-tasks or small incremental "       \
   "patches: after each, run a fast syntax check on the touched file "          \
