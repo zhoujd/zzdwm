@@ -36,6 +36,13 @@ int session_bind (void);
    cannot be built; the reason is already on stderr. */
 const char *session_store (void);
 
+/* Create the ~/.ai, ~/.ai/projects, and slug-directory chain, each
+   0700, adding only what is missing. Callers that write into the store
+   without a bound session target — the task tool's transcript
+   reservation — call this first so the chain exists whatever parent
+   transcript the run resumed from. */
+void session_ensure_store (void);
+
 /* Whether -S named a session. A named --continue that finds nothing
    still starts recording at the named target; an unnamed one stays
    ephemeral. */

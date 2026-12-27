@@ -434,9 +434,11 @@ session_replay_end (void)
 /* Create the store chain for a bound store target: ~/.ai,
    ~/.ai/projects, and the workspace's slug directory, each 0700 —
    transcripts are private per-user state. Levels that already exist
-   keep their permissions; mkdir only adds what is missing. */
-static void
-ensure_store_directories (void)
+   keep their permissions; mkdir only adds what is missing. The task
+   tool's transcript reservation calls this too, so a delegation under
+   a --resume target outside the store still finds the chain in place. */
+void
+session_ensure_store (void)
 {
   const char *store = session_store ();
   const char *home = getenv ("HOME");
@@ -475,7 +477,7 @@ session_open (const char *mode)
   if (session_subagent && session_path_is_store)
     return;
   if (session_path_is_store)
-    ensure_store_directories ();
+    session_ensure_store ();
   if (mode[0] == 'a')
     {
       /* A kill can leave a half-written final line; appending straight

@@ -98,8 +98,8 @@ parse_session_flag (int argc, char **argv, int *index)
 /* --list and --prune are pre-flight verbs: they report on or clean up
    saved transcripts and exit before any conversation starts. The verb
    state is parse-time only; ai_main reads it through cli_session_verb
-   after the workspace is entered, because .ai is scanned relative to
-   the workspace root. */
+   after the workspace is entered, because the store is scoped to that
+   workspace. */
 static int session_verb; /* 0 none, 1 --list, 2 --prune */
 static long session_prune_days;
 

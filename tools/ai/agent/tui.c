@@ -181,7 +181,7 @@ static int load_count;
 static int semantic_colors;
 /* --list/--prune, terminal verbs like --clean: parsed here to reject
    the same combinations the backend rejects, then run against the
-   workspace .ai before any screen or backend exists. */
+   workspace's session store before any screen or backend exists. */
 static int session_verb; /* 0 none, 1 --list, 2 --prune */
 static long prune_days;
 

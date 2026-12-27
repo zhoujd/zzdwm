@@ -12,8 +12,14 @@ parent's window keeps only the answer. On a terminal the child's own approval
 prompts reach the human through `/dev/tty` (output interleaves on screen);
 under the TUI no safe routing exists, so an allowed task runs the child with
 `--no-shell` unless full access was granted with `f`. Depth is limited to one
-level — subagents get no `task` or `ask_user` tool — and the child writes no
-transcript: the tool result in the parent's session is the record. A
+level — subagents get no `task` or `ask_user` tool. When the parent run is
+recording a session, the parent reserves a transcript for the child in the
+workspace's store — `~/.ai/projects/<slug>/tasks/<stem>.t<N>.jsonl`, beside
+the parent's own transcript — and hands it over as the child's `--resume`
+target, so a delegation's full run stays findable later; the bounded tool
+result carries the path as a pointer. Without a session the child writes no
+transcript, and the tool result in the parent's session is the record. Either
+way the workspace itself is never written to. A
 delegation obeys the command timeout like a foreground command, but a timeout
 or crash is reported in the tool result rather than failing the parent
 session.

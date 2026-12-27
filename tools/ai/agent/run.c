@@ -312,20 +312,26 @@ self_executable (void)
 }
 
 /* Reserve the transcript a fresh delegation writes when a session is
-   active: .ai/tasks/<stem>.t<n>.jsonl under the workspace, <stem> from
-   the session file's name and <n> the first index not already taken.
-   The exclusive create is the reservation itself — concurrent children
-   of one fan-out can never claim the same file — and the empty file is
-   what the child resumes, appending one flushed record per line like
-   any session. scan_sessions only ever sees top-level regular files,
-   so these never surface as --continue or --list targets. Without a
-   session, or when the directory or file cannot be made, the
-   delegation runs unlogged exactly as before and .ai is still never
-   created. The path stays relative because the child's -C lands it on
-   the same root the parent reserved the file in. */
+   active: <store>/tasks/<stem>.t<n>.jsonl in the workspace's
+   ~/.ai/projects store, <stem> from the session file's name and <n>
+   the first index not already taken. The exclusive create is the
+   reservation itself — concurrent children of one fan-out can never
+   claim the same file — and the empty file is what the child resumes,
+   appending one flushed record per line like any session.
+   scan_sessions only ever sees top-level regular files, so these never
+   surface as --continue or --list targets. Without a session, or when
+   the store, its tasks directory, or the file cannot be made, the
+   delegation runs unlogged exactly as before — and the workspace
+   itself is never written to, which is the point of keeping delegated
+   transcripts under ~/.ai with every other record the run keeps. The
+   path is absolute and stays under MAX_PATH, because the child
+   receives it as a --resume argument and a longer one would be a usage
+   error there; a path that cannot fit means the delegation runs
+   unlogged rather than broken. */
 static void
 reserve_task_transcript (char *path, size_t capacity)
 {
+  const char *store = session_store ();
   const char *target = session_target ();
   const char *slash;
   const char *base;
@@ -334,6 +340,8 @@ reserve_task_transcript (char *path, size_t capacity)
   int attempt;
 
   path[0] = 0;
+  if (store == NULL)
+    return;
   slash = strrchr (target, '/');
   base = slash != NULL ? slash + 1 : target;
   stem_length = strlen (base);
@@ -343,15 +351,31 @@ reserve_task_transcript (char *path, size_t capacity)
     return;
   memcpy (stem, base, stem_length);
   stem[stem_length] = 0;
-  if (mkdir (".ai", 0777) < 0 && errno != EEXIST)
-    return;
-  if (mkdir (".ai/tasks", 0777) < 0 && errno != EEXIST)
-    return;
+  session_ensure_store ();
+  /* The tasks tree carries the store's 0700 privacy: transcripts are
+     per-user state, and a level that already exists keeps its
+     permissions. */
+  {
+    char tasks[MAX_PATH];
+    int length = snprintf (tasks, sizeof (tasks), "%s/tasks", store);
+
+    if (length < 0 || (size_t) length >= sizeof (tasks))
+      return;
+    if (mkdir (tasks, 0700) < 0 && errno != EEXIST)
+      return;
+  }
   for (attempt = 0; attempt < 1024; attempt++)
     {
       int fd;
+      int written = snprintf (path, capacity, "%s/tasks/%s.t%d.jsonl", store, stem, attempt);
 
-      snprintf (path, capacity, ".ai/tasks/%s.t%d.jsonl", stem, attempt);
+      /* capacity bounds the slot buffer; MAX_PATH bounds what the
+         child's --resume parser accepts. */
+      if (written < 0 || (size_t) written >= capacity || written >= MAX_PATH)
+        {
+          path[0] = 0;
+          return;
+        }
       fd = open (path, O_WRONLY | O_CREAT | O_EXCL, 0666);
       if (fd >= 0)
         {
@@ -397,8 +421,9 @@ spawn_task_child (int pipe_fds[2], const char *self, const char *prompt, const c
     arguments[count++] = (char *) "--no-vcs";
   /* The reserved transcript, handed to the child as an explicit
      --resume target: the child appends its own conversation there, one
-     record per line. parse_resume_flag accepts it because the child
-     carries no session name of its own. */
+     record per line. The path is absolute in the store, so it holds
+     whatever directory the child starts in, and parse_resume_flag
+     accepts it because the child carries no session name of its own. */
   if (transcript != NULL)
     {
       arguments[count++] = (char *) "--resume";
@@ -428,7 +453,8 @@ spawn_task_child (int pipe_fds[2], const char *self, const char *prompt, const c
 /* Subagent delegation: fork and re-exec this binary with the task prompt as
    a one-shot run. The child gets an empty context and the inherited AI_*
    environment plus AI_SUBAGENT=1 (no task tool, and no transcript of its
-   own unless the parent reserved one under .ai/tasks). Its stdout
+   own unless the parent reserved one in the store's tasks directory).
+   Its stdout
    is captured tail-bounded like command output and also streamed live, so
    the human watches the run and — in terminal mode — sees the child's own
    approval prompts, which it reads from /dev/tty. Under the TUI no safe

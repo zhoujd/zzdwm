@@ -370,7 +370,7 @@ class SessionTests(AgentHarness):
             )
             self.assertEqual(len(endpoint.requests), 4)
             self.assertIn("parent wrapped up", result.stdout)
-            transcript = os.path.join(workspace, ".ai", "tasks", "work.t0.jsonl")
+            transcript = os.path.join(self.session_store(workspace), "tasks", "work.t0.jsonl")
             self.assertTrue(os.path.isfile(transcript), "child transcript missing")
             with open(transcript, encoding="utf-8") as handle:
                 child_body = handle.read()
@@ -381,7 +381,7 @@ class SessionTests(AgentHarness):
             with open(parent, encoding="utf-8") as handle:
                 parent_body = handle.read()
             self.assertIn("exit status 0", parent_body)
-            self.assertIn(".ai/tasks/work.t0.jsonl", parent_body)
+            self.assertIn(f"{self.session_store(workspace)}/tasks/work.t0.jsonl", parent_body)
             self.assertIn("parent wrapped up", parent_body)
 
     def test_second_task_call_writes_next_transcript(self):
@@ -404,7 +404,7 @@ class SessionTests(AgentHarness):
             )
             self.assertEqual(len(endpoint.requests), 7)
             self.assertIn("both delegated", result.stdout)
-            tasks_dir = os.path.join(workspace, ".ai", "tasks")
+            tasks_dir = os.path.join(self.session_store(workspace), "tasks")
             entries = sorted(os.listdir(tasks_dir))
             self.assertEqual(entries, ["work.t0.jsonl", "work.t1.jsonl"])
             for name, marker in (
@@ -430,7 +430,10 @@ class SessionTests(AgentHarness):
             )
             self.assertEqual(len(endpoint.requests), 4)
             self.assertIn("parent done", result.stdout)
+            # No session means no reservation anywhere: neither the
+            # workspace nor the store's tasks directory appears.
             self.assertFalse(os.path.exists(os.path.join(workspace, ".ai")))
+            self.assertFalse(os.path.exists(os.path.join(self.session_store(workspace), "tasks")))
 
     def test_continue_after_delegation_resumes_parent_not_child(self):
         with tempfile.TemporaryDirectory() as workspace:
@@ -461,7 +464,8 @@ class SessionTests(AgentHarness):
             # The replayed conversation is the parent's: it carries the
             # delegation tool result, not the child's private turns.
             self.assertIn(
-                ".ai/tasks/work.t0.jsonl", json.dumps(endpoint.requests[0])
+                f"{self.session_store(workspace)}/tasks/work.t0.jsonl",
+                json.dumps(endpoint.requests[0]),
             )
 
     def test_session_file_records_transcript(self):
