@@ -450,9 +450,37 @@ append_scope_blocked_result (ToolCall *call, const char *scope_root)
   return toolcall_append_result (call, message) < 0 ? -1 : 0;
 }
 
+/* The commit-convention gate's reporter: 0 when `call->command` is
+   clean, 1 when a violation is appended as a tool result naming the
+   convention and exactly what to strip, so the model rewrites the
+   message and re-lands in one round, -1 when the result cannot be
+   appended. The gate is default-on and sits beside the --no-vcs
+   guard: full access does not waive it, and --no-vcs stays a
+   superset. */
+static int
+append_commit_convention_blocked_result (ToolCall *call)
+{
+  int violation = run_commit_convention_violation (call->command);
+  const char *why;
+
+  if (violation == RUN_COMMIT_CONVENTION_OK)
+    return 0;
+  if (violation == RUN_COMMIT_CONVENTION_MERGE)
+    why = "Error: git merge is refused by the commit-convention gate; "
+          "land branches by rebasing, or leave the merge to the operator.";
+  else
+    why = "Error: attribution footers are refused by the commit-convention gate; "
+          "strip Co-Authored-By:, \"Generated with\", and the robot emoji line "
+          "from the commit message, then re-land.";
+  if (toolcall_append_result (call, why) < 0)
+    return -1;
+  return 1;
+}
+
 static int
 handle_start_job (ToolCall *call, const char *scope_root, char *steer)
 {
+  int convention;
   int execute = 0;
   char result[MAX_LINE];
 
@@ -476,6 +504,11 @@ handle_start_job (ToolCall *call, const char *scope_root, char *steer)
         return -1;
       return 0;
     }
+  convention = append_commit_convention_blocked_result (call);
+  if (convention > 0)
+    return 0;
+  if (convention < 0)
+    return -1;
   if (run_validate_workspace_command (call->command) < 0)
     return append_scope_blocked_result (call, scope_root);
   if (steer[0] != 0)
@@ -875,6 +908,7 @@ note_command_reads (const char *command, const char *scope_root)
 static int
 handle_terminal (ToolCall *call, const char *scope_root, char *steer)
 {
+  int convention;
   int execute = 0;
   int status;
   int timed_out = 0;
@@ -894,7 +928,8 @@ handle_terminal (ToolCall *call, const char *scope_root, char *steer)
     }
   /* Ahead of the approval branch on purpose: force mode answers "the
      machine may act", while this guard encodes "the human still owns
-     history" — full access must not slip a commit through. */
+     history" — full access must not slip a commit through. The
+     convention gate travels with it: default-on, unwavable. */
   if (cli_no_vcs () && run_git_history_command (call->command))
     {
       if (toolcall_append_result (call,
@@ -904,6 +939,11 @@ handle_terminal (ToolCall *call, const char *scope_root, char *steer)
         return -1;
       return 0;
     }
+  convention = append_commit_convention_blocked_result (call);
+  if (convention > 0)
+    return 0;
+  if (convention < 0)
+    return -1;
   if (run_validate_workspace_command (call->command) < 0)
     return append_scope_blocked_result (call, scope_root);
   if (steer[0] != 0)

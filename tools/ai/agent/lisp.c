@@ -585,6 +585,26 @@ host_run (int argc, const char *const *argv, char *result, size_t result_size)
       print_formatted ("error: ai-run: git commit, git tag, and git push are disabled by --no-vcs\n");
       return 0;
     }
+  /* Same commit-convention gate as the terminal and job tools: it is
+     default-on, so it rides ahead of the approval branch and full
+     access does not waive it. */
+  {
+    int violation = run_commit_convention_violation (argv[0]);
+
+    if (violation == RUN_COMMIT_CONVENTION_MERGE)
+      {
+        print_formatted ("error: ai-run: git merge is refused by the commit-convention gate; "
+                         "land branches by rebasing, or leave the merge to the operator\n");
+        return 0;
+      }
+    if (violation == RUN_COMMIT_CONVENTION_ATTRIBUTION)
+      {
+        print_formatted ("error: ai-run: attribution footers are refused by the commit-convention gate; "
+                         "strip Co-Authored-By:, \"Generated with\", and the robot emoji line "
+                         "from the commit message\n");
+        return 0;
+      }
+  }
 
   memset (&call, 0, sizeof (call));
   snprintf (call.id, sizeof (call.id), "lisp");

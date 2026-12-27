@@ -185,6 +185,60 @@ class LispPluginTests(unittest.TestCase):
         self.assertNotIn("[command completed]", result.stdout)
         self.assertEqual(len(endpoint.requests), 0)
 
+    def test_lisp_run_commit_gate_refuses_merge_before_approval(self):
+        # Same interception point as --no-vcs: the ai-run gate sits
+        # ahead of the approval branch, so a merge is refused with the
+        # rebase hint and no command prompt ever appears.
+        workspace = self.make_workspace({
+            ".agents/lisp/merge.l": (
+                "(defun merge-me ()\n"
+                '  (ai-run "git merge origin/master"))\n'
+                "\n"
+                '(ai-define-command "merge-me" "merge the branch"\n'
+                " #'merge-me)\n"
+            ),
+        })
+        result, endpoint = self.run_agent(
+            [],
+            "/merge-me\n\n/exit\n\n",
+            cwd=workspace,
+        )
+        self.assertIn(
+            "error: ai-run: git merge is refused by the commit-convention gate",
+            result.stdout,
+        )
+        self.assertIn("land branches by rebasing", result.stdout)
+        self.assertNotIn("[plugin requests command]", result.stdout)
+        self.assertNotIn("[command completed]", result.stdout)
+        self.assertEqual(len(endpoint.requests), 0)
+
+    def test_lisp_run_commit_gate_refuses_attribution_before_approval(self):
+        # The ai-run gate also covers attribution footers: a commit
+        # carrying a trailer is refused before the approval branch, with
+        # no command prompt and no model round-trip.
+        workspace = self.make_workspace({
+            ".agents/lisp/commit.l": (
+                "(defun commit-me ()\n"
+                '  (ai-run "git commit -m \'Ship it. Co-Authored-By: Claude\'"))\n'
+                "\n"
+                '(ai-define-command "commit-me" "commit the work"\n'
+                " #'commit-me)\n"
+            ),
+        })
+        result, endpoint = self.run_agent(
+            [],
+            "/commit-me\n\n/exit\n\n",
+            cwd=workspace,
+        )
+        self.assertIn(
+            "error: ai-run: attribution footers are refused by the commit-convention gate",
+            result.stdout,
+        )
+        self.assertIn("Co-Authored-By:", result.stdout)
+        self.assertNotIn("[plugin requests command]", result.stdout)
+        self.assertNotIn("[command completed]", result.stdout)
+        self.assertEqual(len(endpoint.requests), 0)
+
     def test_lisp_plugin_complete_prints_model_answer(self):
         workspace = self.make_workspace({
             ".agents/lisp/ask.l": (

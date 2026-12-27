@@ -24,6 +24,16 @@ also `ai tui --quiet`, whose banner line confirms the fold is on. The
 marker's `/quiet` pointer is advice for an interactive reader; a one-shot
 `-e` run has no prompt to type it at, so its markers carry just the bytes
 and exit state.
+No approval mode waives the commit-convention gate. Alongside the
+`--no-vcs` block, every AI-run command, job, and `ai-run` call is checked
+before execution: `git merge` is refused — chained commands included, with
+rebase as the way to land branches — and a commit whose inline `-m`
+message carries an attribution footer (`Co-Authored-By:`, a "Generated
+with" line, or a robot-emoji line) is refused with a hint naming what to
+strip. The gate is default-on and unwavable, even under `--full-access`;
+it scans the command string only, so a `-F <file>` message file is out of
+its sight and stays the operator's check. `--no-vcs` remains the broader
+switch: it additionally blocks plain commits, tags, and pushes.
 `/force` toggles full access while the agent is running; the startup mode
 remains the safer approval-based default. `/ask` toggles the model's
 `ask_user` channel mid-run, unless `--no-ask` locked it off for the whole

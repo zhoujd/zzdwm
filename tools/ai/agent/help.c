@@ -35,7 +35,9 @@ static const HelpOption help_options[] = {
     HELP_GROUP_WORKSPACE, HELP_CLI | HELP_TUI },
   { "--no-shell", "File tools and task_state only; no terminal or job tools",
     HELP_GROUP_WORKSPACE, HELP_CLI },
-  { "--no-vcs", "Block git commit, git tag, and git push",
+  { "--no-vcs", "Block git commit, git tag, and git push (the commit-convention"
+    " gate - no git merge, no attribution footers - is default-on and stays"
+    " on with or without this flag)",
     HELP_GROUP_WORKSPACE, HELP_CLI },
   { "--no-lisp-tools", "Strip plugin-defined tools from the model's tool list",
     HELP_GROUP_WORKSPACE, HELP_CLI },

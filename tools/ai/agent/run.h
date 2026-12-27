@@ -73,6 +73,21 @@ int run_validate_workspace_command (const char *command);
    command). Pure matcher: the callers own the refusal text. */
 int run_git_history_command (const char *command);
 
+/* The commit-convention gate's verdicts. The gate is default-on and
+   full access does not waive it; --no-vcs stays a superset. */
+#define RUN_COMMIT_CONVENTION_OK           0
+#define RUN_COMMIT_CONVENTION_MERGE        1
+#define RUN_COMMIT_CONVENTION_ATTRIBUTION  2
+
+/* The commit-convention gate's matcher: RUN_COMMIT_CONVENTION_OK when
+   `command` obeys the repo's landing conventions,
+   RUN_COMMIT_CONVENTION_MERGE when a git token is followed by merge,
+   and RUN_COMMIT_CONVENTION_ATTRIBUTION when a git commit in the
+   command would carry an attribution footer (Co-Authored-By:,
+   "Generated with", a robot emoji line). Pure matcher: the callers
+   own the refusal text. */
+int run_commit_convention_violation (const char *command);
+
 /* The intervention decisions. Each prompts until it has a usable answer:
    on success *run says whether the action proceeds and `steer` holds any
    supplied steering text; -1 means the human chose quit. An 'f'orce

@@ -437,6 +437,88 @@ class ToolTests(AgentHarness):
         self.assertIn("[shell command completed]", result.stdout)
         self.assertNotIn("--no-vcs", result.stdout)
 
+    def test_commit_gate_blocks_attribution_footer(self):
+        # Default-on beside --no-vcs: even a full-access run refuses the
+        # footer and names exactly what to strip, so the model rewrites
+        # the message and re-lands in one round.
+        result, endpoint = self.run_agent(
+            [
+                tool_response(
+                    'git commit -m "add the feature\n'
+                    '\nCo-Authored-By: bot <bot@example.com>"'
+                ),
+                text_response("rewrote the message and committed"),
+            ],
+            exec_prompt="commit the feature",
+            full_access=True,
+            timeout=30,
+        )
+        reply = self.tool_replies(endpoint, 1)[-1]["content"]
+        self.assertIn(
+            "attribution footers are refused by the commit-convention gate",
+            reply,
+        )
+        self.assertIn("strip Co-Authored-By:", reply)
+        self.assertNotIn("[command completed]", result.stdout)
+        self.assertIn("rewrote the message and committed", result.stdout)
+
+    def test_commit_gate_allows_clean_commit(self):
+        # A plain commit with no footer is not the gate's business: it
+        # runs to its own exit status (128 in a non-repo), like the
+        # read-only git commands under --no-vcs.
+        result, endpoint = self.run_agent(
+            [
+                tool_response('git commit -m "add the feature"'),
+                text_response("done"),
+            ],
+            exec_prompt="commit the feature",
+            full_access=True,
+            timeout=30,
+        )
+        reply = self.tool_replies(endpoint, 1)[-1]["content"]
+        self.assertNotIn("commit-convention gate", reply)
+        self.assertIn("[command completed]", reply)
+        self.assertIn("done", result.stdout)
+
+    def test_commit_gate_blocks_merge_allows_rebase(self):
+        # The convention is rebase-only history: the merge is refused,
+        # the rebase of the same ref runs to its own exit status (128 in
+        # a non-repo).
+        result, endpoint = self.run_agent(
+            [
+                tool_response("git merge origin/master"),
+                tool_response("git rebase origin/master"),
+                text_response("rebased"),
+            ],
+            exec_prompt="land the branch",
+            full_access=True,
+            timeout=30,
+        )
+        refused = self.tool_replies(endpoint, 1)[-1]["content"]
+        self.assertIn("git merge is refused by the commit-convention gate", refused)
+        self.assertIn("land branches by rebasing", refused)
+        rebased = self.tool_replies(endpoint, 2)[-1]["content"]
+        self.assertIn("[command completed]", rebased)
+        self.assertNotIn("commit-convention gate", rebased)
+        self.assertIn("rebased", result.stdout)
+
+    def test_commit_gate_catches_chained_merge(self):
+        # The tokenizer walks chained commands: hiding the merge behind
+        # cd does not slip the gate.
+        result, endpoint = self.run_agent(
+            [
+                tool_response("cd src && git merge origin/master"),
+                text_response("will rebase instead"),
+            ],
+            exec_prompt="land the branch",
+            full_access=True,
+            timeout=30,
+        )
+        reply = self.tool_replies(endpoint, 1)[-1]["content"]
+        self.assertIn("git merge is refused by the commit-convention gate", reply)
+        self.assertNotIn("[command completed]", result.stdout)
+        self.assertIn("will rebase instead", result.stdout)
+
     def test_model_command_switches_model_for_next_request(self):
         result, endpoint = self.run_agent(
             [text_response("hi reply")],

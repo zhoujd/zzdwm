@@ -1229,3 +1229,128 @@ run_git_history_command (const char *command)
     }
   return 0;
 }
+
+/* The commit-convention gate's helpers. Lexical by design, the same
+   trusted-prefix shape as run_git_history_command above: quoting can
+   hide a footer from them and an innocent argument can trip them,
+   because they are a tripwire for a run that forgot the conventions,
+   not a sandbox. */
+
+/* ASCII case-insensitive substring test. */
+static int
+contains_ignore_case (const char *haystack, const char *needle)
+{
+  size_t length = strlen (needle);
+
+  if (length == 0)
+    return 1;
+  for (; *haystack != 0; haystack++)
+    {
+      size_t i;
+
+      for (i = 0; i < length; i++)
+        {
+          char h = haystack[i];
+          char n = needle[i];
+
+          if (h >= 'A' && h <= 'Z')
+            h = (char) (h - 'A' + 'a');
+          if (n >= 'A' && n <= 'Z')
+            n = (char) (n - 'A' + 'a');
+          if (h != n)
+            break;
+        }
+      if (i == length)
+        return 1;
+    }
+  return 0;
+}
+
+/* Nonzero when some line of `command` begins — optional blanks
+   allowed — with the robot emoji, the signature attribution line. */
+static int
+has_robot_emoji_line (const char *command)
+{
+  static const char emoji[] = "\xf0\x9f\xa4\x96";
+  const char *line = command;
+
+  while (line != NULL)
+    {
+      const char *cursor = line;
+
+      while (*cursor == ' ' || *cursor == '\t')
+        cursor++;
+      if (memcmp (cursor, emoji, sizeof (emoji) - 1) == 0)
+        return 1;
+      line = strchr (line, '\n');
+      if (line != NULL)
+        line++;
+    }
+  return 0;
+}
+
+/* Nonzero when `command` would land an attribution footer in a commit
+   message: a Co-Authored-By: line, "Generated with", or a robot emoji
+   line. The message rides inside the command string, so this is a
+   substring scan — a -F file message is out of reach by design. */
+static int
+command_has_attribution_footer (const char *command)
+{
+  if (contains_ignore_case (command, "co-authored-by:"))
+    return 1;
+  if (contains_ignore_case (command, "generated with"))
+    return 1;
+  return has_robot_emoji_line (command);
+}
+
+/* The commit-convention gate's matcher: RUN_COMMIT_CONVENTION_OK when
+   `command` obeys the repo's landing conventions,
+   RUN_COMMIT_CONVENTION_MERGE when a git token is followed by merge
+   (rebases stay allowed — a rewrite, not a merge), and
+   RUN_COMMIT_CONVENTION_ATTRIBUTION when a git commit in the command
+   would carry an attribution footer. Pure matcher: the callers own
+   the refusal text. */
+int
+run_commit_convention_violation (const char *command)
+{
+  const char *cursor = command;
+  int seen_git = 0;
+  int seen_commit = 0;
+
+  while (*cursor != 0)
+    {
+      const char *word;
+      size_t length;
+
+      if (*cursor == ' ' || *cursor == '\t' || *cursor == '\r')
+        {
+          cursor++;
+          continue;
+        }
+      if (*cursor == ';' || *cursor == '&' || *cursor == '|' || *cursor == '\n')
+        {
+          seen_git = 0;
+          cursor++;
+          continue;
+        }
+      word = cursor;
+      length = 0;
+      while (cursor[length] != 0 && cursor[length] != ' ' && cursor[length] != '\t'
+             && cursor[length] != '\r' && cursor[length] != '\n'
+             && cursor[length] != ';' && cursor[length] != '&' && cursor[length] != '|')
+        length++;
+      if (length == 3 && memcmp (word, "git", 3) == 0)
+        seen_git = 1;
+      else
+        {
+          if (seen_git && length == 5 && memcmp (word, "merge", 5) == 0)
+            return RUN_COMMIT_CONVENTION_MERGE;
+          if (seen_git && length == 6 && memcmp (word, "commit", 6) == 0)
+            seen_commit = 1;
+        }
+      cursor += length;
+    }
+  if (seen_commit && command_has_attribution_footer (command))
+    return RUN_COMMIT_CONVENTION_ATTRIBUTION;
+  return RUN_COMMIT_CONVENTION_OK;
+}

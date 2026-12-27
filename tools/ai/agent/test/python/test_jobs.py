@@ -582,6 +582,53 @@ class JobTests(AgentHarness):
         self.assertNotIn("[job 1 started]", result.stdout)
         self.assertIn("done", result.stdout)
 
+    def test_commit_gate_blocks_attribution_job(self):
+        # The job tool shares the terminal gate, and the gate is
+        # default-on: no --no-vcs flag is set here, yet a backgrounded
+        # commit carrying a footer is refused even under full access.
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response(
+                    "start_job",
+                    {"command": 'git commit -m "ship it\n\nGenerated with Claude Code"'},
+                ),
+                text_response("done"),
+            ],
+            exec_prompt="ship it",
+            flags=("--full-access",),
+            timeout=30,
+        )
+        tool_reply = self.tool_replies(endpoint, 1)[-1]
+        self.assertIn(
+            "attribution footers are refused by the commit-convention gate",
+            tool_reply["content"],
+        )
+        self.assertIn("Generated with", tool_reply["content"])
+        self.assertNotIn("[job 1 started]", result.stdout)
+        self.assertIn("done", result.stdout)
+
+    def test_commit_gate_blocks_merge_job(self):
+        # Full access does not waive the gate for a backgrounded merge
+        # either: the job is refused with the rebase hint and never
+        # spawns.
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("start_job", {"command": "git merge origin/master"}),
+                text_response("done"),
+            ],
+            exec_prompt="merge it",
+            flags=("--full-access",),
+            timeout=30,
+        )
+        tool_reply = self.tool_replies(endpoint, 1)[-1]
+        self.assertIn(
+            "git merge is refused by the commit-convention gate",
+            tool_reply["content"],
+        )
+        self.assertIn("land branches by rebasing", tool_reply["content"])
+        self.assertNotIn("[job 1 started]", result.stdout)
+        self.assertIn("done", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(testRunner=ProgressTestRunner)
