@@ -70,10 +70,11 @@ class AITests(unittest.TestCase):
 
     def test_apply_patch_fixes_broken_c_program(self):
         # Replays a real GLM session end to end: a tab-indented C file with
-        # seven compile errors, one git-style diff attempt the scope check
-        # blocks, then the five-hunk SEARCH/REPLACE patch (two hunks span
-        # multiple lines) that fixed the file in a single call. The patched
-        # file must keep its tabs, compile, and run.
+        # seven compile errors, one git-style diff attempt the applier
+        # rejects for having no SEARCH/REPLACE hunks, then the five-hunk
+        # SEARCH/REPLACE patch (two hunks span multiple lines) that fixed
+        # the file in a single call. The patched file must keep its tabs,
+        # compile, and run.
         workspace = self.make_workspace(
             {
                 "test.c": (
@@ -171,12 +172,16 @@ class AITests(unittest.TestCase):
             full_access=True,
             workspace=workspace,
         )
+        # The git-style attempt passes the scope preflight (its --- a/test.c
+        # path resolves inside the workspace once missing components are
+        # rejoined) and the applier rejects the format instead: the model
+        # sees the SEARCH/REPLACE expectation and resends correctly.
         self.assertIn(
-            "Patch blocked: --- a/test.c resolves outside the workspace scope", result.stdout
+            "Error: the patch contains no SEARCH/REPLACE hunks.", result.stdout
         )
         replies = self.tool_replies(endpoint, 2)
         self.assertIn(
-            "Error: --- a/test.c resolves outside the workspace scope",
+            "Error: the patch contains no SEARCH/REPLACE hunks.",
             replies[0]["content"],
         )
         self.assertIn(
