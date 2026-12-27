@@ -57,12 +57,12 @@ built-in defaults. The environment carries the same keys either way:
   the installed `rg` and `fd` binaries for native speed —
   forked and execed directly, never a shell, with the same interface
   and a silent fall back to the built-in walker when anything about
-  the engine misbehaves (see [File Tools](file-tools.md)). Any other
+  the engine misbehaves (see [Find](find.md)). Any other
   value, including unset, keeps the dependency-free in-process walk.
   Default: unset.
 
 The same keys can live in `~/.ai/settings.json` — a JSON object whose
-`env` object holds the eleven environment names above with string values
+`env` object holds the twelve environment names above with string values
 that parse exactly the same way — so a machine points every `ai` at
 its endpoint and model without shell-profile exports; a duplicate key
 keeps its last one, and an empty `env` object is the neutral file that
@@ -84,10 +84,9 @@ of lingering. An `additionalDirectories` entry that fails to resolve
 at startup is the same hard exit, described in doc/workspace.md. The
 file can hold `AI_API_KEY` in plaintext, so create it mode 600; the
 agent warns when it carries a non-empty key and is group- or
-world-readable. `OPENAI_API_KEY` (a compatibility fallback),
-`AI_SUBAGENT` (an internal parent-to-child marker), and
-`AI_SEARCH_ENGINE` (the search-engine switch) are environment-only and
-never read from the file.
+world-readable. `OPENAI_API_KEY` (a compatibility fallback) and
+`AI_SUBAGENT` (an internal parent-to-child marker) are environment-only
+and never read from the file.
 
 `ai --init-config` writes `~/.ai/settings.json` as a template — every
 key with its built-in default value inside `env`, and an empty

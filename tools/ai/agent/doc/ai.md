@@ -11,6 +11,8 @@
 * [Commands and Approvals](commands.md)
 * [Steering and Interruption](steering.md)
 * [File Tools](file-tools.md)
+* [Find](find.md)
+* [Grep](grep.md)
 * [Task State](task-state.md)
 * [Memory](memory.md)
 * [Background Jobs](jobs.md)
