@@ -387,6 +387,44 @@ class ViewerTests(AgentHarness):
         os.write(master, b"q")
         self.assertEqual(process.wait(timeout=5), 0)
 
+    def test_viewer_prompts_draw_only_the_typed_text(self):
+        # The prompt line must be bounded by the typed length, never by
+        # a string terminator: the first draw happens before any key has
+        # written one, so a strlen-based draw read stale or uninitialized
+        # stack bytes into the prompt (the F6 pager showed ":8" and
+        # garbage after a clean ":" was typed).
+        path, lines = self.sample_file(lines=60)
+        master, process = self.spawn_viewer(path)
+        terminal = ViewerTerminal(80, 24)
+        terminal.feed(self.drain(master))
+        os.write(master, b":")
+        terminal.feed(self.drain(master))
+        self.assertEqual(
+            self.status_line(terminal),
+            ":",
+            f"command prompt drew more than its label:\n{self.status_line(terminal)!r}",
+        )
+        # Cancelled text must not reappear when the prompt reopens.
+        os.write(master, b"\x1b")
+        terminal.feed(self.drain(master))
+        self.assertIn("1 / 60 lines", self.status_line(terminal))
+        os.write(master, b"s")
+        terminal.feed(self.drain(master))
+        os.write(master, b"abc")
+        terminal.feed(self.drain(master))
+        os.write(master, b"\x1b")
+        terminal.feed(self.drain(master))
+        self.assertIn("1 / 60 lines", self.status_line(terminal))
+        os.write(master, b":")
+        terminal.feed(self.drain(master))
+        self.assertEqual(
+            self.status_line(terminal),
+            ":",
+            f"reopened prompt echoed the cancelled text:\n{self.status_line(terminal)!r}",
+        )
+        os.write(master, b"q\r")
+        self.assertEqual(process.wait(timeout=5), 0)
+
     def test_viewer_pipes_data_with_keys_on_the_tty(self):
         # "-" with a pipe on stdin and a tty on stdout pages
         # interactively like less: the data stream stays on stdin while

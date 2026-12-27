@@ -402,11 +402,14 @@ view_save_buffer (const ViewPage *page, const char *path)
   return result;
 }
 
-/* Draw the prompt line over the status row: PROMPT then BUFFER in
-   inverse video, tail erased. */
+/* Draw the prompt line over the status row: PROMPT then the LENGTH
+   bytes of BUFFER in inverse video, tail erased. The draw is bounded by
+   the live prompt length, never by a terminator: the buffer's first
+   draw happens before any typed key has written one, so a strlen would
+   read uninitialized stack bytes into the prompt. */
 static void
 view_draw_prompt (const ViewPage *page, const char *prompt,
-                  const char *buffer)
+                  const char *buffer, size_t length)
 {
   char scratch[32];
 
@@ -414,7 +417,7 @@ view_draw_prompt (const ViewPage *page, const char *prompt,
   write_all (STDOUT_FILENO, scratch, strlen (scratch));
   write_all (STDOUT_FILENO, "\r\x1b[7m", 5);
   write_all (STDOUT_FILENO, prompt, strlen (prompt));
-  write_all (STDOUT_FILENO, buffer, strlen (buffer));
+  write_all (STDOUT_FILENO, buffer, length);
   write_all (STDOUT_FILENO, "\x1b[0m\x1b[K", 7);
 }
 
@@ -1152,7 +1155,7 @@ viewer_main (int argc, char **argv)
         view_draw_prompt (&page,
                           prompting == 's' ? "save to: "
                           : prompting == '/' ? "/" : ":",
-                          prompt_buffer);
+                          prompt_buffer, prompt_length);
       if (helping)
         {
           /* The help owns the screen until one key arrives; q, Esc and
