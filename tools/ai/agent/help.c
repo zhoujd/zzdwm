@@ -41,6 +41,8 @@ static const HelpOption help_options[] = {
     HELP_GROUP_WORKSPACE, HELP_CLI },
   { "--no-ask", "Remove ask_user tool; model never asks questions",
     HELP_GROUP_WORKSPACE, HELP_CLI | HELP_TUI },
+  { "--no-agents", "Skip the workspace-root AGENTS.md instructions",
+    HELP_GROUP_WORKSPACE, HELP_CLI | HELP_TUI },
   { "-S, --session <name>", "Save under ~/.ai/projects/<workspace>/<name>.jsonl",
     HELP_GROUP_SESSION, HELP_CLI | HELP_TUI },
   { "--continue", "Resume the newest saved session, or -S <name>'s",

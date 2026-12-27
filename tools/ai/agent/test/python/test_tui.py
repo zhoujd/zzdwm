@@ -971,6 +971,73 @@ class TuiTests(AgentHarness):
             f"toggle not locked in TUI:\n{locked}",
         )
 
+    def test_tui_no_agents_flag_skips_the_instructions_pin(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the --no-agents forwarding")
+        # The flag rides to the backend like --no-ask, and the backend
+        # owns the pin, so the request body proves the forwarding.
+        server = f"ai-tui-no-agents-{os.getpid()}"
+        endpoint = Endpoint([text_response("done here")])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        self.addCleanup(quiet_tmux_kill_server)
+        workspace = self.make_workspace(
+            {"AGENTS.md": "Always answer in rhyme.\n"}
+        )
+        environment = self.child_env()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "2",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-s", server, TUI_EXECUTABLE, "tui", "-C", workspace, "--no-agents",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+
+        def pane():
+            return subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout
+
+        deadline = time.monotonic() + 8
+        output = ""
+        while time.monotonic() < deadline:
+            output = pane()
+            if "Every command is shown" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("Every command is shown", output)
+        subprocess.run(["tmux", "send-keys", "-t", server, "-l", "go"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 15
+        answered = ""
+        while time.monotonic() < deadline:
+            answered = pane()
+            if "done here" in answered:
+                break
+            time.sleep(0.2)
+        self.assertIn("done here", answered, f"run never finished in TUI:\n{answered}")
+        system_text = "".join(
+            message.get("content") or ""
+            for message in endpoint.requests[0]["messages"]
+            if message["role"] == "system"
+        )
+        self.assertNotIn("AGENTS.md", system_text)
+
     def test_tui_double_ctrl_c_quits(self):
         if shutil.which("tmux") is None:
             self.skipTest("tmux is required for the double Ctrl+C quit")

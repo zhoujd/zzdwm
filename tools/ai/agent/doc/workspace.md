@@ -18,6 +18,17 @@ stays unrestricted, and only `-C` scopes. The working directory is also announce
 to the model in a system message, so relative paths resolve against a known
 location.
 
+A `AGENTS.md` at the workspace root — or at the launch directory when no
+`-C` scopes the run — is read into that same startup context: pinned whole
+as a system message, so the project's rules apply to every task without
+the model asking for them. The read happens once per conversation start,
+so `/new` re-reads the file and a resumed session reads what is on disk
+now, picking up edits between runs. Instructions are content, not
+configuration: a file past 32 KB is read to the cap with a note pointing
+at `read_file` for the rest rather than refused, and a missing or empty
+file pins nothing — a directory without the file behaves as before.
+`--no-agents` (doc/commands.md) skips the pin for one run.
+
 Extra roots are the operator's valve on that closed scope, granted two
 ways: `--add-dir <dir>` on the command line (repeatable, at most eight) or
 the `permissions.additionalDirectories` array in `~/.ai/settings.json`

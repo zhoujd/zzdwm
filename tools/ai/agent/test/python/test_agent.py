@@ -239,6 +239,85 @@ class AgentTests(AgentHarness):
         self.assertEqual(process.returncode, 1)
         self.assertIn(b"contains a NUL byte", process.stdout + process.stderr)
 
+    def test_workspace_agents_md_is_pinned_at_startup(self):
+        workspace = self.make_workspace(
+            {"AGENTS.md": "Always answer in rhyme.\n"}
+        )
+        _, endpoint = self.run_agent(
+            [text_response("done")], exec_prompt="diagnose", workspace=workspace
+        )
+        system_text = self.system_content(endpoint)
+        self.assertIn("Project instructions from AGENTS.md", system_text)
+        self.assertIn("Always answer in rhyme.", system_text)
+
+    def test_workspace_without_agents_md_pins_nothing(self):
+        workspace = self.make_workspace({"notes.txt": "hello\n"})
+        _, endpoint = self.run_agent(
+            [text_response("done")], exec_prompt="diagnose", workspace=workspace
+        )
+        self.assertNotIn("AGENTS.md", self.system_content(endpoint))
+
+    def test_no_agents_flag_skips_the_instructions_pin(self):
+        workspace = self.make_workspace(
+            {"AGENTS.md": "Always answer in rhyme.\n"}
+        )
+        _, endpoint = self.run_agent(
+            [text_response("done")],
+            exec_prompt="diagnose",
+            workspace=workspace,
+            flags=["--no-agents"],
+        )
+        self.assertNotIn("AGENTS.md", self.system_content(endpoint))
+
+    def test_oversized_agents_md_is_truncated_with_a_read_pointer(self):
+        workspace = self.make_workspace(
+            {"AGENTS.md": "x" * 40000 + "\nrhyme at the end\n"}
+        )
+        _, endpoint = self.run_agent(
+            [text_response("done")], exec_prompt="diagnose", workspace=workspace
+        )
+        system_text = self.system_content(endpoint)
+        self.assertIn("[truncated at 32768 bytes", system_text)
+        self.assertIn("read_file AGENTS.md pages through the rest", system_text)
+        # The tail past the cap never reached the pin.
+        self.assertNotIn("rhyme at the end", system_text)
+
+    def test_agents_md_pins_when_no_workspace_is_scoped(self):
+        # Without -C the run starts in the launch directory, and that
+        # directory's AGENTS.md answers — the same root the working-
+        # directory message names.
+        workspace = self.make_workspace(
+            {"AGENTS.md": "Always answer in rhyme.\n"}
+        )
+        _, endpoint = self.run_agent(
+            [text_response("done")], exec_prompt="diagnose", cwd=workspace
+        )
+        self.assertIn("Always answer in rhyme.", self.system_content(endpoint))
+
+    def test_new_rereads_a_shrunk_agents_md_without_the_old_tail(self):
+        # /new re-reads the file, and a smaller file must not carry the
+        # bytes of the earlier, larger read into the new pin.
+        workspace = self.make_workspace({"AGENTS.md": "x" * 40000})
+        shrink = threading.Timer(
+            0.3,
+            lambda: open(os.path.join(workspace, "AGENTS.md"), "w").write("short rules\n"),
+        )
+        shrink.start()
+        self.addCleanup(shrink.join)
+        _, endpoint = self.run_agent_later(
+            [text_response("first"), text_response("second")],
+            "/new\n\nagain\n\n",
+            "/exit\n\n",
+            workspace=workspace,
+            live_delay=1.5,
+        )
+        self.assertEqual(len(endpoint.requests), 2)
+        system_text = self.system_prompt_text(endpoint.requests[1])
+        self.assertIn("short rules", system_text)
+        self.assertNotIn("[truncated", system_text)
+        # The tail of the first, larger read never reaches the new pin.
+        self.assertNotIn("xxxx", system_text)
+
     def test_one_shot_omits_banner_but_states_working_directory(self):
         with tempfile.TemporaryDirectory() as workspace:
             resolved = os.path.realpath(workspace)

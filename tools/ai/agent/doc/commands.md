@@ -127,3 +127,11 @@ runs: piped one-shots, cron, and `ai tui --no-ask`, which forwards the flag
 to its backend like `--load`. `/ask` then answers `[ask mode is locked OFF
 by --no-ask for this run]` instead of toggling: the channel stays off for
 the whole run.
+
+`--no-agents` is the same kind of flag for the project instructions: it
+skips the workspace-root AGENTS.md pin [Workspace and
+Sandbox](workspace.md) describes, so the conversation starts without the
+file's rules — for a workspace whose AGENTS.md speaks to other tooling, or
+a run that wants the bare prompt. The file is never touched in that run,
+and `ai tui --no-agents` forwards the flag to its backend like
+`--no-ask`.

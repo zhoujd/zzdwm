@@ -4,6 +4,7 @@
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "cli.h"
 #include "def.h"
@@ -122,6 +123,63 @@ add_workspace_message (void)
               directory);
   else
     snprintf (content, sizeof (content), "Working directory: %s. Commands run from this directory.\n", directory);
+  return msg_add_text ("system", content, 1);
+}
+
+/* The project instructions: a workspace-root AGENTS.md is pinned whole
+   as a system message right after the workspace facts, one read per
+   conversation start, so a fresh run and /new both re-read it and
+   --continue picks up edits between runs. Instructions are content
+   rather than configuration: a file past the cap is read to the cap
+   with a note pointing at read_file for the rest instead of being
+   refused, while a missing, empty, or unreadable file pins nothing —
+   a directory without AGENTS.md behaves as before, and --no-agents
+   opts the run out even when the file is there. */
+#define AGENTS_FILE_BYTES (32 * 1024)
+
+int
+add_agents_message (void)
+{
+  /* One slot past the cap keeps the read NUL-terminated even at full
+     length, and terminating after every read stops a /new re-read of a
+     shrunk file from reusing the tail of the previous one. */
+  static char body[AGENTS_FILE_BYTES + 1];
+  const char *directory = cli_workspace_directory () != NULL ? workspace_root : current_directory;
+  char content[AGENTS_FILE_BYTES + 512];
+  char path[PATH_MAX + 16];
+  struct stat info;
+  FILE *file;
+  size_t held;
+  int written;
+
+  if (cli_no_agents ())
+    return 0;
+  snprintf (path, sizeof (path), "%s/AGENTS.md", directory);
+  if (stat (path, &info) != 0 || !S_ISREG (info.st_mode))
+    return 0;
+  file = fopen (path, "rb");
+  if (file == NULL)
+    return 0;
+  held = fread (body, 1, AGENTS_FILE_BYTES, file);
+  fclose (file);
+  if (held == 0)
+    return 0;
+  body[held] = 0;
+  written = snprintf (content, sizeof (content),
+                      "Project instructions from AGENTS.md at the workspace root; the operator maintains "
+                      "them and they apply to every task:\n\n%s",
+                      body);
+  if (written < 0 || (size_t) written >= sizeof (content))
+    return -1;
+  if (info.st_size > (off_t) AGENTS_FILE_BYTES)
+    {
+      const char *separator = body[held - 1] == '\n' ? "" : "\n";
+      if (snprintf (content + written, sizeof (content) - written,
+                    "%s[truncated at %d bytes; read_file AGENTS.md pages through the rest]\n",
+                    separator, AGENTS_FILE_BYTES)
+          < 0)
+        return -1;
+    }
   return msg_add_text ("system", content, 1);
 }
 

@@ -25,6 +25,7 @@ static int no_shell;
 static int no_lisp_tools;
 static int no_vcs;
 static int no_ask;
+static int no_agents;
 static int quiet_output;
 static int session_continue;
 static const char *session_resume_path;
@@ -440,6 +441,8 @@ cli_parse_arguments (int argc, char **argv)
         no_lisp_tools = 1;
       else if (strcmp (argv[index], "--no-ask") == 0)
         no_ask = 1;
+      else if (strcmp (argv[index], "--no-agents") == 0)
+        no_agents = 1;
       else if (strcmp (argv[index], "--quiet") == 0)
         quiet_output = 1;
       else if (strcmp (argv[index], "-S") == 0 || strcmp (argv[index], "--session") == 0)
@@ -634,6 +637,12 @@ int
 cli_no_ask (void)
 {
   return no_ask;
+}
+
+int
+cli_no_agents (void)
+{
+  return no_agents;
 }
 
 int

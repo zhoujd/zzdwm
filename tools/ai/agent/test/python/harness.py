@@ -564,6 +564,9 @@ class AgentHarness(unittest.TestCase):
         command = [EXECUTABLE]
         if kwargs.pop("full_access", False):
             command.append("--full-access")
+        workspace = kwargs.pop("workspace", None)
+        if workspace is not None:
+            command.extend(["-C", workspace])
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         process = subprocess.Popen(

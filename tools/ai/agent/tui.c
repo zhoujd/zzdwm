@@ -152,6 +152,10 @@ static int quiet_flag;
 /* --no-ask, forwarded verbatim like --quiet: the backend owns the
    ask_user tool and the /ask toggle, and this flag locks it off. */
 static int no_ask_flag;
+/* --no-agents, forwarded verbatim too: the backend pins the
+   workspace-root AGENTS.md into the conversation, and this keeps it
+   out. */
+static int no_agents_flag;
 static const char *workspace_directory;
 /* --add-dir <dir>, forwarded verbatim in command-line order: the backend
    realpaths each grant against the launch directory and refuses what
@@ -364,6 +368,8 @@ parse_arguments (int argc, char **argv)
         quiet_flag = 1;
       else if (strcmp (argv[index], "--no-ask") == 0)
         no_ask_flag = 1;
+      else if (strcmp (argv[index], "--no-agents") == 0)
+        no_agents_flag = 1;
       else if (strcmp (argv[index], "-S") == 0 || strcmp (argv[index], "--session") == 0)
         {
           if (++index >= argc || argv[index][0] == 0)
@@ -1687,6 +1693,8 @@ start_agent (const char *agent_path, int *agent_stdin, int *agent_stdout)
         arguments[count++] = "--quiet";
       if (no_ask_flag)
         arguments[count++] = "--no-ask";
+      if (no_agents_flag)
+        arguments[count++] = "--no-agents";
       if (requested_session_name[0] != 0)
         {
           arguments[count++] = "-S";

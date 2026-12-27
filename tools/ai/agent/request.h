@@ -6,9 +6,9 @@
 
 /* Request assembly. build_request renders the next request body from
    the conversation and is registered with transport_set_request_builder
-   at setup. The three context pins (skills, workspace, memory) are
-   public because ai.c's conversation_reset re-adds them on /new — the
-   export.h precedent. The configuration seam mirrors dispatch.c's:
+   at setup. The four context pins (skills, workspace, agents, memory)
+   are public because ai.c's conversation_reset re-adds them on /new —
+   the export.h precedent. The configuration seam mirrors dispatch.c's:
    every value settles in configure_environment and enter_workspace
    before setup_runtime calls request_configure, and the /model and
    /ask commands mirror live through request_set_model and
@@ -16,6 +16,7 @@
 
 int add_skills_message (void);
 int add_workspace_message (void);
+int add_agents_message (void);
 int add_memory_message (void);
 int build_request (char *request, size_t capacity, size_t *length);
 

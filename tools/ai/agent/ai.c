@@ -231,6 +231,7 @@ conversation_reset (void)
   msg_clear ();
   dispatch_reset_patches ();
   if (msg_add_text ("system", prompt_system (), 1) < 0 || add_workspace_message () < 0
+      || add_agents_message () < 0
       /* One-shot runs and the task-tool children they spawn learn the mode
          here; interactive conversations never do. */
       || (one_shot && msg_add_text ("system", prompt_one_shot (), 1) < 0)
