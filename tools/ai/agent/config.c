@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* ~/.ai/settings.json: user-level settings. The ten environment-name
+/* ~/.ai/settings.json: user-level settings. The twelve environment-name
    keys keep their names and string semantics inside an "env" object,
    so the four-layer precedence carries over unchanged, and the
    permissions object holds the additionalDirectories grants. An
@@ -41,7 +41,7 @@ static const char *const config_keys[] = {
   "AI_COMMAND_TIMEOUT_SECONDS",  "AI_TOOL_ROUNDS",
   "AI_WRAPUP_ROUNDS",            "AI_THINKING",
   "AI_STREAM",                   "AI_LANDLOCK",
-  "AI_PAGER",
+  "AI_PAGER",                    "AI_SEARCH_ENGINE",
 };
 
 static struct
@@ -60,8 +60,9 @@ static int config_directory_count;
    whose values all equal the built-in defaults, so parsing the fresh
    template changes no behavior. The empty-string values are the
    neutral form of their unset keys — an empty AI_API_KEY sends no
-   Authorization header and an empty AI_THINKING leaves the depth to
-   the model. */
+   Authorization header, an empty AI_THINKING leaves the depth to
+   the model, and an empty AI_SEARCH_ENGINE keeps the built-in
+   walker. */
 static const char config_template[] =
     "{\n"
     "  \"env\": {\n"
@@ -75,7 +76,8 @@ static const char config_template[] =
     "    \"AI_THINKING\": \"\",\n"
     "    \"AI_STREAM\": \"1\",\n"
     "    \"AI_LANDLOCK\": \"1\",\n"
-    "    \"AI_PAGER\": \"\"\n"
+    "    \"AI_PAGER\": \"\",\n"
+    "    \"AI_SEARCH_ENGINE\": \"\"\n"
     "  },\n"
     "  \"permissions\": {\n"
     "    \"additionalDirectories\": []\n"

@@ -2529,6 +2529,9 @@ class AgentTests(AgentHarness):
         # The scaffold is real JSON, so it round-trips through a parser.
         settings = json.loads(content)
         self.assertEqual(settings["env"]["AI_MODEL"], "glm-5.3")
+        # The search-engine scaffold is the neutral empty value: the
+        # built-in walker, same as the key unset.
+        self.assertEqual(settings["env"]["AI_SEARCH_ENGINE"], "")
         self.assertEqual(settings["permissions"]["additionalDirectories"], [])
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
         self.assertEqual(os.stat(os.path.join(home, ".ai")).st_mode & 0o777, 0o700)

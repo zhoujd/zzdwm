@@ -3457,7 +3457,13 @@ class SearchCliTests(AgentHarness):
     and the AI_SEARCH_ENGINE switch must answer identically."""
 
     def run_search(self, arguments, name=None, env=None):
+        # HOME pins to the scratch home and any ambient search-engine
+        # setting drops out, so the operator's real ~/.ai/settings.json
+        # cannot flip the engine under the exact-row assertions; the
+        # tests that exercise the file pass their own HOME.
         environment = dict(os.environ)
+        environment["HOME"] = self.scratch_home()
+        environment.pop("AI_SEARCH_ENGINE", None)
         if env:
             environment.update(env)
         return subprocess.run(
@@ -3540,6 +3546,52 @@ class SearchCliTests(AgentHarness):
             self.assertEqual(sorted(result.stdout.splitlines()), ["a.c:1:needle", "sub/ok.c:1:needle"])
             result = self.run_search(["find", "*.c", "."], env=env)
             self.assertEqual(sorted(result.stdout.splitlines()), ["a.c", "sub/ok.c"])
+
+    def test_settings_file_supplies_search_engine(self):
+        # A fake rg and fd on PATH prove which engine answered: the
+        # settings file turns them on, an exported variable - even an
+        # empty one - outranks the file, and a malformed file is a
+        # hard error on both commands, not a silent built-in run.
+        bin_dir = os.path.join(self.scratch_home(), "bin")
+        os.makedirs(bin_dir)
+        fake_rg = os.path.join(bin_dir, "rg")
+        with open(fake_rg, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\necho 'fake-rg:1:engine-row'\n")
+        os.chmod(fake_rg, 0o755)
+        fake_fd = os.path.join(bin_dir, "fd")
+        with open(fake_fd, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\necho './a.c'\n")
+        os.chmod(fake_fd, 0o755)
+        home = self.make_settings_home('{\n  "env": {\n    "AI_SEARCH_ENGINE": "external"\n  }\n}\n')
+        env = {"HOME": home, "PATH": bin_dir}
+        result = self.run_search(["grep", "needle", "."], env=env)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "fake-rg:1:engine-row\n")
+        result = self.run_search(["find", "*.c", "."], env=env)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "a.c\n")
+        # An empty exported variable still shadows the file's value.
+        env = {"HOME": home, "PATH": bin_dir, "AI_SEARCH_ENGINE": ""}
+        result = self.run_search(["grep", "needle", "."], env=env)
+        self.assertEqual(result.stdout, "a.c:1:needle\nsub/ok.c:1:needle\n")
+        result = self.run_search(["find", "*.c", "."], env=env)
+        self.assertEqual(result.stdout, "a.c\nsub/ok.c\n")
+
+    def test_search_cli_rejects_malformed_settings_file(self):
+        home = self.make_settings_home("{ not json\n")
+        env = {"HOME": home}
+        result = self.run_search(["grep", "needle", "."], env=env)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("malformed JSON", result.stderr)
+        result = self.run_search(["find", "*.c", "."], env=env)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("malformed JSON", result.stderr)
+
+    def test_search_engine_listed_in_help(self):
+        result = self.run_search(["--help"])
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("AI_SEARCH_ENGINE=external", result.stdout)
+        self.assertIn("~/.ai/settings.json", result.stdout)
 
 
 if __name__ == "__main__":

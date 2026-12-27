@@ -120,8 +120,10 @@ print_env_help (FILE *stream)
                   "AI_THINKING. AI_TOOL_ROUNDS is also supported. Set AI_STREAM=0 to\n"
                   "buffer responses instead of streaming them, AI_LANDLOCK=0 to drop\n"
                   "the OS-level workspace sandbox, AI_PAGER to hand the viewer's\n"
-                  "file to that command instead of the built-in pager, and NO_COLOR\n"
-                  "to disable styling.\n");
+                  "file to that command instead of the built-in pager,\n"
+                  "AI_SEARCH_ENGINE=external to search with the host's rg and fd,\n"
+                  "and NO_COLOR to disable styling. The AI_ keys above also\n"
+                  "live in ~/.ai/settings.json.\n");
 }
 
 void

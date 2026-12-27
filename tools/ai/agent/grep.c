@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+#include "config.h"
 #include "find.h"
 #include "grep.h"
 
@@ -493,7 +494,8 @@ grep_usage (FILE *stream)
            "  -h, --help  show this help\n"
            "\n"
            "With AI_SEARCH_ENGINE=external host rg answers instead, falling back to\n"
-           "the built-in walker on any trouble.\n");
+           "the built-in walker on any trouble. The switch reads the environment and\n"
+           "~/.ai/settings.json, the environment winning.\n");
 }
 
 int
@@ -548,6 +550,11 @@ grep_main (int argc, char **argv)
       grep_usage (stderr);
       return 2;
     }
+  /* The same settings layers every other surface reads: the env object
+     may name AI_SEARCH_ENGINE, and a malformed ~/.ai/settings.json is
+     a hard error, not a silent built-in search. */
+  if (config_load () < 0)
+    return 2;
   if (realpath (search, absolute) == NULL || stat (absolute, &info) != 0)
     {
       fprintf (stderr, "ai grep: cannot search %s: %s\n", search, strerror (errno));

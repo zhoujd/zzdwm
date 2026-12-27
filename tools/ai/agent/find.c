@@ -27,6 +27,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "config.h"
 #include "find.h"
 
 /* The ignore engine's own bounds: how many patterns one repository
@@ -256,9 +257,11 @@ ignore_push_chain (IgnoreState *ignore, const char *absolute)
 
 /* AI_SEARCH_ENGINE=external hands the search pair to host rg and fd
    when they are installed, buying native speed on the machines that
-   have them. The default — the variable unset or any other value —
-   keeps the built-in walker, so the static binary searches any host
-   with no dependencies. Either way the model sees one interface: no
+   have them. The switch rides the same layers as every other setting
+   — the environment per invocation, then ~/.ai/settings.json, then
+   the default — and unset or any other value keeps the built-in
+   walker, so the static binary searches any host with no
+   dependencies. Either way the model sees one interface: no
    approval, the same row formats, the same caps, and any trouble —
    missing binary, launch failure, timeout, unhappy exit — quietly
    falls back to the built-in walker, so nothing about the engine ever
@@ -281,10 +284,13 @@ search_deadline (void)
   return search_timeout > 0 ? time (NULL) + search_timeout : 0;
 }
 
+/* The external-engine switch, read through config_value so the
+   environment outranks ~/.ai/settings.json exactly like every other
+   setting; unset or any other value keeps the built-in walker. */
 int
 search_engine_external (void)
 {
-  const char *setting = getenv ("AI_SEARCH_ENGINE");
+  const char *setting = config_value ("AI_SEARCH_ENGINE");
 
   return setting != NULL && strcmp (setting, "external") == 0;
 }
@@ -844,7 +850,8 @@ find_usage (FILE *stream)
            "  -h, --help  show this help\n"
            "\n"
            "With AI_SEARCH_ENGINE=external host fd answers instead, falling back to\n"
-           "the built-in walker on any trouble.\n");
+           "the built-in walker on any trouble. The switch reads the environment and\n"
+           "~/.ai/settings.json, the environment winning.\n");
 }
 
 int
@@ -908,6 +915,11 @@ find_main (int argc, char **argv)
       find_usage (stderr);
       return 2;
     }
+  /* The same settings layers every other surface reads: the env object
+     may name AI_SEARCH_ENGINE, and a malformed ~/.ai/settings.json is
+     a hard error, not a silent built-in walk. */
+  if (config_load () < 0)
+    return 1;
   if (realpath (search, absolute) == NULL || stat (absolute, &info) != 0)
     {
       fprintf (stderr, "ai find: cannot search %s: %s\n", search, strerror (errno));
