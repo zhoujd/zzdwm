@@ -51,6 +51,9 @@ dispatch_configure (int timeout, int landlock, int subagent)
   command_timeout = timeout;
   landlock_enabled = landlock;
   subagent_depth = subagent;
+  /* The external search engines, when AI_SEARCH_ENGINE opts in, run
+     under the same command timeout every spawned program gets. */
+  tool_set_search_timeout (timeout);
 }
 
 void
@@ -256,7 +259,7 @@ handle_list_dir (ToolCall *call, const char *scope_root, char *steer)
 }
 
 static int
-handle_apply_patch (ToolCall *call, const char *scope_root, char *steer)
+apply_patch_flow (ToolCall *call, const char *patch_text, const char *scope_root, char *steer)
 {
   int execute = 0;
   char result[MAX_LINE];
@@ -265,11 +268,11 @@ handle_apply_patch (ToolCall *call, const char *scope_root, char *steer)
   char offender[PATH_MAX];
 
   print_formatted ("\n[AI requests patch]\n");
-  print_patch_text (call->patch);
+  print_patch_text (patch_text);
   {
     char codex_offender[PATH_MAX];
 
-    if (tool_patch_codex_markers (call->patch, codex_offender, sizeof (codex_offender)) == 1)
+    if (tool_patch_codex_markers (patch_text, codex_offender, sizeof (codex_offender)) == 1)
       {
         char safe[PATH_MAX];
         char message[PATH_MAX + 320];
@@ -291,7 +294,7 @@ handle_apply_patch (ToolCall *call, const char *scope_root, char *steer)
         return 0;
       }
   }
-  if (tool_patch_confined (scope_root, call->patch, offender, sizeof (offender)) < 0)
+  if (tool_patch_confined (scope_root, patch_text, offender, sizeof (offender)) < 0)
     {
       char safe[PATH_MAX];
       char granted[1024];
@@ -313,7 +316,7 @@ handle_apply_patch (ToolCall *call, const char *scope_root, char *steer)
     return -1;
   if (execute)
     {
-      if (tool_apply_patch (scope_root, call->patch, &tool) < 0 || tool.failed)
+      if (tool_apply_patch (scope_root, patch_text, &tool) < 0 || tool.failed)
         {
           print_data_line (tool.status, strlen (tool.status));
           if (toolcall_append_result (call, tool.status) < 0)
@@ -337,6 +340,95 @@ handle_apply_patch (ToolCall *call, const char *scope_root, char *steer)
       if (toolcall_append_result (call, result) < 0)
         return -1;
     }
+  return 0;
+}
+
+static int
+handle_apply_patch (ToolCall *call, const char *scope_root, char *steer)
+{
+  return apply_patch_flow (call, call->patch, scope_root, steer);
+}
+
+/* write_file rides the same engine as search_replace: the body becomes
+   a create-form envelope, so the approval boundary, the writable-root
+   confinement, the rename-atomic save, the worklog, and the undo
+   journal all stay the patch code's instead of a second write path. */
+static int
+handle_write_file (ToolCall *call, const char *scope_root, char *steer)
+{
+  static char envelope[MAX_PATCH + 2 * PATH_MAX + 96];
+  int built;
+  char message[640];
+
+  print_labeled_data ("\n[AI writes file]: ", call->path);
+  built = tool_write_envelope (envelope, sizeof (envelope), call->path, call->patch);
+  if (built != 0)
+    {
+      if (built < 0)
+        snprintf (message, sizeof (message),
+                  "Error: write_file content is too large for one call; build the file with "
+                  "search_replace hunks instead.");
+      else
+        snprintf (message, sizeof (message),
+                  "Error: write_file content contains a whole line that is a patch marker "
+                  "(<<<<<<< SEARCH, =======, or >>>>>>> REPLACE); send the body without that "
+                  "exact line, or write the file through the terminal tool.");
+      print_data_line (message, strlen (message));
+      if (toolcall_append_result (call, message) < 0)
+        return -1;
+      return 0;
+    }
+  return apply_patch_flow (call, envelope, scope_root, steer);
+}
+
+/* The read-only search pair mirrors handle_list_dir: no approval, the
+   result rides the bounded-output path, and the ledger learns the sweep
+   through the command side door so a compacted model narrows instead of
+   repeating it. */
+static int
+handle_grep (ToolCall *call, const char *scope_root, char *steer)
+{
+  ToolResult tool;
+  char what[PATH_MAX + 288];
+  (void) steer;
+
+  snprintf (what, sizeof (what), "%.200s in %.380s", call->pattern, call->path);
+  print_labeled_data ("\n[AI greps]: ", what);
+  if (tool_grep (scope_root, call->path, call->pattern, call->glob, call->case_fold, &tool) < 0
+      || tool.failed)
+    {
+      print_data_line (tool.status, strlen (tool.status));
+      if (toolcall_append_result (call, tool.status) < 0)
+        return -1;
+      return 0;
+    }
+  write_sanitized (tool.body, tool.body_length);
+  msg_note_cmd_read (call->path, call->pattern);
+  if (append_bounded_output (call, tool.status, tool.body, tool.body_length, 0) < 0)
+    return -1;
+  return 0;
+}
+
+static int
+handle_find_files (ToolCall *call, const char *scope_root, char *steer)
+{
+  ToolResult tool;
+  char what[PATH_MAX + 288];
+  (void) steer;
+
+  snprintf (what, sizeof (what), "%.120s in %.380s", call->glob, call->path);
+  print_labeled_data ("\n[AI finds files]: ", what);
+  if (tool_find_files (scope_root, call->path, call->glob, call->find_type, &tool) < 0 || tool.failed)
+    {
+      print_data_line (tool.status, strlen (tool.status));
+      if (toolcall_append_result (call, tool.status) < 0)
+        return -1;
+      return 0;
+    }
+  write_sanitized (tool.body, tool.body_length);
+  msg_note_cmd_read (call->path, call->glob);
+  if (append_bounded_output (call, tool.status, tool.body, tool.body_length, 0) < 0)
+    return -1;
   return 0;
 }
 
@@ -793,7 +885,7 @@ handle_terminal (ToolCall *call, const char *scope_root, char *steer)
     {
       if (toolcall_append_result (call,
                               "Error: the terminal tool is disabled by --no-shell; use read_file, list_dir, "
-                              "search_replace, or task_state.")
+                              "grep, find_files, search_replace, write_file, or task_state.")
           < 0)
         return -1;
       return 0;
@@ -953,7 +1045,10 @@ static const struct
   {TOOL_TASK_STATE, handle_task_state},
   {TOOL_READ_FILE, handle_read_file},
   {TOOL_LIST_DIR, handle_list_dir},
+  {TOOL_GREP, handle_grep},
+  {TOOL_FIND_FILES, handle_find_files},
   {TOOL_APPLY_PATCH, handle_apply_patch},
+  {TOOL_WRITE_FILE, handle_write_file},
   {TOOL_START_JOB, handle_start_job},
   {TOOL_JOB_STATUS, handle_job_status},
   {TOOL_STOP_JOB, handle_stop_job},
@@ -1024,8 +1119,8 @@ dispatch_tool_calls (ToolCall *calls, size_t call_count,
         {
           if (toolcall_append_result (call,
                                       "Error: unsupported tool; use run_terminal_command, read_file, list_dir, "
-                                      "search_replace, task_state, task, start_job, job_status, stop_job, "
-                                      "ask_user, or a plugin tool.")
+                                      "grep, find_files, search_replace, write_file, task_state, task, "
+                                      "start_job, job_status, stop_job, ask_user, or a plugin tool.")
               < 0)
             return -1;
         }

@@ -86,6 +86,21 @@ toolcall_append_call_arguments (Buffer *buffer, const ToolCall *call)
           key = "path";
           value = call->path;
         }
+      else if (call->kind == TOOL_GREP)
+        {
+          key = "pattern";
+          value = call->pattern;
+        }
+      else if (call->kind == TOOL_FIND_FILES)
+        {
+          key = "glob";
+          value = call->glob;
+        }
+      else if (call->kind == TOOL_WRITE_FILE)
+        {
+          key = "path";
+          value = call->path;
+        }
       else if (call->kind == TOOL_APPLY_PATCH)
         {
           key = "patch";
@@ -116,6 +131,39 @@ toolcall_append_call_arguments (Buffer *buffer, const ToolCall *call)
           if (buffer_append_string (&inner, optionals) < 0)
             return -1;
         }
+      if (call->kind == TOOL_GREP)
+        {
+          if (buffer_append_string (&inner, ",\"path\":\"") < 0
+              || append_json_string_body (&inner, call->path, strlen (call->path)) < 0
+              || buffer_append_string (&inner, "\"") < 0)
+            return -1;
+          if (call->glob[0] != 0)
+            {
+              if (buffer_append_string (&inner, ",\"glob\":\"") < 0
+                  || append_json_string_body (&inner, call->glob, strlen (call->glob)) < 0
+                  || buffer_append_string (&inner, "\"") < 0)
+                return -1;
+            }
+          if (call->case_fold && buffer_append_string (&inner, ",\"case_fold\":true") < 0)
+            return -1;
+        }
+      if (call->kind == TOOL_FIND_FILES)
+        {
+          if (buffer_append_string (&inner, ",\"path\":\"") < 0
+              || append_json_string_body (&inner, call->path, strlen (call->path)) < 0
+              || buffer_append_string (&inner, "\"") < 0)
+            return -1;
+          if (call->find_type != 0
+              && buffer_append_string (&inner, call->find_type == 1 ? ",\"type\":\"file\"" : ",\"type\":\"dir\"") < 0)
+            return -1;
+        }
+      if (call->kind == TOOL_WRITE_FILE)
+        {
+          if (buffer_append_string (&inner, ",\"content\":\"") < 0
+              || append_json_string_body (&inner, call->patch, strlen (call->patch)) < 0
+              || buffer_append_string (&inner, "\"") < 0)
+            return -1;
+        }
       if (buffer_append_string (&inner, "}") < 0)
         return -1;
     }
@@ -138,8 +186,14 @@ classify_tool_call (ToolCall *call)
     call->kind = TOOL_READ_FILE;
   else if (strcmp (call->name, "list_dir") == 0)
     call->kind = TOOL_LIST_DIR;
+  else if (strcmp (call->name, "grep") == 0)
+    call->kind = TOOL_GREP;
+  else if (strcmp (call->name, "find_files") == 0)
+    call->kind = TOOL_FIND_FILES;
   else if (strcmp (call->name, "search_replace") == 0)
     call->kind = TOOL_APPLY_PATCH;
+  else if (strcmp (call->name, "write_file") == 0)
+    call->kind = TOOL_WRITE_FILE;
   else if (strcmp (call->name, "start_job") == 0)
     call->kind = TOOL_START_JOB;
   else if (strcmp (call->name, "job_status") == 0)
@@ -248,6 +302,108 @@ parse_path_arguments (ToolCall *call, cJSON *argument_object)
     }
   cJSON_Delete (argument_object);
   call->valid = call->path[0] != 0;
+  return 0;
+}
+
+/* grep carries a pattern plus an optional path, glob, and case fold; a
+   missing path means the workspace itself. An oversized pattern or glob
+   fails the copy and lands as the malformed-arguments reply, like every
+   other over-long field. */
+static int
+parse_grep_arguments (ToolCall *call, cJSON *argument_object)
+{
+  const cJSON *pattern = cJSON_GetObjectItemCaseSensitive (argument_object, "pattern");
+  const cJSON *path = cJSON_GetObjectItemCaseSensitive (argument_object, "path");
+  const cJSON *glob = cJSON_GetObjectItemCaseSensitive (argument_object, "glob");
+  const cJSON *fold = cJSON_GetObjectItemCaseSensitive (argument_object, "case_fold");
+
+  if (copy_json_string (pattern, call->pattern, sizeof (call->pattern)) < 0)
+    {
+      cJSON_Delete (argument_object);
+      return -1;
+    }
+  strcpy (call->path, ".");
+  if (path != NULL && copy_json_string (path, call->path, sizeof (call->path)) < 0)
+    {
+      cJSON_Delete (argument_object);
+      return -1;
+    }
+  call->glob[0] = 0;
+  if (glob != NULL && copy_json_string (glob, call->glob, sizeof (call->glob)) < 0)
+    {
+      cJSON_Delete (argument_object);
+      return -1;
+    }
+  call->case_fold = cJSON_IsTrue (fold) ? 1 : 0;
+  cJSON_Delete (argument_object);
+  call->valid = call->pattern[0] != 0;
+  return 0;
+}
+
+/* find_files carries a required glob plus an optional path and type
+   filter; an unknown type name is a bad call rather than a silent
+   "any", because the model meant to narrow something. */
+static int
+parse_find_arguments (ToolCall *call, cJSON *argument_object)
+{
+  const cJSON *glob = cJSON_GetObjectItemCaseSensitive (argument_object, "glob");
+  const cJSON *path = cJSON_GetObjectItemCaseSensitive (argument_object, "path");
+  const cJSON *type = cJSON_GetObjectItemCaseSensitive (argument_object, "type");
+
+  if (copy_json_string (glob, call->glob, sizeof (call->glob)) < 0)
+    {
+      cJSON_Delete (argument_object);
+      return -1;
+    }
+  strcpy (call->path, ".");
+  if (path != NULL && copy_json_string (path, call->path, sizeof (call->path)) < 0)
+    {
+      cJSON_Delete (argument_object);
+      return -1;
+    }
+  call->find_type = 0;
+  if (type != NULL)
+    {
+      char kind[16];
+
+      if (copy_json_string (type, kind, sizeof (kind)) < 0)
+        {
+          cJSON_Delete (argument_object);
+          return -1;
+        }
+      if (strcmp (kind, "file") == 0)
+        call->find_type = 1;
+      else if (strcmp (kind, "dir") == 0)
+        call->find_type = 2;
+      else
+        {
+          cJSON_Delete (argument_object);
+          call->valid = 0;
+          return 0;
+        }
+    }
+  cJSON_Delete (argument_object);
+  call->valid = call->glob[0] != 0;
+  return 0;
+}
+
+/* write_file carries the path and the full body; the body rides in the
+   patch field, and the marker-line guard runs in the envelope builder
+   so a collision reaches the model as that builder's own error. */
+static int
+parse_write_arguments (ToolCall *call, cJSON *argument_object)
+{
+  const cJSON *path = cJSON_GetObjectItemCaseSensitive (argument_object, "path");
+  const cJSON *content = cJSON_GetObjectItemCaseSensitive (argument_object, "content");
+
+  if (copy_json_string (path, call->path, sizeof (call->path)) < 0
+      || copy_json_string (content, call->patch, sizeof (call->patch)) < 0)
+    {
+      cJSON_Delete (argument_object);
+      return -1;
+    }
+  cJSON_Delete (argument_object);
+  call->valid = call->path[0] != 0 && call->patch[0] != 0;
   return 0;
 }
 
@@ -416,6 +572,12 @@ toolcall_parse (const cJSON *tool_call, ToolCall *call)
     }
   if (call->kind == TOOL_READ_FILE || call->kind == TOOL_LIST_DIR)
     return parse_path_arguments (call, argument_object);
+  if (call->kind == TOOL_GREP)
+    return parse_grep_arguments (call, argument_object);
+  if (call->kind == TOOL_FIND_FILES)
+    return parse_find_arguments (call, argument_object);
+  if (call->kind == TOOL_WRITE_FILE)
+    return parse_write_arguments (call, argument_object);
   if (call->kind == TOOL_APPLY_PATCH)
     return parse_patch_arguments (call, argument_object);
   if (call->kind == TOOL_JOB_STATUS || call->kind == TOOL_STOP_JOB)

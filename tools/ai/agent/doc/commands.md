@@ -53,13 +53,15 @@ flow as a one-shot, with no conversation around it — see
 [One-Shot Mode](one-shot.md).
 
 `/undo` takes back what the agent just patched. Every applied
-search_replace patch is journaled, and reverting one swaps its SEARCH and
-REPLACE text back: bare `/undo` reverts the most recent patch, `/undo 3`
-reverts three counting back (a count past the depth reverts everything
+search_replace or write_file patch is journaled, and reverting one swaps
+its SEARCH and REPLACE text back: bare `/undo` reverts the most recent
+patch, `/undo 3` reverts three counting back (a count past the depth reverts everything
 the journal holds), and `/undo list` names the stack with the entry
 numbers that count refers to. A patch that created files deletes them
-again. A hunk whose SEARCH no longer matches — something edited the file
-since — fails that entry and names it, while the other entries in the
+again; directories the patch built to place them stay behind, since undo
+restores file state, not directory state. A hunk whose SEARCH no longer
+matches — something edited the file since — fails that entry and names
+it, while the other entries in the
 same revert still land and the summary reports how many of how many. No
 approval prompt stands in the way, because the journal only unwinds edits
 this session itself made. Two shapes refuse whole rather than half-apply:

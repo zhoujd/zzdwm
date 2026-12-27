@@ -52,6 +52,13 @@ built-in defaults. The environment carries the same keys either way:
   pager when `ai viewer` pages ([The Viewer](viewer.md)). Default:
   unset; an empty value is the neutral form, leaving the built-in
   pager in place.
+* `AI_SEARCH_ENGINE`: `external` hands the `grep` and `find_files`
+  tools to the installed `rg` and `fd` binaries for native speed —
+  forked and execed directly, never a shell, with the same interface
+  and a silent fall back to the built-in walker when anything about
+  the engine misbehaves (see [File Tools](file-tools.md)). Any other
+  value, including unset, keeps the dependency-free in-process walk.
+  Default: unset.
 
 The same keys can live in `~/.ai/settings.json` — a JSON object whose
 `env` object holds the eleven environment names above with string values
@@ -76,9 +83,10 @@ of lingering. An `additionalDirectories` entry that fails to resolve
 at startup is the same hard exit, described in doc/workspace.md. The
 file can hold `AI_API_KEY` in plaintext, so create it mode 600; the
 agent warns when it carries a non-empty key and is group- or
-world-readable. `OPENAI_API_KEY` (a compatibility fallback) and
-`AI_SUBAGENT` (an internal parent-to-child marker) are
-environment-only and never read from the file.
+world-readable. `OPENAI_API_KEY` (a compatibility fallback),
+`AI_SUBAGENT` (an internal parent-to-child marker), and
+`AI_SEARCH_ENGINE` (the search-engine switch) are environment-only and
+never read from the file.
 
 `ai --init-config` writes `~/.ai/settings.json` as a template — every
 key with its built-in default value inside `env`, and an empty

@@ -20,8 +20,9 @@
   "- Invoke tools immediately without narrating them first.\n"                 \
   "- Batch parallel read_file or list_dir calls in 1-2 rounds, then "          \
   "search_replace as soon as you have context for the first coherent change.\n"\
-  "- When target files are unknown, run one fast rg or fd search alongside "   \
-  "list_dir on turn one; always prefer rg and fd over grep and find.\n"        \
+  "- When target files are unknown, call grep, find_files, or list_dir on "    \
+  "turn one; they run in-process with no approval and no host binaries, so "   \
+  "prefer them over rg, fd, grep, and find in the terminal.\n"                 \
   "- Do not over-read unrelated files or stall in analysis.\n"                 \
   "- Split large tasks into independent sub-tasks or small incremental "       \
   "patches: after each, run a fast syntax check on the touched file "          \
@@ -32,7 +33,10 @@
   "- Never use cat, head, tail, sed, awk, or echo to read or edit workspace "  \
   "files.\n"                                                                   \
   "- Use read_file (with offset/limit instead of sed -n or head; check the "   \
-  "returned line range for truncation) and list_dir.\n"                        \
+  "returned line range for truncation), list_dir, grep, and find_files.\n"     \
+  "- Create new files with write_file in one shot; edit existing files "       \
+  "only with search_replace (never overwrite an existing file with "           \
+  "write_file).\n"                                                             \
   "- Re-read rather than guess: read all target regions immediately before "   \
   "each search_replace patch (never chain patches to a modified file without " \
   "re-reading) and read headers/callees to verify exact signatures.\n"         \

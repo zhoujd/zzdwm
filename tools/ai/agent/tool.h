@@ -51,7 +51,10 @@ typedef enum
   TOOL_TASK_STATE,
   TOOL_READ_FILE,
   TOOL_LIST_DIR,
+  TOOL_GREP,
+  TOOL_FIND_FILES,
   TOOL_APPLY_PATCH,
+  TOOL_WRITE_FILE,
   TOOL_START_JOB,
   TOOL_JOB_STATUS,
   TOOL_STOP_JOB,
@@ -71,9 +74,14 @@ typedef struct
   char path[PATH_MAX];
   char patch[MAX_PATCH];
   char tool_args[MAX_TOOL_ARGS];
+  char pattern[256];
+  char glob[128];
   long offset;
   long limit;
   int job_id;
+  int case_fold;
+  /* find_files type filter: 0 any, 1 regular files, 2 directories. */
+  int find_type;
   ToolKind kind;
   int supported;
   int valid;
@@ -133,6 +141,27 @@ typedef struct
 int tool_read_file (const char *root, const char *path, long offset, long limit, ToolResult *result);
 int tool_list_dir (const char *root, const char *path, ToolResult *result);
 int tool_apply_patch (const char *root, const char *patch, ToolResult *result);
+/* The read-only search pair: grep walks the tree matching one POSIX
+   extended regex per line (literal when the pattern has no regex
+   metacharacters; folding with case_fold), find_files matches one glob
+   against each entry's path relative to the search root. Both take a
+   directory or a single file as `path`, skip hidden entries and
+   symlinks, honor .gitignore inside a git repository, and cap their
+   results like the other tools. With AI_SEARCH_ENGINE=external both
+   may ride host rg and fd instead — tool_set_search_timeout hands the
+   dispatcher's command timeout down for that — with the built-in
+   walker as a silent fallback either way. */
+int tool_grep (const char *root, const char *path, const char *pattern, const char *glob, int case_fold,
+               ToolResult *result);
+int tool_find_files (const char *root, const char *path, const char *glob, int type_filter, ToolResult *result);
+void tool_set_search_timeout (int seconds);
+/* Build the create-form SEARCH/REPLACE envelope a write_file call rides:
+   the patch engine's create path then gives the body one trailing
+   newline, refuses an existing file, and lands through the same
+   rename-atomic save, worklog, and undo journal as any other patch.
+   Returns 0 when built, -1 when PATH and CONTENT do not fit the buffer,
+   1 when CONTENT contains a line that collides with a patch marker. */
+int tool_write_envelope (char *buffer, size_t capacity, const char *path, const char *content);
 
 /* /undo: revert the newest `count` journal entries by swapping each
    recorded hunk's SEARCH and REPLACE and applying the inverse through

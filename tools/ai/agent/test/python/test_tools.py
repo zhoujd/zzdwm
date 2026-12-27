@@ -566,7 +566,10 @@ class ToolTests(AgentHarness):
                 "run_terminal_command",
                 "read_file",
                 "list_dir",
+                "grep",
+                "find_files",
                 "search_replace",
+                "write_file",
                 "task_state",
                 "task",
                 "start_job",
@@ -1151,6 +1154,349 @@ class ToolTests(AgentHarness):
         )
         self.assertIn("[dir listing: ., 3 entries]", replies[0]["content"])
 
+    def test_grep_searches_contents_without_approval(self):
+        # The built-in grep: in-process, read-only, no approval round, and
+        # hidden entries stay out of the walk.
+        workspace = self.make_workspace(
+            {
+                "src/main.c": "int main(void)\n{\n    return 0;\n}\n",
+                "src/util.c": "int helper(int x)\n{\n    return x;\n}\n",
+                "src/notes.txt": "no code here\n",
+                ".hidden/skip.c": "int hidden\n",
+            }
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("grep", {"pattern": "int", "glob": "*.c"}),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        self.assertIn("[AI greps]: int in .", result.stdout)
+        self.assertNotIn("[a]llow", result.stdout)
+        replies = self.tool_replies(endpoint)
+        content = replies[0]["content"]
+        self.assertIn("src/main.c:1:int main(void)", content)
+        self.assertIn("src/util.c:1:int helper(int x)", content)
+        self.assertNotIn("notes.txt", content)
+        self.assertNotIn("hidden", content)
+        self.assertIn("[grep: ., 2 matching line(s) in 2 of 2 searched file(s)]", content)
+
+    def test_grep_honors_case_fold_path_and_regex(self):
+        workspace = self.make_workspace(
+            {
+                "docs/readme.md": "Find the ALPHA here\nlowercase alpha\n",
+                "code/app.c": "alpha_token\n",
+            }
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("grep", {"pattern": "alpha", "path": "docs"}),
+                named_tool_response(
+                    "grep", {"pattern": "ALPHA", "path": "docs", "case_fold": True}
+                ),
+                named_tool_response("grep", {"pattern": "AL.PHA+", "path": "docs"}),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint, 3)
+        # Case-sensitive: only the literal lowercase hit matches, not
+        # the uppercase line, and code/ stays out of the scoped sweep.
+        self.assertIn("docs/readme.md:2:lowercase alpha", replies[0]["content"])
+        self.assertNotIn("docs/readme.md:1", replies[0]["content"])
+        self.assertNotIn("app.c", replies[0]["content"])
+        self.assertIn(
+            "[grep: docs, 1 matching line(s) in 1 of 1 searched file(s)]",
+            replies[0]["content"],
+        )
+        # Case-fold lowers the bar: both lines of the readme match.
+        self.assertIn("docs/readme.md:1:Find the ALPHA here", replies[1]["content"])
+        self.assertIn("docs/readme.md:2:lowercase alpha", replies[1]["content"])
+        self.assertIn(
+            "[grep: docs, 2 matching line(s) in 1 of 1 searched file(s)]",
+            replies[1]["content"],
+        )
+        # A regex is a regex: the + binds PHA+ and the pattern misses
+        # both lines even though ALPHA sits right there.
+        self.assertIn(
+            "[grep: docs, 0 matching line(s) in 0 of 1 searched file(s)]",
+            replies[2]["content"],
+        )
+
+    def test_grep_reports_invalid_pattern_and_scope(self):
+        # The escape target lives under the real home, outside every
+        # granted root — /tmp is read-write, so a workspace under /tmp
+        # would not actually escape anything.
+        outer = tempfile.mkdtemp(prefix=".ai-outer-", dir=os.path.expanduser("~"))
+        self.addCleanup(shutil.rmtree, outer, ignore_errors=True)
+        workspace = os.path.join(outer, "ws")
+        os.makedirs(workspace)
+        with open(os.path.join(workspace, "a.txt"), "w") as handle:
+            handle.write("x\n")
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("grep", {"pattern": "["}),
+                named_tool_response("grep", {"pattern": "x", "path": "../outside"}),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint, 2)
+        self.assertIn("Error: invalid pattern", replies[0]["content"])
+        self.assertIn("resolves outside the workspace scope", replies[1]["content"])
+
+    def test_searches_join_the_read_ledger(self):
+        # A sweep joins the ledger through the command side door: the
+        # entry names the root and the pattern, so a compacted model
+        # narrows instead of repeating the same search.
+        workspace = self.make_workspace({"src/app.c": "needle\n"})
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("grep", {"pattern": "needle", "path": "src"}),
+                named_tool_response("find_files", {"glob": "*.c", "path": "src"}),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        followup = endpoint.requests[-1]
+        ledger = self.pinned_ledger(followup)
+        self.assertIsNotNone(ledger)
+        self.assertIn("src (cmd: needle)", ledger["content"])
+        self.assertIn("src (cmd: *.c)", ledger["content"])
+
+    def test_grep_and_find_work_without_shell(self):
+        # The read-only analyst set gains search: under --no-shell the
+        # model can still locate code without a terminal.
+        workspace = self.make_workspace({"a.c": "needle\n", "b.h": "x\n"})
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("grep", {"pattern": "needle"}),
+                named_tool_response("find_files", {"glob": "*.c"}),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+            flags=("--no-shell",),
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn("a.c:1:needle", replies[0]["content"])
+        self.assertIn("[find: ., 1 path]", self.tool_replies(endpoint, 2)[1]["content"])
+
+    def test_find_files_lists_paths_by_glob(self):
+        workspace = self.make_workspace(
+            {
+                "src/alpha.c": "x\n",
+                "src/beta.c": "x\n",
+                "src/deep/gamma.c": "x\n",
+                "src/readme.md": "x\n",
+                "build/": None,
+            }
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("find_files", {"glob": "*.c", "path": "src"}),
+                named_tool_response("find_files", {"glob": "*", "type": "dir"}),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        self.assertIn("[AI finds files]: *.c in src", result.stdout)
+        replies = self.tool_replies(endpoint)
+        content = replies[0]["content"]
+        self.assertIn("src/alpha.c", content)
+        self.assertIn("src/beta.c", content)
+        self.assertIn("src/deep/gamma.c", content)
+        self.assertNotIn("readme.md", content)
+        self.assertIn("[find: src, 3 paths]", content)
+        # A bare star glob crosses directories for the type filter too:
+        # every directory under the workspace lists with its slash.
+        walked = self.tool_replies(endpoint, 2)[1]["content"]
+        for name in ("build/", "src/", "src/deep/"):
+            self.assertIn(name, walked)
+        self.assertIn("[find: ., 3 paths]", walked)
+
+    def test_grep_and_find_honor_gitignore(self):
+        # Like rg and fd: inside a git repository the searches skip
+        # ignored entries. Negation, nested files, anchoring, and
+        # directory pruning all follow git's precedence, and a rule the
+        # approximation cannot express fails open — the file stays
+        # visible.
+        workspace = self.make_workspace(
+            {
+                ".git/": None,
+                ".gitignore": "*.log\nbuild/\n!keep.log\n/root-only.txt\n",
+                "a.c": "needle\n",
+                "keep.log": "needle\n",
+                "junk.log": "needle\n",
+                "root-only.txt": "needle\n",
+                "build/out.c": "needle\n",
+                "sub/.gitignore": "hidden.c\n",
+                "sub/hidden.c": "needle\n",
+                "sub/ok.c": "needle\n",
+            }
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("grep", {"pattern": "needle"}),
+                named_tool_response("find_files", {"glob": "*"}),
+                named_tool_response("grep", {"pattern": "needle", "path": "sub"}),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint, 3)
+        content = replies[0]["content"]
+        for row in ("a.c:1:needle", "keep.log:1:needle", "sub/ok.c:1:needle"):
+            self.assertIn(row, content)
+        for hidden in ("junk.log", "root-only.txt", "build/", "hidden.c"):
+            self.assertNotIn(hidden, content)
+        self.assertIn("[grep: ., 3 matching line(s) in 3 of 3 searched file(s)]", content)
+        listed = replies[1]["content"]
+        for name in ("a.c", "keep.log", "sub/", "sub/ok.c"):
+            self.assertIn(name, listed)
+        for hidden in ("junk.log", "build/", "root-only.txt", "hidden.c"):
+            self.assertNotIn(hidden, listed)
+        self.assertIn("[find: ., 4 paths]", listed)
+        # A search rooted below the repository still sees the rules:
+        # the nested file hides hidden.c, rows stay relative to sub,
+        # and the status names the root the model asked for.
+        nested = replies[2]["content"]
+        self.assertIn("ok.c:1:needle", nested)
+        self.assertNotIn("hidden.c", nested)
+        self.assertIn("[grep: sub, 1 matching line(s) in 1 of 1 searched file(s)]", nested)
+
+    def test_gitignore_rules_need_a_repository(self):
+        # Outside a repository the same .gitignore is inert — rg's and
+        # fd's rule, so every engine agrees on when rules apply.
+        workspace = self.make_workspace(
+            {".gitignore": "*.log\n", "a.c": "needle\n", "j.log": "needle\n"}
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("grep", {"pattern": "needle"}),
+                named_tool_response("find_files", {"glob": "*"}),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint, 2)
+        self.assertIn("j.log:1:needle", replies[0]["content"])
+        self.assertIn("j.log", replies[1]["content"])
+
+    def test_ai_search_engine_external_stays_transparent(self):
+        # AI_SEARCH_ENGINE=external rides host rg and fd; the rows,
+        # tallies, and status lines match the built-in walker, and with
+        # the binaries out of PATH the same answers come back anyway —
+        # the model never learns which engine answered.
+        workspace = self.make_workspace(
+            {
+                ".git/": None,
+                ".gitignore": "*.log\n!keep.log\n",
+                "a.c": "needle\n",
+                "keep.log": "needle\n",
+                "junk.log": "needle\n",
+                "sub/ok.c": "needle\n",
+            }
+        )
+        script = [
+            named_tool_response("grep", {"pattern": "needle"}),
+            named_tool_response("find_files", {"glob": "*.c"}),
+            # A slash-bearing glob anchors to the search root; fd's
+            # pattern dialect matches bare names instead, so this row
+            # must come through the same client-side filter either way.
+            named_tool_response("find_files", {"glob": "sub/*.c"}),
+            text_response("done"),
+        ]
+        live = "diagnose\n\n\n/exit\n\n"
+        result, endpoint = self.run_agent(
+            script, live, workspace=workspace, extra_env={"AI_SEARCH_ENGINE": "external"}
+        )
+        replies = self.tool_replies(endpoint, 3)
+        self.assertIn("a.c:1:needle", replies[0]["content"])
+        self.assertIn("keep.log:1:needle", replies[0]["content"])
+        self.assertNotIn("junk.log", replies[0]["content"])
+        self.assertIn("[grep: ., 3 matching line(s) in 3 of 3 searched file(s)]", replies[0]["content"])
+        listed = replies[1]["content"]
+        self.assertIn("a.c", listed)
+        self.assertIn("sub/ok.c", listed)
+        self.assertIn("[find: ., 2 paths]", listed)
+        nested = replies[2]["content"]
+        self.assertIn("sub/ok.c", nested)
+        self.assertNotIn("a.c", nested)
+        self.assertIn("[find: ., 1 path]", nested)
+        # Binaries missing: the built-in walker answers instead.
+        result, endpoint = self.run_agent(
+            script,
+            live,
+            workspace=workspace,
+            extra_env={"AI_SEARCH_ENGINE": "external", "PATH": ""},
+        )
+        replies = self.tool_replies(endpoint, 3)
+        self.assertIn("a.c:1:needle", replies[0]["content"])
+        self.assertIn("[grep: ., 3 matching line(s) in 3 of 3 searched file(s)]", replies[0]["content"])
+        self.assertIn("[find: ., 2 paths]", replies[1]["content"])
+        self.assertIn("[find: ., 1 path]", replies[2]["content"])
+
+    def test_write_file_creates_new_files_in_one_shot(self):
+        workspace = self.make_workspace({"existing.txt": "old\n"})
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response(
+                    "write_file", {"path": "made/new.txt", "content": "alpha\nbeta"}
+                ),
+                named_tool_response("write_file", {"path": "existing.txt", "content": "nope"}),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+            full_access=True,
+        )
+        self.assertIn("[AI writes file]: made/new.txt", result.stdout)
+        with open(os.path.join(workspace, "made/new.txt")) as handle:
+            self.assertEqual(handle.read(), "alpha\nbeta\n")
+        replies = self.tool_replies(endpoint)
+        self.assertIn(
+            "[patch applied: 1 hunk, +2 -0 lines] to made/new.txt",
+            replies[0]["content"],
+        )
+        # One trailing newline, no more.
+        with open(os.path.join(workspace, "made/new.txt"), "rb") as handle:
+            self.assertTrue(handle.read().endswith(b"beta\n"))
+        # An existing file is refused: edits belong to search_replace.
+        self.assertIn(
+            "already exists; give SEARCH lines to edit it instead",
+            self.tool_replies(endpoint, 2)[1]["content"],
+        )
+        with open(os.path.join(workspace, "existing.txt")) as handle:
+            self.assertEqual(handle.read(), "old\n")
+
+    def test_write_file_refuses_marker_lines(self):
+        # A whole marker line inside the body would close the envelope
+        # early, so the call is refused before anything is written.
+        workspace = self.make_workspace({})
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response(
+                    "write_file", {"path": "m.txt", "content": "good\n=======\nalso good"}
+                ),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+            full_access=True,
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn("patch marker", replies[0]["content"])
+        self.assertFalse(os.path.exists(os.path.join(workspace, "m.txt")))
+
     def test_read_ledger_pins_served_reads_into_later_requests(self):
         # Two scripted reads: the block rides every request after the read
         # it names, never the one before, and renders the ranges the way
@@ -1592,7 +1938,8 @@ class ToolTests(AgentHarness):
             workspace=workspace,
         )
         self.assertIn("Error: unsupported tool; use run_terminal_command, read_file, list_dir, "
-                      "search_replace, task_state", self.tool_replies(endpoint)[0]["content"])
+                      "grep, find_files, search_replace, write_file, task_state",
+                      self.tool_replies(endpoint)[0]["content"])
         self.assertNotIn("[AI requests patch]", result.stdout)
         with open(os.path.join(workspace, "app.txt")) as handle:
             self.assertEqual(handle.read(), "original\n")
@@ -2303,8 +2650,8 @@ class ToolTests(AgentHarness):
         replies = self.tool_replies(endpoint)
         self.assertIn(
             "Error: unsupported tool; use run_terminal_command, read_file, list_dir, "
-            "search_replace, task_state, task, start_job, job_status, stop_job, "
-            "ask_user, or a plugin tool.",
+            "grep, find_files, search_replace, write_file, task_state, task, "
+            "start_job, job_status, stop_job, ask_user, or a plugin tool.",
             replies[0]["content"],
         )
 

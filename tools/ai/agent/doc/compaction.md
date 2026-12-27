@@ -22,8 +22,10 @@ and the summary itself is recorded in the session transcript (role
 the bloat.
 
 A compaction cannot make the model forget what it has already read: every
-successful `read_file` and `list_dir` appends one entry to a read ledger
-(path and range), capped at the newest 48 entries or ~4 KiB, and the
+successful `read_file` and `list_dir`, and every `grep` or `find_files`
+sweep, appends one entry to a read ledger
+(path and range, or the search root with its pattern or glob), capped at
+the newest 48 entries or ~4 KiB, and the
 rendered block rides every later request as a pinned system message after
 the summary — `[read this session] cli.c (full), msg.c (lines 1-210),
 test_agent.py (offset 3000, limit 450). Do not read these again; earlier

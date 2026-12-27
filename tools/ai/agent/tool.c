@@ -1,22 +1,34 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* Built-in file tools: read_file, list_dir, and search_replace. They take
-   validated paths instead of shell lines, so workspace enforcement is
-   containment (tool_confine_path) rather than lexical scanning of
-   command text — variable expansion, command substitution, and encoded
-   payloads never reach a shell through them. The module depends only on
-   libc: results come back through ToolResult and the caller owns the
-   approval boundary and the conversation. */
+/* Built-in file tools: read_file, list_dir, grep, find_files,
+   search_replace, and write_file. They take validated paths instead of
+   shell lines, so workspace enforcement is containment
+   (tool_confine_path) rather than lexical scanning of command text —
+   variable expansion, command substitution, and encoded payloads never
+   reach a shell through them. The module itself depends only on libc:
+   results come back through ToolResult and the caller owns the
+   approval boundary and the conversation. The one optional host
+   dependency is the search engines — with AI_SEARCH_ENGINE=external,
+   grep and find_files fork and exec the installed rg and fd directly,
+   never a shell, and fall back to the in-process walkers on any
+   trouble. */
 
 #define _GNU_SOURCE
 
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <fnmatch.h>
+#include <poll.h>
+#include <regex.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "msg.h"
@@ -51,14 +63,15 @@ path_under_root (const char *root, size_t root_length, const char *resolved)
 
 /* Resolve `path` to an absolute canonical path against the launch root,
    symlinked or not: a relative path means the workspace (the process
-   cwd) and an absolute one stands on its own. A leaf that does not
-   exist yet (a new file) resolves its directory and keeps the leaf. */
+   cwd) and an absolute one stands on its own. A missing tail — a new
+   file, possibly in directory chains that do not exist yet — resolves
+   its deepest existing ancestor and rejoins the plain-name remainder. */
 static int
 resolve_against_root (const char *root, const char *path, char *resolved, size_t capacity)
 {
   char absolute[PATH_MAX];
-  char directory[PATH_MAX];
-  char *slash;
+  size_t end;
+  size_t found = 0;
 
   if (path[0] == '/')
     {
@@ -70,27 +83,59 @@ resolve_against_root (const char *root, const char *path, char *resolved, size_t
     return -1;
   if (realpath (absolute, resolved) != NULL)
     return 0;
-  /* The leaf does not exist yet (a new file); resolve its directory. */
-  slash = strrchr (absolute, '/');
-  if (slash == NULL)
+  /* A trailing slash names a directory, never a missing file target. */
+  if (absolute[strlen (absolute) - 1] == '/')
     return -1;
-  if (slash == absolute)
-    strcpy (directory, "/");
-  else if ((size_t)(slash - absolute) >= sizeof (directory))
-    return -1;
-  else
+  /* Climb from the full path to the deepest existing ancestor. */
+  end = strlen (absolute);
+  while (end > 0)
     {
-      memcpy (directory, absolute, (size_t)(slash - absolute));
-      directory[slash - absolute] = 0;
-    }
-  if (realpath (directory, resolved) == NULL)
-    return -1;
-  {
-    size_t resolved_length = strlen (resolved);
-    size_t remaining = capacity - resolved_length;
+      char saved = absolute[end];
 
-    if (remaining < 2 || snprintf (resolved + resolved_length, remaining, "/%s", slash + 1) >= (int)remaining)
-      return -1;
+      absolute[end] = 0;
+      if (realpath (absolute, resolved) != NULL)
+        {
+          found = end;
+          absolute[end] = saved;
+          break;
+        }
+      absolute[end] = saved;
+      while (end > 0 && absolute[end - 1] != '/')
+        end--;
+      while (end > 0 && absolute[end - 1] == '/')
+        end--;
+    }
+  if (found == 0)
+    return -1;
+  /* Rejoin the missing tail. Every component must be a plain name: a
+     "." or ".." there would dodge the containment check the resolved
+     ancestor just passed, and a symlink cannot hide in a component
+     that does not exist. */
+  {
+    const char *tail = absolute + found;
+    size_t resolved_length = strlen (resolved);
+
+    while (*tail != 0)
+      {
+        const char *slash = strchr (tail, '/');
+        size_t component_length = slash != NULL ? (size_t)(slash - tail) : strlen (tail);
+
+        if (component_length == 0)
+          {
+            tail++;
+            continue;
+          }
+        if ((component_length == 1 && tail[0] == '.')
+            || (component_length == 2 && tail[0] == '.' && tail[1] == '.'))
+          return -1;
+        if (resolved_length + component_length + 2 > capacity)
+          return -1;
+        resolved[resolved_length++] = '/';
+        memcpy (resolved + resolved_length, tail, component_length);
+        resolved_length += component_length;
+        resolved[resolved_length] = 0;
+        tail = slash != NULL ? slash + 1 : tail + component_length;
+      }
   }
   return 0;
 }
@@ -342,6 +387,1335 @@ tool_list_dir (const char *root, const char *path, ToolResult *result)
   snprintf (result->status, sizeof (result->status), "[dir listing: %s, %zu entr%s]", path, count,
             count == 1 ? "y" : "ies");
   return 0;
+}
+
+/* --- The read-only search pair: grep and find_files --------------------- */
+
+/* The search walk never follows symlinks and never descends into hidden
+   entries, so it stays inside the resolved root by construction and
+   cannot loop. Two budgets bound it on huge trees: entries visited and
+   output captured; either one tripping marks the result truncated so
+   the status tells the model to narrow the search. The same state
+   carries grep's tallies so the walkers stay parameter-lean. */
+#define MAX_WALK_ENTRIES 20000
+#define MAX_WALK_DEPTH 48
+
+/* The .gitignore approximation rg and fd users expect: inside a git
+   repository the walk skips ignored entries. Coverage is the honest
+   subset — comments, blanks, "!" negation, trailing-slash dir-only
+   patterns, anchoring (a slash inside the pattern names a path from the
+   .gitignore's directory), basename-at-any-depth otherwise, last match
+   wins with deeper files overriding shallower. Corner git syntax the
+   matcher cannot express simply fails to match, so a miss always lands
+   on the noisy side, where the model still sees the file, never on the
+   silently-hidden side. ".git" is already excluded as a hidden entry;
+   .git/info/exclude and the global excludes file are skipped on
+   purpose, and outside a git repository no ignore rules apply at all. */
+#define MAX_IGNORE_PATTERNS 4096
+#define MAX_IGNORE_LINE 1024
+
+typedef struct
+{
+  char *text;         /* body after "!", a trailing "/", and a leading "/" or star-star-slash come off */
+  size_t base_length; /* strlen of the directory holding the .gitignore this came from */
+  int negate;
+  int dir_only;
+  int anchored;       /* the pattern names a path, not just a basename */
+} IgnorePattern;
+
+typedef struct
+{
+  IgnorePattern *items;
+  size_t count;
+  size_t slots;
+  size_t *marks; /* level starts: marks[level] .. next mark (or count) is one .gitignore file */
+  size_t levels;
+  size_t mark_slots;
+} IgnoreState;
+
+static void
+ignore_release (IgnoreState *ignore)
+{
+  size_t index;
+
+  for (index = 0; index < ignore->count; index++)
+    free (ignore->items[index].text);
+  free (ignore->items);
+  free (ignore->marks);
+  ignore->items = NULL;
+  ignore->marks = NULL;
+  ignore->count = 0;
+  ignore->slots = 0;
+  ignore->levels = 0;
+  ignore->mark_slots = 0;
+}
+
+static void
+ignore_pop (IgnoreState *ignore)
+{
+  size_t index;
+
+  if (ignore->levels == 0)
+    return;
+  for (index = ignore->marks[ignore->levels - 1]; index < ignore->count; index++)
+    free (ignore->items[index].text);
+  ignore->count = ignore->marks[--ignore->levels];
+}
+
+/* Push one directory's .gitignore as a level. Every directory gets a
+   level whether or not it holds a file, so pushes and pops stay paired
+   without call-site bookkeeping. Parse failures just stop the level
+   short: fewer patterns means more visible entries, the safe side. */
+static void
+ignore_push_level (IgnoreState *ignore, const char *directory)
+{
+  char path[PATH_MAX];
+  FILE *file;
+  char *line = NULL;
+  size_t capacity = 0;
+  ssize_t length;
+  size_t base_length = strlen (directory);
+
+  if (ignore->levels == ignore->mark_slots)
+    {
+      size_t *grown;
+      size_t slots = ignore->mark_slots != 0 ? ignore->mark_slots * 2 : 16;
+
+      grown = realloc (ignore->marks, slots * sizeof (*grown));
+      if (grown == NULL)
+        return;
+      ignore->marks = grown;
+      ignore->mark_slots = slots;
+    }
+  ignore->marks[ignore->levels++] = ignore->count;
+  if (snprintf (path, sizeof (path), "%s/.gitignore", directory) >= (int)sizeof (path))
+    return;
+  file = fopen (path, "r");
+  if (file == NULL)
+    return;
+  while ((length = getline (&line, &capacity, file)) >= 0)
+    {
+      /* line stays getline's handle (a moved pointer would corrupt the
+         next read), so the parse walks a separate cursor. */
+      const char *cursor;
+      IgnorePattern pattern;
+
+      while (length > 0 && (line[length - 1] == '\n' || line[length - 1] == '\r' || line[length - 1] == ' '))
+        length--;
+      if (length >= MAX_IGNORE_LINE)
+        continue;
+      line[length] = 0;
+      if (length == 0 || line[0] == '#' || ignore->count >= MAX_IGNORE_PATTERNS)
+        continue;
+      memset (&pattern, 0, sizeof (pattern));
+      cursor = line;
+      if (cursor[0] == '!')
+        {
+          pattern.negate = 1;
+          cursor++;
+          length--;
+        }
+      if (length > 0 && cursor[length - 1] == '/')
+        {
+          pattern.dir_only = 1;
+          length--;
+        }
+      pattern.anchored = memchr (cursor, '/', (size_t)length) != NULL;
+      if (pattern.anchored && cursor[0] == '/')
+        {
+          cursor++;
+          length--;
+        }
+      /* A leading star-star-slash wants the pattern at any depth; with
+         a single component left that is just the basename form, and
+         with more slashes it stays top-level-anchored, a miss on the
+         noisy side. */
+      if (length > 2 && strncmp (cursor, "**/", 3) == 0)
+        {
+          cursor += 3;
+          length -= 3;
+          if (memchr (cursor, '/', (size_t)length) == NULL)
+            pattern.anchored = 0;
+        }
+      /* A trailing slash-star-star wants everything under a directory;
+         pruning the directory itself is the same deal in practice. */
+      if (pattern.anchored && length > 2 && strncmp (cursor + length - 3, "/**", 3) == 0)
+        {
+          length -= 3;
+          pattern.dir_only = 1;
+        }
+      if (length == 0)
+        continue;
+      pattern.text = malloc ((size_t)length + 1);
+      if (pattern.text == NULL)
+        break;
+      memcpy (pattern.text, cursor, (size_t)length);
+      pattern.text[length] = 0;
+      pattern.base_length = base_length;
+      if (ignore->count == ignore->slots)
+        {
+          IgnorePattern *grown;
+          size_t slots = ignore->slots != 0 ? ignore->slots * 2 : 16;
+
+          grown = realloc (ignore->items, slots * sizeof (*grown));
+          if (grown == NULL)
+            {
+              free (pattern.text);
+              break;
+            }
+          ignore->items = grown;
+          ignore->slots = slots;
+        }
+      ignore->items[ignore->count++] = pattern;
+    }
+  free (line);
+  fclose (file);
+}
+
+/* The ignore verdict for one child: every level from the repository
+   root down to the current directory gets a say, in file order, and
+   the last matching pattern wins — the precedence git gives deeper
+   files and later lines. */
+static int
+ignore_matches (const IgnoreState *ignore, const char *child_absolute, const char *name, int is_dir)
+{
+  int ignored = 0;
+  size_t level;
+  size_t index;
+
+  for (level = 0; level < ignore->levels; level++)
+    {
+      size_t end = level + 1 < ignore->levels ? ignore->marks[level + 1] : ignore->count;
+
+      for (index = ignore->marks[level]; index < end; index++)
+        {
+          const IgnorePattern *pattern = &ignore->items[index];
+
+          if (pattern->dir_only && !is_dir)
+            continue;
+          if (pattern->anchored)
+            {
+              const char *relative = child_absolute + pattern->base_length;
+
+              if (*relative == '/')
+                relative++;
+              if (*relative != 0 && fnmatch (pattern->text, relative, FNM_PATHNAME) == 0)
+                ignored = !pattern->negate;
+            }
+          else if (fnmatch (pattern->text, name, 0) == 0)
+            ignored = !pattern->negate;
+        }
+    }
+  return ignored;
+}
+
+/* Load the .gitignore chain for a walk root: the nearest enclosing git
+   repository tops the stack, then every directory from it down to the
+   search root contributes a level, so a search rooted below the
+   repository still sees the repository's rules. Returns 0 with nothing
+   pushed when no repository encloses the root — rg's rule that ignore
+   files only count inside a repo. The walk root itself is never
+   filtered: the model named it explicitly. */
+static int
+ignore_push_chain (IgnoreState *ignore, const char *absolute)
+{
+  size_t chain[MAX_WALK_DEPTH + 2];
+  size_t depth_count = 0;
+  size_t length = strlen (absolute);
+  size_t index;
+  char probe[PATH_MAX];
+
+  while (depth_count < sizeof (chain) / sizeof (chain[0]))
+    {
+      char git_path[PATH_MAX + 8];
+
+      chain[depth_count++] = length;
+      if (snprintf (git_path, sizeof (git_path), "%.*s/.git", (int)length, absolute) < (int)sizeof (git_path)
+          && access (git_path, F_OK) == 0)
+        break;
+      if (length == 0)
+        return 0;
+      while (length > 0 && absolute[length - 1] != '/')
+        length--;
+      while (length > 0 && absolute[length - 1] == '/')
+        length--;
+    }
+  if (depth_count == sizeof (chain) / sizeof (chain[0]))
+    return 0;
+  for (index = depth_count; index > 0; index--)
+    {
+      snprintf (probe, sizeof (probe), "%.*s", (int)chain[index - 1], absolute);
+      ignore_push_level (ignore, probe);
+    }
+  return 1;
+}
+
+/* --- The optional external engines: rg and fd --------------------------- */
+
+/* AI_SEARCH_ENGINE=external hands the search pair to host rg and fd
+   when they are installed, buying native speed on the machines that
+   have them. The default — the variable unset or any other value —
+   keeps the built-in walker, so the static binary searches any host
+   with no dependencies. Either way the model sees one interface: no
+   approval, the same row formats, the same caps, and any trouble —
+   missing binary, launch failure, timeout, unhappy exit — quietly
+   falls back to the built-in walker, so nothing about the engine ever
+   reaches the conversation. No shell is involved: the tools fork and
+   exec the resolved binary directly with a closed argv, which keeps
+   the promise --no-shell makes, and the child never gets Landlock
+   because the engines only read the tree the resolver already
+   confined, exactly like the in-process walker. */
+static int search_timeout = 600;
+
+void
+tool_set_search_timeout (int seconds)
+{
+  search_timeout = seconds;
+}
+
+static int
+search_engine_external (void)
+{
+  const char *setting = getenv ("AI_SEARCH_ENGINE");
+
+  return setting != NULL && strcmp (setting, "external") == 0;
+}
+
+/* One program name resolved through PATH: the absolute path lands in
+   resolved, and a missing or non-executable name returns 0. */
+static int
+locate_program (const char *name, char *resolved, size_t capacity)
+{
+  const char *scan = getenv ("PATH");
+
+  if (scan == NULL)
+    return 0;
+  while (*scan != 0)
+    {
+      const char *end = strchr (scan, ':');
+      size_t length = end != NULL ? (size_t) (end - scan) : strlen (scan);
+
+      if (length > 0)
+        {
+          int used = snprintf (resolved, capacity, "%.*s/%s", (int) length, scan, name);
+
+          if (used > 0 && (size_t) used < capacity && access (resolved, X_OK) == 0)
+            return 1;
+        }
+      scan += length;
+      if (*scan == ':')
+        scan++;
+    }
+  return 0;
+}
+
+/* The forked child for one external search: default dispositions, a
+   quiet stdin and stderr, stdout on the pipe, the search root as its
+   working directory, then the engine itself. Never returns. */
+static void
+spawn_search_child (int pipe_fds[2], char *const argv[], const char *directory)
+{
+  struct sigaction action;
+  int null;
+
+  /* The parent may ignore SIGPIPE; the engine should die naturally
+     when the capture stops reading instead of running on. */
+  memset (&action, 0, sizeof (action));
+  action.sa_handler = SIG_DFL;
+  sigaction (SIGPIPE, &action, NULL);
+  close (pipe_fds[0]);
+  dup2 (pipe_fds[1], STDOUT_FILENO);
+  null = open ("/dev/null", O_RDWR);
+  if (null >= 0)
+    {
+      dup2 (null, STDIN_FILENO);
+      dup2 (null, STDERR_FILENO);
+      if (null > STDERR_FILENO)
+        close (null);
+    }
+  if (pipe_fds[1] != STDOUT_FILENO)
+    close (pipe_fds[1]);
+  if (chdir (directory) < 0)
+    _exit (126);
+  execv (argv[0], argv);
+  _exit (127);
+}
+
+typedef int (*SearchRowSink) (const char *line, size_t length, void *context);
+
+/* Run one external search to completion, handing every whole output
+   row to the sink without its newline. Returns 0 when the program
+   exited on its own, 1 when the sink asked to stop early (the capture
+   cap), and -1 when the run went wrong — launch failure, timeout, or
+   a signal death — which sends the caller back to the built-in
+   walker. A row longer than the buffer cannot become a whole line
+   under the cap anyway; it is skipped and reported through
+   row_overflow so the caller can mark the result truncated. */
+static int
+run_search_program (char *const argv[], const char *directory, time_t deadline,
+                    SearchRowSink sink, void *context, int *row_overflow, int *exit_status)
+{
+  static char row[TOOL_OUTPUT_SIZE + 1];
+  int pipe_fds[2];
+  pid_t child;
+  size_t row_length = 0;
+  int dropped_row = 0;
+  int status = 0;
+  struct pollfd descriptor;
+
+  *exit_status = 0;
+  *row_overflow = 0;
+  if (pipe2 (pipe_fds, O_CLOEXEC) < 0)
+    return -1;
+  /* The child's dup2'd stdout clears the close-on-exec flag, so the
+     write end stays open across the exec; only the parent's read end
+     polls, non-blocking, so a full pipe backpressures the engine. */
+  if (fcntl (pipe_fds[0], F_SETFL, O_NONBLOCK) < 0)
+    {
+      close (pipe_fds[0]);
+      close (pipe_fds[1]);
+      return -1;
+    }
+  child = fork ();
+  if (child < 0)
+    {
+      close (pipe_fds[0]);
+      close (pipe_fds[1]);
+      return -1;
+    }
+  if (child == 0)
+    spawn_search_child (pipe_fds, argv, directory);
+  close (pipe_fds[1]);
+  descriptor.fd = pipe_fds[0];
+  descriptor.events = POLLIN;
+  for (;;)
+    {
+      char chunk[2048];
+      ssize_t received;
+      int poll_result;
+
+      poll_result = poll (&descriptor, 1, 100);
+      if (poll_result < 0)
+        {
+          if (errno == EINTR)
+            continue;
+          break;
+        }
+      if (poll_result > 0 && (descriptor.revents & (POLLIN | POLLHUP)))
+        {
+          received = read (pipe_fds[0], chunk, sizeof (chunk));
+          if (received > 0)
+            {
+              size_t start = 0;
+
+              while (start < (size_t) received)
+                {
+                  const char *newline = memchr (chunk + start, '\n', (size_t) received - start);
+                  size_t piece = newline != NULL
+                                     ? (size_t) (newline - (chunk + start)) + 1
+                                     : (size_t) received - start;
+
+                  if (dropped_row)
+                    ;
+                  else if (row_length + piece > sizeof (row))
+                    {
+                      dropped_row = 1;
+                      *row_overflow = 1;
+                    }
+                  else
+                    {
+                      memcpy (row + row_length, chunk + start, piece);
+                      row_length += piece;
+                    }
+                  if (newline != NULL)
+                    {
+                      if (!dropped_row && sink (row, row_length - 1, context) != 0)
+                        {
+                          close (pipe_fds[0]);
+                          kill (child, SIGKILL);
+                          while (waitpid (child, &status, 0) < 0 && errno == EINTR)
+                            ;
+                          return 1;
+                        }
+                      row_length = 0;
+                      dropped_row = 0;
+                    }
+                  start += piece;
+                }
+            }
+          else if (received == 0)
+            break;
+          else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+            break;
+        }
+      if (deadline > 0 && time (NULL) >= deadline)
+        {
+          close (pipe_fds[0]);
+          kill (child, SIGKILL);
+          while (waitpid (child, &status, 0) < 0 && errno == EINTR)
+            ;
+          return -1;
+        }
+    }
+  close (pipe_fds[0]);
+  while (waitpid (child, &status, 0) < 0 && errno == EINTR)
+    ;
+  if (WIFEXITED (status))
+    {
+      *exit_status = WEXITSTATUS (status);
+      return 0;
+    }
+  return -1;
+}
+
+typedef struct
+{
+  char *output;
+  size_t capacity;
+  size_t captured;
+  int truncated;
+} CaptureSink;
+
+/* The body sink: whole rows append until the cap, then the read stops
+   and the caller reports truncation. */
+static int
+capture_row (const char *line, size_t length, void *context)
+{
+  CaptureSink *sink = context;
+
+  if (sink->captured + length + 1 > sink->capacity)
+    {
+      sink->truncated = 1;
+      return 1;
+    }
+  memcpy (sink->output + sink->captured, line, length);
+  sink->captured += length;
+  sink->output[sink->captured++] = '\n';
+  return 0;
+}
+
+typedef struct
+{
+  const char *glob;
+  size_t count;
+} CountSink;
+
+/* The searched-file count sink: rg --files names the candidates the
+   engine itself would open — ignore rules and hidden entries included
+   — so counting the rows that pass the glob gives the "of M searched"
+   tally. */
+static int
+count_row (const char *line, size_t length, void *context)
+{
+  CountSink *sink = context;
+  char path[PATH_MAX];
+
+  if (length >= 2 && line[0] == '.' && line[1] == '/')
+    {
+      line += 2;
+      length -= 2;
+    }
+  if (sink->glob[0] != 0)
+    {
+      if (length >= sizeof (path))
+        return 0;
+      memcpy (path, line, length);
+      path[length] = 0;
+      if (fnmatch (sink->glob, path, 0) != 0)
+        return 0;
+    }
+  sink->count++;
+  return 0;
+}
+
+/* Split one "path:line:text" row by scanning from the right for the
+   colon whose span to the next colon is a nonempty run of digits; the
+   bytes before that colon are the file path. Zero means the row did
+   not parse. */
+static size_t
+match_row_file_length (const char *line, size_t length)
+{
+  size_t position = length;
+
+  while (position > 0)
+    {
+      size_t scan;
+      size_t digits = 0;
+
+      position--;
+      if (line[position] != ':')
+        continue;
+      scan = position + 1;
+      while (scan < length && line[scan] >= '0' && line[scan] <= '9')
+        {
+          digits++;
+          scan++;
+        }
+      if (digits > 0 && scan < length && line[scan] == ':')
+        return position;
+    }
+  return 0;
+}
+
+/* rg prefixes rows with "./" and its --glob flag would whitelist
+   ignored files back into the walk (a glob outranks .gitignore), so
+   the glob filter runs here on the captured rows: a row whose file
+   fails it is dropped, the prefix comes off, and the tallies the
+   status line reports survive the compaction in place. Single-threaded
+   rg keeps each file's rows contiguous, so the file count is a
+   change-detection count. */
+static void
+filter_grep_rows (char *output, size_t *captured, const char *glob, long *matches, size_t *files_matched)
+{
+  char previous[PATH_MAX];
+  size_t previous_length = 0;
+  size_t read = 0;
+  size_t write = 0;
+
+  *matches = 0;
+  *files_matched = 0;
+  while (read < *captured)
+    {
+      char *row = output + read;
+      char *newline = memchr (row, '\n', *captured - read);
+      size_t length = newline != NULL ? (size_t) (newline - row) + 1 : *captured - read;
+      size_t body_length = length - (row[length - 1] == '\n' ? 1 : 0);
+      size_t file_offset = 0;
+      size_t file_length = match_row_file_length (row, body_length);
+      int keep = 1;
+
+      if (body_length >= 2 && row[0] == '.' && row[1] == '/')
+        {
+          file_offset = 2;
+          if (file_length >= 2)
+            file_length -= 2;
+        }
+      if (glob[0] != 0 && file_length > 0 && file_length < sizeof (previous))
+        {
+          char saved = row[file_offset + file_length];
+
+          row[file_offset + file_length] = 0;
+          keep = fnmatch (glob, row + file_offset, 0) == 0;
+          row[file_offset + file_length] = saved;
+        }
+      if (keep)
+        {
+          const char *kept = row + file_offset;
+          size_t kept_length = length - file_offset;
+
+          if (write != (size_t) (kept - output))
+            memmove (output + write, kept, kept_length);
+          *matches += 1;
+          if (file_length > 0
+              && (file_length != previous_length || memcmp (output + write, previous, file_length) != 0))
+            *files_matched += 1;
+          if (file_length > 0 && file_length < sizeof (previous))
+            {
+              memcpy (previous, output + write, file_length);
+              previous_length = file_length;
+            }
+          write += kept_length;
+        }
+      read += length;
+    }
+  *captured = write;
+}
+
+/* One grep through host rg. Zero: the result stands in result and
+   output. -1: the built-in walker should answer instead. */
+static int
+external_grep (const char *root, const char *path, const char *pattern, const char *glob, int case_fold,
+               char *output, ToolResult *result)
+{
+  char program[PATH_MAX];
+  char *argv[16];
+  size_t index = 0;
+  CaptureSink capture;
+  CountSink counter;
+  time_t deadline = search_timeout > 0 ? time (NULL) + search_timeout : 0;
+  int exit_status = 0;
+  int row_overflow = 0;
+  long matches = 0;
+  size_t files_matched = 0;
+  char note[96];
+  int run;
+
+  if (!locate_program ("rg", program, sizeof (program)))
+    return -1;
+  /* Numbered rows without per-file headings; engine chatter stays on
+   the silenced stderr; one thread keeps a file's rows contiguous for
+   the count; "--" protects a pattern that starts with a dash. */
+  argv[index++] = program;
+  argv[index++] = "-n";
+  argv[index++] = "--no-heading";
+  argv[index++] = "--color";
+  argv[index++] = "never";
+  argv[index++] = "--no-messages";
+  argv[index++] = "-j";
+  argv[index++] = "1";
+  if (case_fold)
+    argv[index++] = "-i";
+  argv[index++] = "--";
+  argv[index++] = (char *) pattern;
+  argv[index++] = (char *) ".";
+  argv[index] = NULL;
+  capture.output = output;
+  capture.capacity = TOOL_OUTPUT_SIZE;
+  capture.captured = 0;
+  capture.truncated = 0;
+  run = run_search_program (argv, root, deadline, capture_row, &capture, &row_overflow, &exit_status);
+  /* Zero is a completed run; one is the capture cap stopping the
+     stream, whose partial body still stands. rg exits 1 for "no
+     matches" and anything else is an error the built-in walker gets
+     to judge for itself. */
+  if (run < 0)
+    return -1;
+  if (run == 0 && exit_status != 0 && exit_status != 1)
+    return -1;
+  filter_grep_rows (output, &capture.captured, glob, &matches, &files_matched);
+  /* The searched tally is a second, cheap pass: --files names the
+     candidates without reading contents, under the same ignore and
+     hidden rules. rg exits 1 when the candidate list is empty. */
+  index = 0;
+  argv[index++] = program;
+  argv[index++] = "--files";
+  argv[index++] = "--no-messages";
+  argv[index] = NULL;
+  counter.glob = glob;
+  counter.count = 0;
+  if (run_search_program (argv, root, deadline, count_row, &counter, &row_overflow, &exit_status) < 0
+      || (exit_status != 0 && exit_status != 1))
+    return -1;
+  result->body = output;
+  result->body_length = capture.captured;
+  result->failed = 0;
+  note[0] = 0;
+  if (capture.truncated || row_overflow)
+    snprintf (note, sizeof (note), "; output truncated - narrow the path or glob");
+  snprintf (result->status, sizeof (result->status),
+            "[grep: %s, %ld matching line(s) in %zu of %zu searched file(s)%s]", path, matches,
+            files_matched, counter.count, note);
+  return 0;
+}
+
+typedef struct
+{
+  char *output;
+  size_t capacity;
+  size_t captured;
+  int truncated;
+  const char *glob;
+  size_t found;
+} FindSink;
+
+/* The find sink: fd lists candidates with a "./" prefix and
+   directories with a trailing slash. The glob filters here, against
+   the same relative path the built-in walker matches, so both engines
+   agree on what "*" and "?" cross — fd's own pattern dialect matches
+   basenames unless the pattern carries a slash, which is not this
+   tool's contract. */
+static int
+find_row (const char *line, size_t length, void *context)
+{
+  FindSink *sink = context;
+  char path[PATH_MAX];
+  size_t directory = 0;
+
+  if (length >= 2 && line[0] == '.' && line[1] == '/')
+    {
+      line += 2;
+      length -= 2;
+    }
+  if (length > 0 && line[length - 1] == '/')
+    {
+      directory = 1;
+      length--;
+    }
+  if (length >= sizeof (path))
+    return 0;
+  memcpy (path, line, length);
+  path[length] = 0;
+  if (sink->glob[0] != 0 && fnmatch (sink->glob, path, 0) != 0)
+    return 0;
+  if (sink->captured + length + 2 > sink->capacity)
+    {
+      sink->truncated = 1;
+      return 1;
+    }
+  memcpy (sink->output + sink->captured, path, length);
+  sink->captured += length;
+  if (directory)
+    sink->output[sink->captured++] = '/';
+  sink->output[sink->captured++] = '\n';
+  sink->found++;
+  return 0;
+}
+
+/* One find_files through host fd (fdfind on the distributions that
+   spell it that way). Zero: the result stands. -1: the built-in walker
+   should answer instead. */
+static int
+external_find (const char *root, const char *path, const char *glob, int type_filter, char *output,
+               ToolResult *result)
+{
+  char program[PATH_MAX];
+  char *argv[10];
+  size_t index = 0;
+  FindSink sink;
+  time_t deadline = search_timeout > 0 ? time (NULL) + search_timeout : 0;
+  int exit_status = 0;
+  int row_overflow = 0;
+  char note[96];
+  int run;
+
+  if (!locate_program ("fd", program, sizeof (program))
+      && !locate_program ("fdfind", program, sizeof (program)))
+    return -1;
+  /* An empty pattern lists every candidate — hidden entries, symlinks,
+     and .gitignore rules handled fd's way, which matches the walker —
+     and the glob filters in the sink. Repeated "-t" flags union the
+     types, so the unfiltered call still keeps special entries out the
+     way the built-in walker does. */
+  argv[index++] = program;
+  argv[index++] = "-s";
+  if (type_filter == 1)
+    {
+      argv[index++] = "-t";
+      argv[index++] = "f";
+    }
+  else if (type_filter == 2)
+    {
+      argv[index++] = "-t";
+      argv[index++] = "d";
+    }
+  else
+    {
+      argv[index++] = "-t";
+      argv[index++] = "f";
+      argv[index++] = "-t";
+      argv[index++] = "d";
+    }
+  argv[index++] = (char *) "";
+  argv[index++] = (char *) ".";
+  argv[index] = NULL;
+  sink.output = output;
+  sink.capacity = TOOL_OUTPUT_SIZE;
+  sink.captured = 0;
+  sink.truncated = 0;
+  sink.glob = glob;
+  sink.found = 0;
+  run = run_search_program (argv, root, deadline, find_row, &sink, &row_overflow, &exit_status);
+  if (run < 0)
+    return -1;
+  /* Zero is a completed run and one is the capture cap stopping the
+     stream; fd exits 0 even with nothing found. */
+  if (run == 0 && exit_status != 0)
+    return -1;
+  result->body = output;
+  result->body_length = sink.captured;
+  result->failed = 0;
+  note[0] = 0;
+  if (sink.truncated || row_overflow)
+    snprintf (note, sizeof (note), "; output truncated - narrow the path or glob");
+  snprintf (result->status, sizeof (result->status), "[find: %s, %zu path%s%s]", path, sink.found,
+            sink.found == 1 ? "" : "s", note);
+  return 0;
+}
+
+typedef struct
+{
+  size_t captured;
+  size_t entries;
+  int truncated;
+  long matches;
+  size_t files_matched;
+  size_t searched;
+  size_t binary_files;
+  size_t found_files;
+  size_t found_dirs;
+  /* The gitignore approximation: the chain pushed at the walk root
+     stays live until ignore_release, while child levels pop as the
+     depth-first walk leaves each directory. */
+  IgnoreState ignore;
+  int ignore_active;
+} WalkState;
+
+/* Names worth visiting in one directory, sorted so two runs of the same
+   search agree: dot entries, anything hidden, and .git (already hidden,
+   but named for the reader) stay out. Returns a malloc'd array of
+   malloc'd names with *COUNT set, or NULL with *COUNT 0 when the
+   directory cannot be read. The caller frees every name and the array. */
+static char **
+sorted_walk_entries (const char *directory, size_t *count)
+{
+  char **names = NULL;
+  size_t held = 0;
+  size_t slots = 16;
+  size_t index;
+  DIR *handle = opendir (directory);
+  struct dirent *entry;
+
+  *count = 0;
+  if (handle == NULL)
+    return NULL;
+  names = malloc (slots * sizeof (*names));
+  while (names != NULL && (entry = readdir (handle)) != NULL)
+    {
+      char **grown;
+
+      if (entry->d_name[0] == '.')
+        continue;
+      if (held == slots)
+        {
+          slots *= 4;
+          grown = realloc (names, slots * sizeof (*names));
+          if (grown == NULL)
+            break;
+          names = grown;
+        }
+      names[held] = malloc (strlen (entry->d_name) + 1);
+      if (names[held] == NULL)
+        break;
+      strcpy (names[held], entry->d_name);
+      held++;
+    }
+  closedir (handle);
+  if (names == NULL)
+    return NULL;
+  for (index = 0; index + 1 < held; index++)
+    {
+      size_t swap;
+
+      for (swap = index + 1; swap < held; swap++)
+        if (strcmp (names[swap], names[index]) < 0)
+          {
+            char *moved = names[index];
+
+            names[index] = names[swap];
+            names[swap] = moved;
+          }
+    }
+  *count = held;
+  return names;
+}
+
+static void
+free_walk_entries (char **names, size_t count)
+{
+  size_t index;
+
+  for (index = 0; index < count; index++)
+    free (names[index]);
+  free (names);
+}
+
+/* One line of search output. Returns 0 when it fit, -1 when the output
+   window is full (the walk marks itself truncated and stops). */
+static int
+walk_append (WalkState *state, char *output, const char *text, size_t length)
+{
+  if (state->captured + length + 1 > TOOL_OUTPUT_SIZE)
+    {
+      state->truncated = 1;
+      return -1;
+    }
+  memcpy (output + state->captured, text, length);
+  state->captured += length;
+  output[state->captured] = 0;
+  return 0;
+}
+
+/* Grep one file. getline keeps NUL bytes visible (fgets would hide them
+   behind strlen), so a binary file is detected and skipped whole rather
+   than matched through its printable stretches; the return is 1 for a
+   skipped binary file. Lines longer than MAX_TOOL_LINE are skipped
+   unmatched: matching a truncated line could report a false hit or miss
+   a real one past the cut. Matching lines print whole or not at all:
+   one that would not fit the remaining window ends the capture with the
+   truncation flag set. */
+static int
+grep_file (const char *absolute, const char *relative, regex_t *expression, WalkState *state, char *output)
+{
+  FILE *file = fopen (absolute, "r");
+  char *line = NULL;
+  size_t capacity = 0;
+  ssize_t length;
+  long number = 0;
+  long before = state->matches;
+  int binary = 0;
+
+  if (file == NULL)
+    return 0; /* unreadable entries are skipped, like rg's quiet ones */
+  while ((length = getline (&line, &capacity, file)) >= 0)
+    {
+      size_t room;
+      int used;
+
+      number++;
+      if (memchr (line, '\0', (size_t)length) != NULL)
+        {
+          binary = 1;
+          break;
+        }
+      while (length > 0 && (line[length - 1] == '\n' || line[length - 1] == '\r'))
+        length--;
+      if (length >= (ssize_t) MAX_TOOL_LINE)
+        continue;
+      line[length] = 0;
+      if (regexec (expression, line, 0, NULL, 0) != 0)
+        continue;
+      room = TOOL_OUTPUT_SIZE - state->captured;
+      used = snprintf (output + state->captured, room + 1, "%s:%ld:%.*s\n", relative, number, (int)length,
+                       line);
+      if (used < 0)
+        continue;
+      if ((size_t)used > room)
+        {
+          state->truncated = 1;
+          break;
+        }
+      state->captured += (size_t)used;
+      state->matches++;
+    }
+  free (line);
+  fclose (file);
+  if (state->matches > before)
+    state->files_matched++;
+  return binary;
+}
+
+/* Depth-first walk with grep's matcher. A regular file as the root is
+   searched directly, like rg on a named file; the glob filter applies
+   to each file's path relative to the search root. */
+static void
+walk_grep (const char *absolute, const char *relative, int depth, regex_t *expression, const char *glob,
+           WalkState *state, char *output)
+{
+  char **names;
+  size_t count = 0;
+  size_t index;
+  struct stat info;
+
+  if (lstat (absolute, &info) != 0)
+    return;
+  if (S_ISLNK (info.st_mode))
+    return;
+  if (!S_ISDIR (info.st_mode))
+    {
+      if (S_ISREG (info.st_mode))
+        {
+          state->searched++;
+          if (grep_file (absolute, relative, expression, state, output) != 0)
+            state->binary_files++;
+        }
+      return;
+    }
+  if (depth >= MAX_WALK_DEPTH)
+    {
+      state->truncated = 1;
+      return;
+    }
+  /* The walk root loads the repository's whole .gitignore chain, a
+     child pushes just its own file, and ignored entries never descend
+     (an ignored directory hides its subtree, like git pruning). */
+  if (depth == 0)
+    state->ignore_active = ignore_push_chain (&state->ignore, absolute);
+  else if (state->ignore_active)
+    ignore_push_level (&state->ignore, absolute);
+  names = sorted_walk_entries (absolute, &count);
+  if (names != NULL)
+    {
+      for (index = 0; index < count; index++)
+        {
+          char child_absolute[PATH_MAX];
+          char child_relative[PATH_MAX];
+          struct stat child_info;
+
+          state->entries++;
+          if (state->entries > MAX_WALK_ENTRIES)
+            {
+              state->truncated = 1;
+              break;
+            }
+          if (state->truncated)
+            break;
+          if (snprintf (child_absolute, sizeof (child_absolute), "%s/%s", absolute, names[index])
+              >= (int)sizeof (child_absolute))
+            continue;
+          if (relative[0] != 0)
+            {
+              if (snprintf (child_relative, sizeof (child_relative), "%s/%s", relative, names[index])
+                  >= (int)sizeof (child_relative))
+                continue;
+            }
+          else if (snprintf (child_relative, sizeof (child_relative), "%s", names[index])
+                   >= (int)sizeof (child_relative))
+            continue;
+          if (lstat (child_absolute, &child_info) != 0)
+            continue;
+          if (S_ISLNK (child_info.st_mode))
+            continue;
+          if (state->ignore_active
+              && ignore_matches (&state->ignore, child_absolute, names[index], S_ISDIR (child_info.st_mode)))
+            continue;
+          if (S_ISDIR (child_info.st_mode))
+            walk_grep (child_absolute, child_relative, depth + 1, expression, glob, state, output);
+          else if (S_ISREG (child_info.st_mode))
+            {
+              if (glob[0] != 0 && fnmatch (glob, child_relative, 0) != 0)
+                continue;
+              state->searched++;
+              if (grep_file (child_absolute, child_relative, expression, state, output) != 0)
+                state->binary_files++;
+            }
+        }
+      free_walk_entries (names, count);
+    }
+  /* The root's chain lives until ignore_release; a child's own level
+     pops before the walk returns to its parent. */
+  if (depth > 0 && state->ignore_active)
+    ignore_pop (&state->ignore);
+}
+
+int
+tool_grep (const char *root, const char *path, const char *pattern, const char *glob, int case_fold,
+           ToolResult *result)
+{
+  static char output[TOOL_OUTPUT_SIZE + 1];
+  char resolved[PATH_MAX];
+  char relative[PATH_MAX];
+  regex_t expression;
+  char compile_error[192];
+  WalkState state;
+  int compiled;
+
+  memset (&state, 0, sizeof (state));
+  result->body = output;
+  result->body_length = 0;
+  result->failed = 0;
+  output[0] = 0;
+  if (tool_confine_path (root, path, resolved, sizeof (resolved)) < 0)
+    {
+      confine_refusal (path, root, result->status, sizeof (result->status));
+      result->failed = 1;
+      return 0;
+    }
+  /* The external engine pays off on directory sweeps; a lone file
+     stays with the in-process reader, and a directory sweep falls back
+     to it on any engine trouble. */
+  {
+    struct stat info;
+
+    if (search_engine_external () && stat (resolved, &info) == 0 && S_ISDIR (info.st_mode)
+        && external_grep (resolved, path, pattern, glob, case_fold, output, result) == 0)
+      return 0;
+  }
+  compiled = regcomp (&expression, pattern, REG_EXTENDED | REG_NOSUB | (case_fold ? REG_ICASE : 0));
+  if (compiled != 0)
+    {
+      regerror (compiled, &expression, compile_error, sizeof (compile_error));
+      regfree (&expression);
+      snprintf (result->status, sizeof (result->status), "Error: invalid pattern: %s", compile_error);
+      result->failed = 1;
+      return 0;
+    }
+  /* The walk reports paths relative to the search root, so the root's
+     own display name opens each line: "" for the workspace itself, the
+     named path otherwise. */
+  if (strcmp (path, ".") == 0)
+    relative[0] = 0;
+  else
+    snprintf (relative, sizeof (relative), "%s", path);
+  walk_grep (resolved, relative, 0, &expression, glob, &state, output);
+  regfree (&expression);
+  result->body_length = state.captured;
+  {
+    char note[96];
+
+    note[0] = 0;
+    if (state.truncated)
+      snprintf (note, sizeof (note), "; output truncated - narrow the path or glob");
+    if (state.binary_files != 0)
+      snprintf (note + strlen (note), sizeof (note) - strlen (note), "; %zu binary file(s) skipped",
+                state.binary_files);
+    snprintf (result->status, sizeof (result->status),
+              "[grep: %s, %ld matching line(s) in %zu of %zu searched file(s)%s]", path, state.matches,
+              state.files_matched, state.searched, note);
+  }
+  ignore_release (&state.ignore);
+  return 0;
+}
+
+/* Depth-first walk with the find_files matcher. The glob is matched
+   against the path relative to the search root with fnmatch's default
+   star crossing directories, so a bare star glob reaches nested files
+   while a "src/"-prefixed glob stays scoped. A matched directory is
+   listed (trailing slash) and still descended: its children may match
+   too. The walk root itself is never listed - fd and find start inside
+   it, and "." would be noise. */
+static void
+walk_find (const char *absolute, const char *relative, int depth, const char *glob, int type_filter,
+           WalkState *state, char *output)
+{
+  char **names;
+  size_t count = 0;
+  size_t index;
+  struct stat info;
+
+  if (lstat (absolute, &info) != 0)
+    return;
+  if (S_ISLNK (info.st_mode))
+    return;
+  if (!S_ISDIR (info.st_mode))
+    {
+      if (S_ISREG (info.st_mode) && (type_filter == 0 || type_filter == 1)
+          && (glob[0] == 0 || fnmatch (glob, relative, 0) == 0))
+        {
+          char rendered[PATH_MAX + 8];
+          int used = snprintf (rendered, sizeof (rendered), "%s\n", relative);
+
+          if (used > 0 && (size_t)used < sizeof (rendered)
+              && walk_append (state, output, rendered, (size_t)used) == 0)
+            state->found_files++;
+          else
+            state->truncated = 1;
+        }
+      return;
+    }
+  if (relative[0] != 0 && (type_filter == 0 || type_filter == 2)
+      && (glob[0] == 0 || fnmatch (glob, relative, 0) == 0))
+    {
+      char rendered[PATH_MAX + 8];
+      int used = snprintf (rendered, sizeof (rendered), "%s/\n", relative);
+
+      if (used > 0 && (size_t)used < sizeof (rendered)
+          && walk_append (state, output, rendered, (size_t)used) == 0)
+        state->found_dirs++;
+      else
+        state->truncated = 1;
+    }
+  if (depth >= MAX_WALK_DEPTH)
+    {
+      state->truncated = 1;
+      return;
+    }
+  /* The same ignore rules as walk_grep: the root loads the repository
+     chain, a child pushes its own file, ignored entries are neither
+     listed nor descended. */
+  if (depth == 0)
+    state->ignore_active = ignore_push_chain (&state->ignore, absolute);
+  else if (state->ignore_active)
+    ignore_push_level (&state->ignore, absolute);
+  names = sorted_walk_entries (absolute, &count);
+  if (names != NULL)
+    {
+      for (index = 0; index < count; index++)
+        {
+          char child_absolute[PATH_MAX];
+          char child_relative[PATH_MAX];
+          struct stat child_info;
+
+          state->entries++;
+          if (state->entries > MAX_WALK_ENTRIES || state->truncated)
+            {
+              state->truncated = 1;
+              break;
+            }
+          if (snprintf (child_absolute, sizeof (child_absolute), "%s/%s", absolute, names[index])
+              >= (int)sizeof (child_absolute))
+            continue;
+          if (relative[0] != 0)
+            {
+              if (snprintf (child_relative, sizeof (child_relative), "%s/%s", relative, names[index])
+                  >= (int)sizeof (child_relative))
+                continue;
+            }
+          else if (snprintf (child_relative, sizeof (child_relative), "%s", names[index])
+                   >= (int)sizeof (child_relative))
+            continue;
+          if (lstat (child_absolute, &child_info) != 0)
+            continue;
+          if (state->ignore_active
+              && ignore_matches (&state->ignore, child_absolute, names[index], S_ISDIR (child_info.st_mode)))
+            continue;
+          walk_find (child_absolute, child_relative, depth + 1, glob, type_filter, state, output);
+        }
+      free_walk_entries (names, count);
+    }
+  if (depth > 0 && state->ignore_active)
+    ignore_pop (&state->ignore);
+}
+
+int
+tool_find_files (const char *root, const char *path, const char *glob, int type_filter, ToolResult *result)
+{
+  static char output[TOOL_OUTPUT_SIZE + 1];
+  char resolved[PATH_MAX];
+  char relative[PATH_MAX];
+  WalkState state;
+
+  memset (&state, 0, sizeof (state));
+  result->body = output;
+  result->body_length = 0;
+  result->failed = 0;
+  output[0] = 0;
+  if (tool_confine_path (root, path, resolved, sizeof (resolved)) < 0)
+    {
+      confine_refusal (path, root, result->status, sizeof (result->status));
+      result->failed = 1;
+      return 0;
+    }
+  /* Same deal as grep: the external finder takes directory sweeps,
+     and anything it cannot do comes back to this walker. */
+  {
+    struct stat info;
+
+    if (search_engine_external () && stat (resolved, &info) == 0 && S_ISDIR (info.st_mode)
+        && external_find (resolved, path, glob, type_filter, output, result) == 0)
+      return 0;
+  }
+  if (strcmp (path, ".") == 0)
+    relative[0] = 0;
+  else
+    snprintf (relative, sizeof (relative), "%s", path);
+  walk_find (resolved, relative, 0, glob, type_filter, &state, output);
+  result->body_length = state.captured;
+  snprintf (result->status, sizeof (result->status),
+            "[find: %s, %zu path%s%s]", path, state.found_files + state.found_dirs,
+            state.found_files + state.found_dirs == 1 ? "" : "s",
+            state.truncated ? "; output truncated - narrow the path or glob" : "");
+  ignore_release (&state.ignore);
+  return 0;
+}
+
+int
+tool_write_envelope (char *buffer, size_t capacity, const char *path, const char *content)
+{
+  static const char *const markers[] = {"<<<<<<< SEARCH", "=======", ">>>>>>> REPLACE"};
+  size_t used;
+  size_t index;
+
+  /* A marker line inside the content would close the envelope early and
+     hand the parser a mangled body; refuse those outright, the same way
+     the patch parser refuses what it cannot read back. */
+  for (index = 0; index < sizeof (markers) / sizeof (markers[0]); index++)
+    {
+      const char *cursor = content;
+      size_t length = strlen (markers[index]);
+
+      while ((cursor = strstr (cursor, markers[index])) != NULL)
+        {
+          const char *after = cursor + length;
+          int whole_line = (cursor == content || cursor[-1] == '\n') && (*after == 0 || *after == '\n');
+
+          if (whole_line)
+            return 1;
+          cursor = after;
+        }
+    }
+  used = (size_t)snprintf (buffer, capacity, "%s\n<<<<<<< SEARCH\n=======\n%s\n>>>>>>> REPLACE\n", path,
+                           content);
+  return used < capacity ? 0 : -1;
 }
 
 /* Whole-line SEARCH/REPLACE matching. The block must start at a line
@@ -755,6 +2129,37 @@ load_patchable_file (const char *resolved, char *content, size_t capacity, int *
   return 0;
 }
 
+/* Create every directory on the way to `resolved`'s parent that does not
+   exist yet: a create hunk may target a new directory chain, and the
+   directories only come to life here, inside the apply step that the
+   approval boundary already gated. Mode 0777 defers to the umask, the
+   same deal a terminal `mkdir -p` offers. Directories the undo journal
+   later unlinks files from stay behind — undo restores file state, not
+   directory state. */
+static int
+make_parent_directories (const char *resolved)
+{
+  char parent[PATH_MAX];
+  size_t length = strlen (resolved);
+  size_t index;
+
+  if (length == 0 || length >= sizeof (parent))
+    return -1;
+  memcpy (parent, resolved, length + 1);
+  for (index = 1; index < length; index++)
+    if (parent[index] == '/')
+      {
+        parent[index] = 0;
+        if (mkdir (parent, 0777) < 0 && errno != EEXIST)
+          {
+            parent[index] = '/';
+            return -1;
+          }
+        parent[index] = '/';
+      }
+  return 0;
+}
+
 static int
 save_patched_file (const char *resolved, const char *content)
 {
@@ -771,6 +2176,8 @@ save_patched_file (const char *resolved, const char *content)
      a crash, a full disk, or a kill mid-write leaves the original file
      byte-for-byte intact instead of truncated or partial, and readers
      see either the old content or the new one, never a mix. */
+  if (make_parent_directories (resolved) < 0)
+    return -1;
   snprintf (temp, sizeof (temp), "%s.tmp.%ld", resolved, (long) getpid ());
   file = fopen (temp, "wb");
   if (file == NULL)
