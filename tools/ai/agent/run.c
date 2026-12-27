@@ -1380,3 +1380,203 @@ run_commit_convention_violation (const char *command)
     return RUN_COMMIT_CONVENTION_ATTRIBUTION;
   return RUN_COMMIT_CONVENTION_OK;
 }
+
+/* The landing report: one line at exit that answers "did it land?"
+   without scrolling the transcript. The tally counts the history
+   commands the run executed through the approval boundary — the same
+   lexical walk as run_git_history_command above — and the tree state
+   comes from one read-only probe. Failed and refused commands never
+   count, so an optimistic model summary cannot inflate the line; the
+   transcript already holds the detail. */
+
+/* Longest commit subject the report quotes. */
+#define LANDING_SUBJECT_MAX 72
+
+static int landing_commits;
+static int landing_tags;
+static int landing_pushes;
+static char landing_subject[LANDING_SUBJECT_MAX + 1];
+
+/* Several exit paths can reach the report; the line prints once. */
+static int landing_reported;
+
+/* The tree probe's verdict: -1 unknown (no repository, or git did not
+   answer), 0 clean, 1 dirty. */
+static int landing_tree = -1;
+
+/* Copy a commit message's first line into the tally: one surrounding
+   quote pair peels off, and the cap keeps the line bounded whatever
+   the command carried. */
+static void
+landing_set_subject (const char *start, size_t length)
+{
+  size_t index;
+
+  if (length >= 2 && (start[0] == '"' || start[0] == '\'') && start[length - 1] == start[0])
+    {
+      start++;
+      length -= 2;
+    }
+  if (length > LANDING_SUBJECT_MAX)
+    length = LANDING_SUBJECT_MAX;
+  for (index = 0; index < length; index++)
+    landing_subject[index] = start[index];
+  landing_subject[length] = 0;
+}
+
+/* Record the -m subject of a commit the run just executed. Lexical,
+   the same trusted-prefix shape as the guard: it reads the message the
+   command line itself carries, so a commit whose message comes from
+   -F or an editor counts without one. */
+static void
+landing_note_subject (const char *rest)
+{
+  const char *cursor = rest;
+
+  /* A later command after ';', '&', '|', or a newline owns its own
+     -m. */
+  while (*cursor != 0 && *cursor != ';' && *cursor != '&' && *cursor != '|' && *cursor != '\n')
+    {
+      const char *start;
+      size_t length;
+
+      if (*cursor == ' ' || *cursor == '\t' || *cursor == '\r')
+        {
+          cursor++;
+          continue;
+        }
+      start = cursor;
+      while (*cursor != 0 && *cursor != ' ' && *cursor != '\t' && *cursor != '\r'
+             && *cursor != '\n' && *cursor != ';' && *cursor != '&' && *cursor != '|')
+        cursor++;
+      length = (size_t) (cursor - start);
+      if (length >= 10 && memcmp (start, "--message=", 10) == 0)
+        {
+          landing_set_subject (start + 10, length - 10);
+          return;
+        }
+      if (length == 2 && start[0] == '-' && start[1] == 'm')
+        {
+          char quote = 0;
+
+          while (*cursor == ' ' || *cursor == '\t' || *cursor == '\r')
+            cursor++;
+          if (*cursor == '"' || *cursor == '\'')
+            quote = *cursor++;
+          start = cursor;
+          while (*cursor != 0 && *cursor != '\n' && *cursor != ';'
+                 && *cursor != '&' && *cursor != '|'
+                 && (quote == 0 ? (*cursor != ' ' && *cursor != '\t' && *cursor != '\r')
+                                : *cursor != quote))
+            cursor++;
+          landing_set_subject (start, (size_t) (cursor - start));
+          return;
+        }
+      if (length > 2 && start[0] == '-' && start[1] == 'm')
+        {
+          landing_set_subject (start + 2, length - 2);
+          return;
+        }
+    }
+}
+
+/* Count one executed history command. The callers are the dispatch
+   sites past the approval boundary: a terminal command that exited
+   zero, a job that spawned. The walk mirrors run_git_history_command,
+   so the verbs the guard refuses are exactly the verbs the tally
+   counts when they run. */
+void
+run_landing_note (const char *command)
+{
+  const char *cursor = command;
+  int seen_git = 0;
+
+  while (*cursor != 0)
+    {
+      const char *word;
+      size_t length;
+
+      if (*cursor == ' ' || *cursor == '\t' || *cursor == '\r')
+        {
+          cursor++;
+          continue;
+        }
+      if (*cursor == ';' || *cursor == '&' || *cursor == '|' || *cursor == '\n')
+        {
+          seen_git = 0;
+          cursor++;
+          continue;
+        }
+      word = cursor;
+      length = 0;
+      while (cursor[length] != 0 && cursor[length] != ' ' && cursor[length] != '\t'
+             && cursor[length] != '\r' && cursor[length] != '\n'
+             && cursor[length] != ';' && cursor[length] != '&' && cursor[length] != '|')
+        length++;
+      if (length == 3 && memcmp (word, "git", 3) == 0)
+        seen_git = 1;
+      else if (seen_git && length == 6 && memcmp (word, "commit", 6) == 0)
+        {
+          landing_commits++;
+          landing_note_subject (cursor + length);
+        }
+      else if (seen_git && length == 3 && memcmp (word, "tag", 3) == 0)
+        landing_tags++;
+      else if (seen_git && length == 4 && memcmp (word, "push", 4) == 0)
+        landing_pushes++;
+      cursor += length;
+    }
+}
+
+/* One read-only probe in the process's working directory — a -C run
+   already sits in the workspace root. Anything but a clean exit 0
+   (no repository, no git) leaves the verdict unknown and the line
+   carries no tree state, silently. */
+static void
+landing_probe_tree (void)
+{
+  char chunk[512];
+  FILE *pipe;
+  size_t got;
+  int status;
+
+  pipe = popen ("git status --porcelain 2>/dev/null", "r");
+  if (pipe == NULL)
+    return;
+  got = fread (chunk, 1, sizeof (chunk), pipe);
+  status = pclose (pipe);
+  if (WIFEXITED (status) && WEXITSTATUS (status) == 0)
+    landing_tree = got > 0;
+}
+
+/* Print the landing line: once, from whichever exit path reaches it
+   first — just before the one-shot exit summary, at a one-shot budget
+   stop, or at the interactive final prompt. */
+void
+run_landing_report (void)
+{
+  const char *tree_text;
+  char subject_text[LANDING_SUBJECT_MAX + 16];
+  char tag_text[16];
+  char push_text[16];
+
+  if (landing_reported)
+    return;
+  landing_reported = 1;
+  landing_probe_tree ();
+  if (landing_subject[0] != 0)
+    snprintf (subject_text, sizeof (subject_text), " (last: %s)", landing_subject);
+  else
+    subject_text[0] = 0;
+  if (landing_tags == 0)
+    snprintf (tag_text, sizeof (tag_text), "none");
+  else
+    snprintf (tag_text, sizeof (tag_text), "%d", landing_tags);
+  if (landing_pushes == 0)
+    snprintf (push_text, sizeof (push_text), "none");
+  else
+    snprintf (push_text, sizeof (push_text), "%d", landing_pushes);
+  tree_text = landing_tree < 0 ? "" : (landing_tree ? ", worktree dirty" : ", worktree clean");
+  print_formatted ("[landing] %d commits%s, tag %s, push %s%s\n",
+                   landing_commits, subject_text, tag_text, push_text, tree_text);
+}

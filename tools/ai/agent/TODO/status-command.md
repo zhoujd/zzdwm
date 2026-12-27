@@ -21,10 +21,11 @@ A `/status` built-in slash command registered in `builtin_commands`
 - live jobs: the same summary job_status prints without an id,
 - the session name and workspace root.
 
-All probes are read-only and run through the existing popen-style helper
-used by the skills and memory listings, so no new execution surface
-appears; a missing git or a non-repository root degrades to printing the
-parts that exist. Like the other built-ins, `/status` keeps priority over
+All probes are read-only and run through a small popen helper in the
+command's handler — the same shape the landing report's tree probe in
+run.c already uses — so no new model-facing execution surface appears;
+a missing git or a non-repository root degrades to printing the parts
+that exist. Like the other built-ins, `/status` keeps priority over
 any plugin command of the same name, and it is a command, not steering:
 the model never sees the output unless the human chooses to share it.
 

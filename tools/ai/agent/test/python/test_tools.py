@@ -519,6 +519,155 @@ class ToolTests(AgentHarness):
         self.assertNotIn("[command completed]", result.stdout)
         self.assertIn("will rebase instead", result.stdout)
 
+    @staticmethod
+    def git(workspace, *arguments):
+        # Real repository work for the scripted commands to land in,
+        # with the identity inline so no machine config is needed.
+        subprocess.run(
+            ["git", "-c", "user.email=ai@example.com", "-c", "user.name=ai", *arguments],
+            cwd=workspace,
+            check=True,
+            capture_output=True,
+        )
+
+    def test_landing_report_counts_executed_commits(self):
+        # The tally counts what actually ran: two commits through the
+        # terminal tool, the last subject quoted, the tree state read
+        # by one probe at exit, and the line riding just before the
+        # one-shot exit summary.
+        with tempfile.TemporaryDirectory() as repo:
+            self.git(repo, "init")
+            result, endpoint = self.run_agent(
+                [
+                    tool_response(
+                        "printf 'a\\n' > one.txt && git add one.txt && "
+                        "git -c user.email=ai@example.com -c user.name=ai commit -m first"
+                    ),
+                    tool_response(
+                        "printf 'b\\n' > two.txt && git add two.txt && "
+                        "git -c user.email=ai@example.com -c user.name=ai commit -m second"
+                    ),
+                    text_response("landed"),
+                ],
+                exec_prompt="land the change",
+                full_access=True,
+                cwd=repo,
+                timeout=30,
+            )
+            self.assertIn(
+                "[landing] 2 commits (last: second), tag none, push none, worktree clean",
+                result.stdout,
+            )
+            self.assertLess(
+                result.stdout.index("[landing]"),
+                result.stdout.rindex("[usage]"),
+            )
+
+    def test_landing_report_dirty_tree(self):
+        # A run that landed nothing still answers: the probe reads the
+        # tree the run leaves behind.
+        with tempfile.TemporaryDirectory() as repo:
+            self.git(repo, "init")
+            self.git(repo, "commit", "--allow-empty", "-m", "base")
+            with open(os.path.join(repo, "stray.txt"), "w", encoding="utf-8") as handle:
+                handle.write("left out")
+            result, endpoint = self.run_agent(
+                [text_response("nothing to land")],
+                exec_prompt="inspect",
+                full_access=True,
+                cwd=repo,
+            )
+            self.assertIn(
+                "[landing] 0 commits, tag none, push none, worktree dirty",
+                result.stdout,
+            )
+
+    def test_landing_report_outside_repository(self):
+        # A commit that failed (no repository here) never counts, and
+        # the probe's own failure leaves the tree verdict silently
+        # absent.
+        result, endpoint = self.run_agent(
+            [
+                tool_response(
+                    "git -c user.email=ai@example.com -c user.name=ai commit -m nope"
+                ),
+                text_response("done"),
+            ],
+            exec_prompt="finish the work",
+            full_access=True,
+            timeout=30,
+        )
+        self.assertIn("[landing] 0 commits, tag none, push none\n", result.stdout)
+        self.assertNotIn("worktree", result.stdout)
+
+    def test_landing_report_no_vcs_reports_zero_tally(self):
+        # --no-vcs refuses the history verbs, so the tally stays zero;
+        # the read-only probe still reports the tree.
+        with tempfile.TemporaryDirectory() as repo:
+            self.git(repo, "init")
+            result, endpoint = self.run_agent(
+                [
+                    tool_response(
+                        "git -c user.email=ai@example.com -c user.name=ai commit -m done"
+                    ),
+                    text_response("noted"),
+                ],
+                exec_prompt="finish the work",
+                full_access=True,
+                flags=("--no-vcs",),
+                cwd=repo,
+                timeout=30,
+            )
+            self.assertIn(
+                "[landing] 0 commits, tag none, push none, worktree clean",
+                result.stdout,
+            )
+
+    def test_landing_report_prints_at_interactive_exit(self):
+        # The same line answers at the interactive final prompt, before
+        # the [bye].
+        with tempfile.TemporaryDirectory() as repo:
+            self.git(repo, "init")
+            with open(os.path.join(repo, "stray.txt"), "w", encoding="utf-8") as handle:
+                handle.write("left out")
+            result, endpoint = self.run_agent(
+                [],
+                "/exit\n\n",
+                cwd=repo,
+            )
+            self.assertIn(
+                "[landing] 0 commits, tag none, push none, worktree dirty",
+                result.stdout,
+            )
+            self.assertLess(result.stdout.index("[landing]"), result.stdout.index("[bye]"))
+
+    def test_landing_report_prints_after_budget_stop(self):
+        # A run stopped at the tool-round budget still answers: the
+        # line rides after the stop notice, that run's exit summary.
+        with tempfile.TemporaryDirectory() as repo:
+            self.git(repo, "init")
+            result, endpoint = self.run_agent(
+                [
+                    tool_response("printf 'one\\n'"),
+                    tool_response("printf 'two\\n'"),
+                    tool_response("printf 'three\\n'"),
+                ],
+                exec_prompt="loop forever",
+                full_access=True,
+                cwd=repo,
+                tool_rounds="2",
+                timeout=30,
+            )
+            self.assertIn("Stopped after 2 tool rounds", result.stdout)
+            self.assertIn(
+                "[landing] 0 commits, tag none, push none, worktree clean",
+                result.stdout,
+            )
+            self.assertLess(
+                result.stdout.index("Stopped after 2 tool rounds"),
+                result.stdout.index("[landing]"),
+            )
+
     def test_model_command_switches_model_for_next_request(self):
         result, endpoint = self.run_agent(
             [text_response("hi reply")],

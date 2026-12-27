@@ -535,6 +535,9 @@ handle_start_job (ToolCall *call, const char *scope_root, char *steer)
         }
       print_formatted ("[job %d started] log: %s\n", job_id, job_by_id (job_id)->log_path);
       print_jobs_status ();
+      /* A job counts at spawn: it passed the approval boundary, and
+         its exit status arrives asynchronously in the job log. */
+      run_landing_note (call->command);
       snprintf (result, sizeof (result),
                 "[job %d started] Output appends to the job log; it is exempt from the command timeout. "
                 "Poll with job_status %d and stop it with stop_job %d when done.",
@@ -973,6 +976,11 @@ handle_terminal (ToolCall *call, const char *scope_root, char *steer)
              lands, exactly like the file tools: a compaction triggered
              by the reply cannot drop the fact of the read. */
           note_command_reads (call->command, scope_root);
+          /* A history verb joins the landing tally only when the
+             command itself succeeded; failures and refusals never
+             count. */
+          if (status == 0)
+            run_landing_note (call->command);
         }
       if (append_bounded_output (call, result, output, output_length, dropped_length) < 0)
         return -1;

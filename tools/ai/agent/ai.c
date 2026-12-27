@@ -758,6 +758,10 @@ process_response (const char *body)
       return -1;
     }
   cJSON_Delete (response);
+  /* A text-only response ends a one-shot's turn: the landing line
+     answers "did it land?" right before the exit summary. */
+  if (one_shot && call_count == 0)
+    run_landing_report ();
   if (one_shot)
     msg_print_usage_summary ();
   if (call_count == 0)
@@ -1240,6 +1244,10 @@ run_conversation_turn (void)
         {
           print_formatted ("\n[AI Response]: Stopped after %d tool rounds; raise AI_TOOL_ROUNDS for longer tasks.\n",
                            max_tool_rounds);
+          /* A budget stop also ends a one-shot run; the stop notice
+             is the exit summary, and the landing line follows it. */
+          if (one_shot)
+            run_landing_report ();
           result = 0;
           break;
         }
@@ -1811,6 +1819,9 @@ ai_main (int argc, char **argv)
     }
   if (!one_shot)
     {
+      /* The final idle prompt's parting answer: what this session
+         landed, printed before the exit summary. */
+      run_landing_report ();
       msg_print_usage_summary ();
       print_formatted ("\n[bye]\n");
     }

@@ -31,6 +31,12 @@ no saved session starts fresh — still recording when `-S` named one,
 ephemeral otherwise. `/new` restarts the transcript, so a later
 `--continue` replays what was on screen rather than replaced context.
 
+One `[landing]` line closes every run, one-shot and interactive alike: the
+history commands it executed — commits, tags, pushes, the last commit's
+subject — with the worktree state from a read-only probe. An interactive run
+prints it at the final idle prompt before exit, so `/exit` and Ctrl-C land on
+the same answer; [One-Shot Mode](one-shot.md) details the line.
+
 The undo journal rides the transcript with its own records: every journaled
 patch is logged as an `_undo` line carrying the patch text verbatim plus the
 files it touched, the hunk count, and the first change line, and every

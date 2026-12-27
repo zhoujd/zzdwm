@@ -88,6 +88,13 @@ int run_git_history_command (const char *command);
    own the refusal text. */
 int run_commit_convention_violation (const char *command);
 
+/* The landing tally: run_landing_note counts one history command the
+   run executed past the approval boundary (terminal commands that
+   exited zero, jobs that spawned), and run_landing_report prints the
+   one [landing] line — once, from whichever exit path reaches it. */
+void run_landing_note (const char *command);
+void run_landing_report (void);
+
 /* The intervention decisions. Each prompts until it has a usable answer:
    on success *run says whether the action proceeds and `steer` holds any
    supplied steering text; -1 means the human chose quit. An 'f'orce

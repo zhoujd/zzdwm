@@ -52,3 +52,19 @@ tool result, not a hang.
 One-shot exit codes are `0` for success, `1` for runtime/API/file errors, `2`
 for usage errors, `124` for API or command timeout, and `130` for Ctrl+C or
 `ESC` interruption.
+
+Just before the exit summary, one line answers "did it land?" without scrolling
+the transcript:
+
+    [landing] 2 commits (last: add the gate), tag none, push none, worktree clean
+
+The tally counts the history commands the run itself executed past the
+approval boundary — commits, tags, pushes — so failed and refused commands
+never count and an optimistic model summary cannot inflate it; the last
+executed commit's message subject rides along when the command carried `-m`.
+The tree state comes from one read-only `git status --porcelain` in the
+workspace root at exit, and a workspace that is not a repository prints the
+counts with no tree verdict. `--no-vcs` runs report the zero tally for the
+same reason. A run stopped at the tool-round budget prints the same line after
+the stop notice, and interactive runs print it at the final idle prompt before
+exit (see [Sessions](sessions.md)).
