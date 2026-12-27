@@ -18,7 +18,10 @@ A `/status` built-in slash command registered in `builtin_commands`
 - the working tree: `git status --short`, bounded (the last N lines with
   a count if longer),
 - the last commit: subject line only,
-- live jobs: the same summary job_status prints without an id,
+- live jobs: the engine's `jobs_list` summary — the same one-line-per-job
+  text the job tool prints for a listing — read directly, not through a
+  tool call, so the command stands regardless of the tool surface's
+  shape,
 - the session name and workspace root.
 
 All probes are read-only and run through a small popen helper in the
