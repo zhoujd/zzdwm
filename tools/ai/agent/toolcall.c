@@ -101,7 +101,7 @@ toolcall_append_call_arguments (Buffer *buffer, const ToolCall *call)
           key = "path";
           value = call->path;
         }
-      else if (call->kind == TOOL_APPLY_PATCH)
+      else if (call->kind == TOOL_SEARCH_REPLACE)
         {
           key = "patch";
           value = call->patch;
@@ -201,7 +201,7 @@ classify_tool_call (ToolCall *call)
   else if (strcmp (call->name, "find_files") == 0)
     call->kind = TOOL_FIND_FILES;
   else if (strcmp (call->name, "search_replace") == 0)
-    call->kind = TOOL_APPLY_PATCH;
+    call->kind = TOOL_SEARCH_REPLACE;
   else if (strcmp (call->name, "write_file") == 0)
     call->kind = TOOL_WRITE_FILE;
   else if (strcmp (call->name, "start_job") == 0)
@@ -596,7 +596,7 @@ toolcall_parse (const cJSON *tool_call, ToolCall *call)
     return parse_find_arguments (call, argument_object);
   if (call->kind == TOOL_WRITE_FILE)
     return parse_write_arguments (call, argument_object);
-  if (call->kind == TOOL_APPLY_PATCH)
+  if (call->kind == TOOL_SEARCH_REPLACE)
     return parse_patch_arguments (call, argument_object);
   if (call->kind == TOOL_JOB_STATUS || call->kind == TOOL_STOP_JOB)
     return parse_job_arguments (call, argument_object);

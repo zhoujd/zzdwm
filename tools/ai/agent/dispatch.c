@@ -359,7 +359,7 @@ apply_patch_flow (ToolCall *call, const char *patch_text, const char *scope_root
 }
 
 static int
-handle_apply_patch (ToolCall *call, const char *scope_root, char *steer)
+handle_search_replace (ToolCall *call, const char *scope_root, char *steer)
 {
   return apply_patch_flow (call, call->patch, scope_root, steer);
 }
@@ -1138,7 +1138,7 @@ static const struct
   {TOOL_LIST_DIR, handle_list_dir},
   {TOOL_GREP, handle_grep},
   {TOOL_FIND_FILES, handle_find_files},
-  {TOOL_APPLY_PATCH, handle_apply_patch},
+  {TOOL_SEARCH_REPLACE, handle_search_replace},
   {TOOL_WRITE_FILE, handle_write_file},
   {TOOL_START_JOB, handle_start_job},
   {TOOL_JOB_STATUS, handle_job_status},
@@ -1159,7 +1159,7 @@ wrapup_refuse_call (ToolCall *call)
   switch (call->kind)
     {
     case TOOL_TERMINAL:
-    case TOOL_APPLY_PATCH:
+    case TOOL_SEARCH_REPLACE:
     case TOOL_WRITE_FILE:
     case TOOL_START_JOB:
     case TOOL_TASK:
