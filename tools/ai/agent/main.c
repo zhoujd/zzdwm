@@ -9,6 +9,8 @@ extern int ai_main (int argc, char **argv);
 extern int tui_main (int argc, char **argv);
 extern int editor_main (int argc, char **argv);
 extern int viewer_main (int argc, char **argv);
+extern int grep_main (int argc, char **argv);
+extern int find_main (int argc, char **argv);
 
 // Forward declarations
 static int run_backend (int argc, char *argv[]);
@@ -38,20 +40,36 @@ main (int argc, char *argv[])
     {
       return run_viewer (argc, argv);
     }
+  if (strcmp (prog_name, "ai-grep") == 0)
+    {
+      return grep_main (argc, argv);
+    }
+  if (strcmp (prog_name, "ai-find") == 0)
+    {
+      return find_main (argc, argv);
+    }
   // Explicit CLI Subcommand Fallback
   if (argc > 1)
     {
       if (strcmp (argv[1], "tui") == 0)
         {
-          return run_tui (argc - 1, argv + 1);
+          return tui_main (argc - 1, argv + 1);
         }
       if (strcmp (argv[1], "editor") == 0)
         {
-          return run_editor (argc - 1, argv + 1);
+          return editor_main (argc - 1, argv + 1);
         }
       if (strcmp (argv[1], "viewer") == 0)
         {
-          return run_viewer (argc - 1, argv + 1);
+          return viewer_main (argc - 1, argv + 1);
+        }
+      if (strcmp (argv[1], "grep") == 0)
+        {
+          return grep_main (argc - 1, argv + 1);
+        }
+      if (strcmp (argv[1], "find") == 0)
+        {
+          return find_main (argc - 1, argv + 1);
         }
     }
   // Notify user of TUI availability; --help lists the subcommands

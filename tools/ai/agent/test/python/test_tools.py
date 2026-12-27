@@ -3450,5 +3450,97 @@ class ToolTests(AgentHarness):
         self.assertNotIn("Sandbox:", result.stdout)
 
 
+class SearchCliTests(AgentHarness):
+    """The `ai grep` and `ai find` subcommands: the same engines the
+    tools ride, standing alone with rows on stdout and the host tools'
+    exit contracts. The BusyBox-style argv[0] names (ai-grep, ai-find)
+    and the AI_SEARCH_ENGINE switch must answer identically."""
+
+    def run_search(self, arguments, name=None, env=None):
+        environment = dict(os.environ)
+        if env:
+            environment.update(env)
+        return subprocess.run(
+            [name or EXECUTABLE] + list(arguments),
+            executable=EXECUTABLE,
+            capture_output=True,
+            text=True,
+            cwd=self.workspace,
+            env=environment,
+        )
+
+    def setUp(self):
+        self.workspace = self.make_workspace(
+            {
+                ".git/": None,
+                ".gitignore": "*.log\n",
+                "a.c": "needle\nplain\n",
+                "b.txt": "NEEDLE upper\n",
+                "junk.log": "needle\n",
+                "sub/ok.c": "needle\n",
+            }
+        )
+
+    def test_grep_command_rows_and_exit_codes(self):
+        result = self.run_search(["grep", "needle", "."])
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "a.c:1:needle\nsub/ok.c:1:needle\n")
+        # No match is grep's exit 1, not an error.
+        result = self.run_search(["grep", "absent", "."])
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        # Options ride the tool's own fields; the ignored log never matches.
+        result = self.run_search(["grep", "-i", "needle", "."])
+        self.assertEqual(result.stdout, "a.c:1:needle\nb.txt:1:NEEDLE upper\nsub/ok.c:1:needle\n")
+        result = self.run_search(["grep", "-g", "*.c", "needle", "."])
+        self.assertEqual(result.stdout, "a.c:1:needle\nsub/ok.c:1:needle\n")
+        # A single file argument searches that file with its own name.
+        result = self.run_search(["grep", "needle", "sub/ok.c"])
+        self.assertEqual(result.stdout, "ok.c:1:needle\n")
+        self.assertEqual(result.returncode, 0)
+        # A missing path and a bare call are errors.
+        result = self.run_search(["grep", "needle", "missing.txt"])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("cannot search", result.stderr)
+        result = self.run_search(["grep"])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Usage: ai grep", result.stderr)
+
+    def test_find_command_rows_and_type_filter(self):
+        result = self.run_search(["find", "*.c", "."])
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "a.c\nsub/ok.c\n")
+        # No matches are still a plain success for find.
+        result = self.run_search(["find", "*.zz", "."])
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        result = self.run_search(["find", "-t", "dir", "*", "."])
+        self.assertEqual(result.stdout, "sub/\n")
+        result = self.run_search(["find", "-t", "file", "*", "."])
+        self.assertEqual(result.stdout, "a.c\nb.txt\nsub/ok.c\n")
+        # An unknown type name is a usage error, not a silent "any".
+        result = self.run_search(["find", "-t", "d", "*", "."])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Usage: ai find", result.stderr)
+
+    def test_multicall_names_and_external_engine(self):
+        for name, arguments, expected in (
+            ("ai-grep", ["needle", "."], "a.c:1:needle\nsub/ok.c:1:needle\n"),
+            ("ai-find", ["*.c", "."], "a.c\nsub/ok.c\n"),
+        ):
+            result = self.run_search(arguments, name=name)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, expected)
+        # The AI_SEARCH_ENGINE switch answers the subcommands too, and a
+        # PATH without the engines falls back to the same rows. The
+        # engines traverse in readdir order, so the comparison sorts.
+        for env in ({"AI_SEARCH_ENGINE": "external"}, {"AI_SEARCH_ENGINE": "external", "PATH": ""}):
+            result = self.run_search(["grep", "needle", "."], env=env)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(sorted(result.stdout.splitlines()), ["a.c:1:needle", "sub/ok.c:1:needle"])
+            result = self.run_search(["find", "*.c", "."], env=env)
+            self.assertEqual(sorted(result.stdout.splitlines()), ["a.c", "sub/ok.c"])
+
+
 if __name__ == "__main__":
     unittest.main(testRunner=ProgressTestRunner)

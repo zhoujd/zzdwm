@@ -53,7 +53,8 @@ built-in defaults. The environment carries the same keys either way:
   unset; an empty value is the neutral form, leaving the built-in
   pager in place.
 * `AI_SEARCH_ENGINE`: `external` hands the `grep` and `find_files`
-  tools to the installed `rg` and `fd` binaries for native speed —
+  tools — and their `ai grep` and `ai find` command-line forms — to
+  the installed `rg` and `fd` binaries for native speed —
   forked and execed directly, never a shell, with the same interface
   and a silent fall back to the built-in walker when anything about
   the engine misbehaves (see [File Tools](file-tools.md)). Any other

@@ -42,6 +42,16 @@ entry names rather than the relative paths the tool's glob spans — so
 the glob filters the captured rows instead, and a pattern rg rejects
 but the POSIX engine accepts comes back through the built-in walker. The default — the variable unset or any other
 value — keeps the dependency-free walk.
+Both engines also stand alone on the command line, BusyBox-style:
+`ai grep [-i] [-g GLOB] PATTERN [PATH]` and
+`ai find [-t TYPE] GLOB [PATH]` run the same search with rows on
+stdout — a directory argument is searched with rows relative to it, a
+single file as itself — with grep's exit contract (0 a match, 1 none,
+2 an error; find exits 0 unless an error), the same caps, ignore
+rules, and truncation note (on stderr), and the same
+`AI_SEARCH_ENGINE` switch. The multi-call names `ai-grep` and
+`ai-find` work too, so one symlinked binary serves all the surfaces;
+`ai grep --help` and `ai find --help` print the details.
 `search_replace` edits files
 with whole-line SEARCH/REPLACE hunks: the file path on its own line, then
 `<<<<<<< SEARCH`, the exact existing lines, `=======`, the replacement

@@ -140,7 +140,9 @@ print_cli_help (FILE *stream)
                    "Subcommands:\n"
                    "tui                     launch the terminal user interface\n"
                    "editor                  launch the standalone multiline editor\n"
-                   "viewer                  page a file read-only\n");
+                   "viewer                  page a file read-only\n"
+                   "grep                    search file contents with the built-in engine\n"
+                   "find                    find paths by glob with the built-in engine\n");
   print_env_help (stream);
 }
 

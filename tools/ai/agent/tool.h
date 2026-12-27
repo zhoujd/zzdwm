@@ -28,6 +28,11 @@
 #define MAX_STREAM_ARGUMENTS (2 * MAX_PATCH + MAX_COMMAND + 1024)
 #define MAX_PATCHABLE_FILE (1024 * 1024)
 #define TOOL_OUTPUT_SIZE (64 * 1024)
+/* The line length both readers stop at: read_file splits longer lines
+   and numbers them as two, and grep skips longer lines unmatched (a
+   truncated line could report a false hit or miss a real one past the
+   cut). */
+#define MAX_TOOL_LINE 65536
 /* Typed ops journaled per patch, one per hunk: the bound that keeps a
    journal entry fixed-size. A patch with more hunks is still applied
    and journaled, but marked not invertible. */
@@ -141,20 +146,6 @@ typedef struct
 int tool_read_file (const char *root, const char *path, long offset, long limit, ToolResult *result);
 int tool_list_dir (const char *root, const char *path, ToolResult *result);
 int tool_apply_patch (const char *root, const char *patch, ToolResult *result);
-/* The read-only search pair: grep walks the tree matching one POSIX
-   extended regex per line (literal when the pattern has no regex
-   metacharacters; folding with case_fold), find_files matches one glob
-   against each entry's path relative to the search root. Both take a
-   directory or a single file as `path`, skip hidden entries and
-   symlinks, honor .gitignore inside a git repository, and cap their
-   results like the other tools. With AI_SEARCH_ENGINE=external both
-   may ride host rg and fd instead — tool_set_search_timeout hands the
-   dispatcher's command timeout down for that — with the built-in
-   walker as a silent fallback either way. */
-int tool_grep (const char *root, const char *path, const char *pattern, const char *glob, int case_fold,
-               ToolResult *result);
-int tool_find_files (const char *root, const char *path, const char *glob, int type_filter, ToolResult *result);
-void tool_set_search_timeout (int seconds);
 /* Build the create-form SEARCH/REPLACE envelope a write_file call rides:
    the patch engine's create path then gives the body one trailing
    newline, refuses an existing file, and lands through the same
@@ -198,6 +189,11 @@ void tool_undo_clear (void);
    pre-flight — call. */
 int tool_confine_path (const char *root, const char *path, char *resolved, size_t capacity);
 int tool_confine_writable_path (const char *root, const char *path, char *resolved, size_t capacity);
+/* The refusal message every confine failure reports, including the
+   search modules' (grep.c, find.c): the granted roots with their modes
+   ride along, because that clause is the only guidance which survives
+   context compaction. */
+void tool_confine_refusal (const char *path, const char *root, char *status, size_t capacity);
 
 /* Return 0 when every path named by the patch stays inside root; on -1
    `offender` holds the first escaping path. */

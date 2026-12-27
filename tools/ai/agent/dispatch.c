@@ -12,6 +12,8 @@
 #include "cli.h"
 #include "def.h"
 #include "dispatch.h"
+#include "find.h"
+#include "grep.h"
 #include "jobs.h"
 #include "lisp.h"
 #include "memory.h"
