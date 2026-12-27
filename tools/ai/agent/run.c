@@ -80,14 +80,16 @@ run_shell_direct (void)
    fills. Under /quiet the echo is the part that folds away: the capture
    records every byte either way — the model's tail comes from it — but
    the screen skips the stream. Shell-mode commands the human typed
-   always print in full. */
+   always print in full. A quiet caller (the staged summary captured
+   above a commit approval) folds the stream too: painting the raw diff
+   over the prompt it feeds would defeat the point of the quiet twin. */
 static int
 capture_chunk (const char *chunk, ssize_t received, char *output, size_t capacity, size_t *captured,
-               size_t *dropped)
+               size_t *dropped, int quiet)
 {
   size_t amount = (size_t)received;
 
-  if ((!print_quiet () || shell_direct) && write_sanitized (chunk, (size_t)received) < 0)
+  if (!quiet && (!print_quiet () || shell_direct) && write_sanitized (chunk, (size_t)received) < 0)
     return -1;
   /* Keep the tail: once the buffer fills, slide it so the model sees the
      end of the output, where errors usually are. A single read never
@@ -149,9 +151,14 @@ spawn_command_child (int pipe_fds[2], const char *command)
   _exit (127);
 }
 
-int
-run_command (const char *command, char *output, size_t capacity, size_t *output_length, size_t *dropped_length,
-             int *exit_status, int *timed_out)
+/* The quiet twin of run_command: the same fork, capture, timeout, and
+   exit-status behavior, but none of the live-steering window or the
+   [command output] rows. A helper that inspects the workspace — the
+   staged summary rendered above a commit approval — must not paint
+   over the very prompt it feeds. */
+static int
+run_command_capture (const char *command, char *output, size_t capacity, size_t *output_length,
+                     size_t *dropped_length, int *exit_status, int *timed_out, int quiet)
 {
   int pipe_fds[2];
   pid_t child;
@@ -189,9 +196,12 @@ run_command (const char *command, char *output, size_t capacity, size_t *output_
   close (pipe_fds[1]);
   descriptor.fd = pipe_fds[0];
   descriptor.events = POLLIN;
-  steering_begin_live_input ();
-  print_formatted ("[live steering active]\n");
-  print_formatted (!print_quiet () || shell_direct ? "[command output]\n" : "[command output folded]\n");
+  if (!quiet)
+    {
+      steering_begin_live_input ();
+      print_formatted ("[live steering active]\n");
+      print_formatted (!print_quiet () || shell_direct ? "[command output]\n" : "[command output folded]\n");
+    }
   for (;;)
     {
       char chunk[2048];
@@ -213,7 +223,7 @@ run_command (const char *command, char *output, size_t capacity, size_t *output_
           received = read (pipe_fds[0], chunk, sizeof (chunk));
           if (received > 0)
             {
-              if (capture_chunk (chunk, received, output, capacity, &captured, &dropped) < 0)
+              if (capture_chunk (chunk, received, output, capacity, &captured, &dropped, quiet) < 0)
                 break;
             }
           else if (received == 0)
@@ -242,7 +252,7 @@ run_command (const char *command, char *output, size_t capacity, size_t *output_
                 continue;
               if (received <= 0)
                 break;
-              if (capture_chunk (chunk, received, output, capacity, &captured, &dropped) < 0)
+              if (capture_chunk (chunk, received, output, capacity, &captured, &dropped, quiet) < 0)
                 break;
             }
           have_status = 1;
@@ -267,9 +277,12 @@ run_command (const char *command, char *output, size_t capacity, size_t *output_
     }
   while (!have_status && waitpid (child, &status, 0) < 0 && errno == EINTR)
     ;
-  steering_end_live_input ();
-  print_line_break ();
-  print_formatted ("[live steering inactive]\n");
+  if (!quiet)
+    {
+      steering_end_live_input ();
+      print_line_break ();
+      print_formatted ("[live steering inactive]\n");
+    }
   close (pipe_fds[0]);
   if (WIFEXITED (status))
     *exit_status = WEXITSTATUS (status);
@@ -280,7 +293,7 @@ run_command (const char *command, char *output, size_t capacity, size_t *output_
   *output_length = captured;
   *dropped_length = dropped;
   output[captured] = 0;
-  if (print_quiet () && !shell_direct)
+  if (!quiet && print_quiet () && !shell_direct)
     {
       char state[48];
 
@@ -288,6 +301,51 @@ run_command (const char *command, char *output, size_t capacity, size_t *output_
       print_folded_output (dropped + captured, state);
     }
   return 0;
+}
+
+int
+run_command (const char *command, char *output, size_t capacity, size_t *output_length, size_t *dropped_length,
+             int *exit_status, int *timed_out)
+{
+  return run_command_capture (command, output, capacity, output_length, dropped_length, exit_status,
+                              timed_out, 0);
+}
+
+/* The staged summary a commit approval shows: run the read-only
+   `git diff --cached --stat` through the quiet capture path, reduce
+   the output to its last line — the "N files changed, ..." tally —
+   and append the command that produced it, so the approval line
+   carries what the commit would land. Any failure leaves `buffer`
+   empty: no git, not a repository, nothing staged, a spawn error —
+   a missing stat never blocks or delays the approval. */
+void
+run_commit_stat_line (char *buffer, size_t capacity)
+{
+  char output[4096];
+  const char *last;
+  size_t length = 0;
+  size_t dropped = 0;
+  int status = 0;
+  int timed_out = 0;
+
+  buffer[0] = 0;
+  if (run_command_capture ("git diff --cached --stat", output, sizeof (output), &length, &dropped,
+                           &status, &timed_out, 1)
+      < 0 || status != 0 || timed_out || length == 0)
+    return;
+  while (length > 0 && (output[length - 1] == '\n' || output[length - 1] == '\r'))
+    output[--length] = 0;
+  if (length == 0)
+    return;
+  last = strrchr (output, '\n');
+  last = last != NULL ? last + 1 : output;
+  /* git indents its tally line; the label already separates, so the
+     leading space would double next to it. */
+  while (last[0] == ' ' || last[0] == '\t')
+    last++;
+  if (last[0] == 0)
+    return;
+  snprintf (buffer, capacity, "%s (git diff --cached --stat)", last);
 }
 
 /* Resolve this executable once, so a task tool can re-exec the same static
@@ -681,7 +739,7 @@ run_task_wait (ToolCall **call, char *output, size_t capacity, size_t *output_le
             if (received > 0)
               {
                 if (capture_chunk (chunk, received, slot->output, CAPTURE_SIZE, &slot->captured,
-                                   &slot->dropped) < 0)
+                                   &slot->dropped, 0) < 0)
                   received = 0;
               }
             if (received == 0)
@@ -725,7 +783,7 @@ run_task_wait (ToolCall **call, char *output, size_t capacity, size_t *output_le
                   if (received <= 0)
                     break;
                   if (capture_chunk (chunk, received, slot->output, CAPTURE_SIZE, &slot->captured,
-                                     &slot->dropped) < 0)
+                                     &slot->dropped, 0) < 0)
                     break;
                 }
               if (slot->fd >= 0)

@@ -511,6 +511,18 @@ handle_start_job (ToolCall *call, const char *scope_root, char *steer)
     return -1;
   if (run_validate_workspace_command (call->command) < 0)
     return append_scope_blocked_result (call, scope_root);
+  /* The same staged summary for a commit a start_job would run: the
+     job prompts for approval exactly like a terminal command, so it
+     gets the same what-would-this-land row above its prompt. */
+  if (steer[0] == 0 && !full_access && trusted_prefix_matches (call->command) == NULL
+      && run_git_history_command (call->command))
+    {
+      char staged[MAX_LINE];
+
+      run_commit_stat_line (staged, sizeof (staged));
+      if (staged[0] != 0)
+        print_labeled_data ("[staged]: ", staged);
+    }
   if (steer[0] != 0)
     execute = 0;
   else if (full_access)
@@ -949,6 +961,21 @@ handle_terminal (ToolCall *call, const char *scope_root, char *steer)
     return -1;
   if (run_validate_workspace_command (call->command) < 0)
     return append_scope_blocked_result (call, scope_root);
+  /* The approval line shows what the commit would land: one staged
+     summary row above the prompt, computed read-only before the human
+     decides. Only the prompting path pays for it — full access, forced
+     steering, a pre-supplied steer answer, and a trusted first word
+     skip prompt and stat alike — and a missing stat never blocks or
+     delays the approval. */
+  if (steer[0] == 0 && !full_access && trusted_prefix_matches (call->command) == NULL
+      && run_git_history_command (call->command))
+    {
+      char staged[MAX_LINE];
+
+      run_commit_stat_line (staged, sizeof (staged));
+      if (staged[0] != 0)
+        print_labeled_data ("[staged]: ", staged);
+    }
   if (steer[0] != 0)
     execute = 0;
   else if (full_access)

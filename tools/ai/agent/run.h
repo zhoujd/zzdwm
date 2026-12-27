@@ -73,6 +73,13 @@ int run_validate_workspace_command (const char *command);
    command). Pure matcher: the callers own the refusal text. */
 int run_git_history_command (const char *command);
 
+/* The staged summary shown above a commit approval: run the read-only
+   `git diff --cached --stat` quietly (no steering window, no output
+   rows) and fill `buffer` with the stat's last line plus the command
+   that produced it, or leave it empty when git is absent, the
+   directory is not a repository, or nothing is staged. */
+void run_commit_stat_line (char *buffer, size_t capacity);
+
 /* The commit-convention gate's verdicts. The gate is default-on and
    full access does not waive it; --no-vcs stays a superset. */
 #define RUN_COMMIT_CONVENTION_OK           0

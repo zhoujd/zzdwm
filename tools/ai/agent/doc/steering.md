@@ -21,6 +21,15 @@ command. See
 [Commands and Approvals](commands.md). Other slash commands still belong to
 the `[You]` prompt; typed as live steering, they are steering text.
 
+When the model asks to run a `git commit`, the approval prompt shows what
+would land before you answer: a `[staged]:` line, taken from a read-only
+`git diff --cached --stat`, renders between the requested command and the
+`[a]llow` prompt — `staged: 4 files, +212 / -35` — so approval is not
+blind. It is computed only when the command is headed for the human: full
+access, trusted first words, and forced steering skip it, and outside a
+repository, without git, or with nothing staged the line is absent without
+delaying or blocking the prompt.
+
 A lone `ESC` while a request or command runs is the interrupt gesture: the
 running turn unwinds with a `[request interrupted]` notice and the session
 stays alive at the next prompt, where `Ctrl+C` on a terminal would exit it.

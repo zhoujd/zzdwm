@@ -621,5 +621,97 @@ class SteeringTests(AgentHarness):
         self.assertIn("[patch applied: 1 hunk, +1 -1 lines] to app.txt", replies[0]["content"])
 
 
+    def stage_file(self, workspace):
+        """git init + add in `workspace`, so a commit request has a payload."""
+        env = {"PATH": os.environ["PATH"], "HOME": self.scratch_home()}
+        subprocess.run(["git", "init", "-q"], cwd=workspace, env=env, check=True)
+        subprocess.run(["git", "add", "tracked.txt"], cwd=workspace, env=env, check=True)
+
+    def test_commit_approval_shows_staged_stat_before_prompt(self):
+        workspace = self.make_workspace({"tracked.txt": "one\n"})
+        self.stage_file(workspace)
+        endpoint = Endpoint(
+            [tool_response("git commit -m 'add tracked'"), text_response("done")]
+        )
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        master, slave = pty.openpty()
+        env = {
+            "AI_API_URL": "http://127.0.0.1:%d/v1" % endpoint.port,
+            "AI_TIMEOUT_SECONDS": "8",
+            "AI_COMMAND_TIMEOUT_SECONDS": "2",
+            "PATH": os.environ["PATH"],
+            "HOME": self.scratch_home(),
+            "NO_COLOR": "1",
+        }
+        process = subprocess.Popen(
+            [EXECUTABLE, "-C", workspace],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True,
+        )
+        os.close(slave)
+        register_pty_cleanup(self, process, master)
+        # Wait for the prompt before the first write: the pty starts in
+        # cooked mode, so an early \r is translated to \n and the line
+        # editor treats the message as a soft newline instead of a submit.
+        self.assertTrue(read_until(master, b"[You]: ", 10))
+        os.write(master, b"diagnose\r")
+        output = read_until(master, b"[a]llow", 10)
+        request_index = output.find(b"[AI requests command]: git commit")
+        staged_index = output.find(b"[staged]:")
+        prompt_index = output.find(b"[a]llow")
+        self.assertGreaterEqual(request_index, 0)
+        self.assertGreaterEqual(staged_index, 0)
+        self.assertLess(staged_index, prompt_index)
+        self.assertIn(b"1 file changed", output)
+        os.write(master, b"a\r")
+        read_until(master, b"done", 10)
+        self.assertEqual(len(endpoint.requests), 2)
+
+    def test_full_access_shows_no_staged_stat(self):
+        workspace = self.make_workspace({"tracked.txt": "one\n"})
+        self.stage_file(workspace)
+        result, endpoint = self.run_agent(
+            [tool_response("git commit -m 'add tracked'"), text_response("done")],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+            full_access=True,
+        )
+        self.assertIn("done", result.stdout)
+        self.assertNotIn("[staged]:", result.stdout)
+        self.assertEqual(len(endpoint.requests), 2)
+
+    def test_trusted_command_skips_staged_stat(self):
+        workspace = self.make_workspace({"tracked.txt": "one\n"})
+        self.stage_file(workspace)
+        result, endpoint = self.run_agent(
+            [tool_response("git commit -m 'first'"), tool_response("git commit -m 'second'"),
+             text_response("done")],
+            "diagnose\n\nt\n/exit\n\n",
+            workspace=workspace,
+        )
+        self.assertIn("[staged]:", result.stdout)
+        self.assertIn("[trust] git for this session", result.stdout)
+        self.assertIn("[trusted] git commit -m 'second'", result.stdout)
+        self.assertEqual(result.stdout.count("[staged]:"), 1)
+        self.assertEqual(len(endpoint.requests), 3)
+
+    def test_non_repository_shows_no_staged_stat(self):
+        workspace = self.make_workspace({"plain.txt": "text\n"})
+        result, endpoint = self.run_agent(
+            [tool_response("git commit -m 'no repo'"), text_response("done")],
+            "diagnose\n\na\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        self.assertIn("[AI requests command]: git commit", result.stdout)
+        self.assertIn("[a]llow", result.stdout)
+        self.assertNotIn("[staged]:", result.stdout)
+        self.assertIn("done", result.stdout)
+        self.assertEqual(len(endpoint.requests), 2)
+
+
 if __name__ == "__main__":
     unittest.main(testRunner=ProgressTestRunner)
