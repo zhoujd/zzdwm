@@ -1657,6 +1657,81 @@ class ToolTests(AgentHarness):
             self.assertIn(name, walked)
         self.assertIn("[find: ., 3 paths]", walked)
 
+    def test_find_and_grep_expand_brace_globs(self):
+        # fnmatch reads {c,h} literally, so *.{c,h} matched nothing —
+        # a silent empty result the model reads as "absent". The shared
+        # glob matcher expands the idiom fd and rg users write, for
+        # both the walk and the grep glob filter.
+        workspace = self.make_workspace(
+            {
+                "src/alpha.c": "needle\n",
+                "src/beta.h": "needle\n",
+                "src/notes.txt": "needle\n",
+            }
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("find_files", {"glob": "*.{c,h}", "path": "src"}),
+                named_tool_response("grep", {"pattern": "needle", "glob": "*.{c,h}"}),
+                named_tool_response("find_files", {"glob": "src/{alpha,beta}.{c,h}"}),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint)
+        content = replies[0]["content"]
+        self.assertIn("src/alpha.c", content)
+        self.assertIn("src/beta.h", content)
+        self.assertNotIn("notes.txt", content)
+        self.assertIn("[find: src, 2 paths]", content)
+        body = self.tool_replies(endpoint, 2)[1]["content"]
+        self.assertIn("src/alpha.c:1:needle", body)
+        self.assertIn("src/beta.h:1:needle", body)
+        self.assertNotIn("notes.txt", body)
+        self.assertIn("[grep: ., 2 matching line(s) in 2 of 2 searched file(s)]", body)
+        # Two groups expand in sequence, a product of alternatives.
+        grouped = self.tool_replies(endpoint, 3)[2]["content"]
+        self.assertIn("src/alpha.c", grouped)
+        self.assertIn("src/beta.h", grouped)
+        self.assertNotIn("notes.txt", grouped)
+        self.assertIn("[find: ., 2 paths]", grouped)
+
+    def test_globs_without_alternation_stay_literal(self):
+        # The expansion only widens: a brace pair without a comma, an
+        # unclosed brace, an escaped brace, and an expansion past the
+        # 32-row bound all keep fnmatch's literal-brace reading rather
+        # than erroring — exactly the old semantics.
+        workspace = self.make_workspace(
+            {
+                "x.{c}": "plain\n",
+                "lit{c}": "plain\n",
+                "a.c": "plain\n",
+            }
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("find_files", {"glob": "*.{c}"}),
+                named_tool_response("find_files", {"glob": "*.{c"}),
+                named_tool_response(
+                    "find_files", {"glob": "{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}"}
+                ),
+                named_tool_response("find_files", {"glob": "lit\\{c\\}"}),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint, 4)
+        self.assertIn("x.{c}", replies[0]["content"])
+        self.assertIn("[find: ., 1 path]", replies[0]["content"])
+        self.assertIn("[find: ., 0 paths]", replies[1]["content"])
+        # Six two-way groups overrun the bound and fall back to
+        # literal braces, which no file here carries.
+        self.assertIn("[find: ., 0 paths]", replies[2]["content"])
+        self.assertIn("lit{c}", replies[3]["content"])
+        self.assertIn("[find: ., 1 path]", replies[3]["content"])
+
     def test_grep_and_find_honor_gitignore(self):
         # Like rg and fd: inside a git repository the searches skip
         # ignored entries. Negation, nested files, anchoring, and
@@ -3901,6 +3976,21 @@ class SearchCliTests(AgentHarness):
         self.assertEqual(result.returncode, 2)
         self.assertIn("Usage: ai find", result.stderr)
 
+    def test_find_and_grep_brace_alternation(self):
+        # The command-line globs ride the same matcher: {c,h} expands,
+        # and a single-element pair without a comma stays literal, so a
+        # literal brace filename still answers.
+        result = self.run_search(["find", "*.{c,h}", "."])
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "a.c\nsub/ok.c\n")
+        result = self.run_search(["grep", "-g", "*.{c,h}", "needle", "."])
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "a.c:1:needle\nsub/ok.c:1:needle\n")
+        # b.txt exists for the literal pair to miss on purpose.
+        result = self.run_search(["find", "*.{c}", "."])
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+
     def test_multicall_names_and_external_engine(self):
         for name, arguments, expected in (
             ("ai-grep", ["needle", "."], "a.c:1:needle\nsub/ok.c:1:needle\n"),
@@ -3917,6 +4007,14 @@ class SearchCliTests(AgentHarness):
             self.assertEqual(result.returncode, 0)
             self.assertEqual(sorted(result.stdout.splitlines()), ["a.c:1:needle", "sub/ok.c:1:needle"])
             result = self.run_search(["find", "*.c", "."], env=env)
+            self.assertEqual(sorted(result.stdout.splitlines()), ["a.c", "sub/ok.c"])
+            # The brace glob survives the engine switch: the external
+            # row filters expand it, and the fallback walk does too.
+            result = self.run_search(["grep", "-g", "*.{c,h}", "needle", "."], env=env)
+            self.assertEqual(
+                sorted(result.stdout.splitlines()), ["a.c:1:needle", "sub/ok.c:1:needle"]
+            )
+            result = self.run_search(["find", "*.{c,h}", "."], env=env)
             self.assertEqual(sorted(result.stdout.splitlines()), ["a.c", "sub/ok.c"])
 
     def test_settings_file_supplies_search_engine(self):

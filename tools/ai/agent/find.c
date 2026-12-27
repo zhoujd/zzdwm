@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* The find side of the search pair plus the machinery both searches
-   share: the .gitignore engine, the sorted directory walker with its
-   budgets, the external-engine process plumbing (fork, exec, and the
+   share: the .gitignore engine, the glob matcher with its brace
+   alternation, the sorted directory walker with its budgets, the
+   external-engine process plumbing (fork, exec, and the
    row pump), the fd-driven finder with its silent fall back to the
    in-process walk, and the `ai find` command-line form. grep.c builds
    its content search on this module through find.h. The module
@@ -251,6 +252,217 @@ ignore_push_chain (IgnoreState *ignore, const char *absolute)
       ignore_push_level (ignore, probe);
     }
   return 1;
+}
+
+/* --- The glob matcher ------------------------------------------------------ */
+
+/* The glob both searches take is fnmatch with one addition: {a,b}
+   alternation, the idiom rg and fd users reach for. fnmatch reads the
+   braces literally, so *.{c,h} matched nothing at all — a silent
+   empty result a model reads as "the symbol is absent". The bounds:
+   expansion stops at MAX_GLOB_ALTERNATIVES rows (a candidate is
+   rearranged from the pattern's own bytes, so one never runs long),
+   and a pattern that does not fit MAX_GLOB_PATTERN skips expansion
+   altogether. Past either bound, or when the brace pair carries no
+   comma, the braces read literally — exactly fnmatch's semantics, so
+   the matcher only ever widens what matched before. A backslash
+   escapes a brace the fnmatch way, and the .gitignore engine never
+   comes through here: git's own ignore patterns have no brace syntax,
+   so it keeps plain fnmatch. */
+
+#define MAX_GLOB_ALTERNATIVES 32
+#define MAX_GLOB_PATTERN 256
+
+/* Advance *cursor past one fnmatch bracket expression, from the '[' at
+   *cursor through its closing ']' (or to length when the expression
+   never closes). Braces and commas inside a class are literal, so both
+   scanners step over these spans whole. */
+static void
+glob_skip_brackets (const char *pattern, size_t length, size_t *cursor)
+{
+  size_t index = *cursor + 1;
+
+  if (index < length && (pattern[index] == '!' || pattern[index] == '^'))
+    index++;
+  if (index < length && pattern[index] == ']')
+    index++;
+  while (index < length && pattern[index] != ']')
+    {
+      if (pattern[index] == '\\')
+        index++;
+      index++;
+    }
+  if (index < length)
+    index++;
+  *cursor = index;
+}
+
+/* Find the first alternation group: an unescaped '{' outside brackets
+   whose matching unescaped '}' exists and whose body holds a top-level
+   comma. *open lands on that '{' and *close on its '}'. Zero: none
+   found, the whole pattern goes to fnmatch as it stands. A brace pair
+   without a comma is not an alternation; the scan continues inside it,
+   so an inner comma group can still expand. */
+static int
+glob_find_group (const char *pattern, size_t length, size_t *open, size_t *close)
+{
+  size_t index = 0;
+
+  while (index < length)
+    {
+      if (pattern[index] == '\\')
+        {
+          index += 2;
+          continue;
+        }
+      if (pattern[index] == '[')
+        {
+          glob_skip_brackets (pattern, length, &index);
+          continue;
+        }
+      if (pattern[index] == '{')
+        {
+          size_t scan = index + 1;
+          int depth = 1;
+          int comma = 0;
+
+          while (scan < length)
+            {
+              if (pattern[scan] == '\\')
+                {
+                  scan += 2;
+                  continue;
+                }
+              if (pattern[scan] == '[')
+                {
+                  glob_skip_brackets (pattern, length, &scan);
+                  continue;
+                }
+              if (pattern[scan] == '{')
+                depth++;
+              else if (pattern[scan] == '}')
+                {
+                  depth--;
+                  if (depth == 0)
+                    break;
+                }
+              else if (pattern[scan] == ',' && depth == 1)
+                comma = 1;
+              scan++;
+            }
+          if (scan < length && depth == 0 && comma)
+            {
+              *open = index;
+              *close = scan;
+              return 1;
+            }
+        }
+      index++;
+    }
+  return 0;
+}
+
+/* Write one expanded candidate — pattern[0..open) + the alternative
+   segment + pattern[close+1..used) — into the row the expansion came
+   from for the first candidate and an appended row after. Zero:
+   written. -1: the alternative budget is spent and the caller falls
+   back to plain fnmatch. */
+static int
+glob_emit (char rows[][MAX_GLOB_PATTERN], size_t *count, size_t *produced, size_t slot, const char *pattern,
+           size_t open, size_t start, size_t end, size_t close, size_t used)
+{
+  size_t row = *produced == 0 ? slot : *count;
+  size_t written = 0;
+
+  if (row >= MAX_GLOB_ALTERNATIVES)
+    return -1;
+  memcpy (rows[row], pattern, open);
+  written = open;
+  memcpy (rows[row] + written, pattern + start, end - start);
+  written += end - start;
+  memcpy (rows[row] + written, pattern + close + 1, used - close - 1);
+  written += used - close - 1;
+  rows[row][written] = 0;
+  if (*produced != 0)
+    (*count)++;
+  (*produced)++;
+  return 0;
+}
+
+/* fnmatch with {a,b} alternation, the matcher both searches and both
+   external-engine row filters call per path. The expansion runs per
+   call into static scratch — tool execution is single-threaded, and
+   the walk recursion then holds no per-entry buffer — rewriting the
+   front row with its first alternative and appending the rest, so each
+   group expands one pass at a time and every candidate loses a brace
+   pair, which is what makes the walk terminate. Callers hold the
+   empty-glob pass-through themselves, as they did with fnmatch. */
+int
+glob_matches (const char *glob, const char *path)
+{
+  static char rows[MAX_GLOB_ALTERNATIVES][MAX_GLOB_PATTERN];
+  char current[MAX_GLOB_PATTERN];
+  size_t length = strlen (glob);
+  size_t count = 1;
+  size_t next = 0;
+
+  if (length >= MAX_GLOB_PATTERN)
+    return fnmatch (glob, path, 0) == 0;
+  memcpy (rows[0], glob, length + 1);
+  while (next < count)
+    {
+      size_t open, close, used;
+
+      strcpy (current, rows[next]);
+      used = strlen (current);
+      if (!glob_find_group (current, used, &open, &close))
+        {
+          if (fnmatch (current, path, 0) == 0)
+            return 1;
+          next++;
+          continue;
+        }
+      /* Split the group's body on top-level commas, emit one candidate
+         per segment; the slot stays under examination because its
+         rewrite may hold the next group. */
+      {
+        size_t start = open + 1;
+        size_t scan = open + 1;
+        size_t depth = 0;
+        size_t produced = 0;
+
+        while (scan < close)
+          {
+            if (current[scan] == '\\')
+              {
+                scan += 2;
+                continue;
+              }
+            if (current[scan] == '[')
+              {
+                glob_skip_brackets (current, close, &scan);
+                continue;
+              }
+            if (current[scan] == '{')
+              depth++;
+            else if (current[scan] == '}')
+              {
+                if (depth > 0)
+                  depth--;
+              }
+            else if (current[scan] == ',' && depth == 0)
+              {
+                if (glob_emit (rows, &count, &produced, next, current, open, start, scan, close, used) < 0)
+                  return fnmatch (glob, path, 0) == 0;
+                start = scan + 1;
+              }
+            scan++;
+          }
+        if (glob_emit (rows, &count, &produced, next, current, open, start, close, close, used) < 0)
+          return fnmatch (glob, path, 0) == 0;
+      }
+    }
+  return 0;
 }
 
 /* --- The optional external engines: rg and fd --------------------------- */
@@ -602,7 +814,7 @@ find_row (const char *line, size_t length, void *context)
     return 0;
   memcpy (path, line, length);
   path[length] = 0;
-  if (sink->glob[0] != 0 && fnmatch (sink->glob, path, 0) != 0)
+  if (sink->glob[0] != 0 && !glob_matches (sink->glob, path))
     return 0;
   if (sink->captured + length + 2 > sink->capacity)
     {
@@ -712,7 +924,7 @@ walk_find (const char *absolute, const char *relative, int depth, const char *gl
   if (!S_ISDIR (info.st_mode))
     {
       if (S_ISREG (info.st_mode) && (type_filter == 0 || type_filter == 1)
-          && (glob[0] == 0 || fnmatch (glob, relative, 0) == 0))
+          && (glob[0] == 0 || glob_matches (glob, relative)))
         {
           char rendered[PATH_MAX + 8];
           int used = snprintf (rendered, sizeof (rendered), "%s\n", relative);
@@ -726,7 +938,7 @@ walk_find (const char *absolute, const char *relative, int depth, const char *gl
       return;
     }
   if (relative[0] != 0 && (type_filter == 0 || type_filter == 2)
-      && (glob[0] == 0 || fnmatch (glob, relative, 0) == 0))
+      && (glob[0] == 0 || glob_matches (glob, relative)))
     {
       char rendered[PATH_MAX + 8];
       int used = snprintf (rendered, sizeof (rendered), "%s/\n", relative);
@@ -841,8 +1053,10 @@ find_usage (FILE *stream)
            "Usage: ai find [-t TYPE] GLOB [PATH]\n"
            "\n"
            "List paths whose path relative to PATH (default \".\") matches GLOB, an\n"
-           "fnmatch glob in which a bare * crosses directories; matched directories\n"
-           "list with a trailing slash and are still descended. Hidden entries and\n"
+           "fnmatch glob in which a bare * crosses directories and {c,h} alternation\n"
+           "expands (up to 32 rows; past the bound, without a comma, or escaped, the\n"
+           "braces read literally); matched directories list with a trailing slash\n"
+           "and are still descended. Hidden entries and\n"
            "symlinks are skipped, and .gitignore rules apply inside a git repository;\n"
            "output is capped like the tool's, with the truncation note on stderr.\n"
            "\n"

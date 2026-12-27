@@ -80,12 +80,21 @@ typedef struct
 } WalkState;
 
 /* The walker primitives both searches ride: one directory's
-   non-hidden names sorted (malloc'd array of malloc'd names), and the
-   capped append that marks the walk truncated when the output window
-   fills. */
+   non-hidden names sorted (malloc'd array of malloc'd names), the
+   glob matcher, and the capped append that marks the walk truncated
+   when the output window fills. */
 char **sorted_walk_entries (const char *directory, size_t *count);
 void free_walk_entries (char **names, size_t count);
 int walk_append (WalkState *state, char *output, const char *text, size_t length);
+
+/* The glob matcher both searches (and both external-engine row
+   filters) ride instead of raw fnmatch: same glob semantics with
+   {a,b} alternation added, bounded to 32 alternatives. A brace pair
+   without a comma, an escaped brace, or an expansion past the bound
+   reads literally, which is plain fnmatch behavior; the caller holds
+   the empty-glob pass-through. The ignore engine does not come
+   through here — git's ignore patterns have no brace syntax. */
+int glob_matches (const char *glob, const char *path);
 
 /* The optional external engines: AI_SEARCH_ENGINE=external opts a
    machine into the installed rg and fd. tool_set_search_timeout hands

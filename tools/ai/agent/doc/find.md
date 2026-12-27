@@ -37,6 +37,18 @@ listed with a trailing slash and still descended — its children
 may match too — and the walk root itself is never listed. The
 tool runs without approval.
 
+The glob understands `{c,h}` alternation — the idiom rg and fd
+users write, which plain fnmatch reads literally and matches
+nothing — expanding up to 32 alternatives before fnmatch takes
+over: `*.{c,h}` covers both suffixes, and several groups expand
+into their product. A brace pair without a comma, an escaped
+brace, or an expansion past the bound reads literally instead,
+which is exactly fnmatch's behavior, so the matcher only widens
+what matched before; grep's `glob` and the `ai find` / `ai grep`
+command lines ride the same expansion, including the external
+engines' row filters. The .gitignore engine never expands braces:
+git's own ignore patterns have no brace syntax.
+
 ## ai find
 
 The engine also stands alone on the command line, BusyBox-style:

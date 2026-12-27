@@ -265,7 +265,7 @@ walk_grep (const char *absolute, const char *relative, int depth, regex_t *expre
             walk_grep (child_absolute, child_relative, depth + 1, expression, glob, context, state, output);
           else if (S_ISREG (child_info.st_mode))
             {
-              if (glob[0] != 0 && fnmatch (glob, child_relative, 0) != 0)
+              if (glob[0] != 0 && !glob_matches (glob, child_relative))
                 continue;
               state->searched++;
               if (grep_file (child_absolute, child_relative, expression, context, state, output) != 0)
@@ -333,7 +333,7 @@ count_row (const char *line, size_t length, void *context)
         return 0;
       memcpy (path, line, length);
       path[length] = 0;
-      if (fnmatch (sink->glob, path, 0) != 0)
+      if (!glob_matches (sink->glob, path))
         return 0;
     }
   sink->count++;
@@ -407,7 +407,7 @@ filter_grep_rows (char *output, size_t *captured, const char *glob, long *matche
           char saved = row[file_offset + file_length];
 
           row[file_offset + file_length] = 0;
-          keep = fnmatch (glob, row + file_offset, 0) == 0;
+          keep = glob_matches (glob, row + file_offset);
           row[file_offset + file_length] = saved;
         }
       if (keep)
@@ -606,7 +606,7 @@ grep_usage (FILE *stream)
            "ride the same shape and a -- row separates disjoint groups.\n"
            "\n"
            "  -i          match case-insensitively\n"
-           "  -g GLOB     only search files whose path matches GLOB\n"
+           "  -g GLOB     only search files whose path matches GLOB ({c,h} alternates)\n"
            "  -C N        show N lines of context around each match (max 16)\n"
            "  -h, --help  show this help\n"
            "\n"

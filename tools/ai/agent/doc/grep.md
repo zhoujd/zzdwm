@@ -1,8 +1,9 @@
 # Grep
 
 The content matcher of the search pair: the `grep` tool and the
-`ai grep` subcommand, riding the walk, the .gitignore rules, and
-the budgets [Find](find.md) documents.
+`ai grep` subcommand, riding the walk, the .gitignore rules, the
+glob with its `{c,h}` alternation, and the budgets
+[Find](find.md) documents.
 
 ## grep
 
