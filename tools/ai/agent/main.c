@@ -12,12 +12,6 @@ extern int viewer_main (int argc, char **argv);
 extern int grep_main (int argc, char **argv);
 extern int find_main (int argc, char **argv);
 
-// Forward declarations
-static int run_backend (int argc, char *argv[]);
-static int run_tui (int argc, char *argv[]);
-static int run_editor (int argc, char *argv[]);
-static int run_viewer (int argc, char *argv[]);
-
 int
 main (int argc, char *argv[])
 {
@@ -30,15 +24,15 @@ main (int argc, char *argv[])
   // Symlink Name Detection
   if (strcmp (prog_name, "ai-tui") == 0)
     {
-      return run_tui (argc, argv);
+      return tui_main(argc, argv);
     }
   if (strcmp (prog_name, "ai-editor") == 0)
     {
-      return run_editor (argc, argv);
+      return editor_main (argc, argv);
     }
   if (strcmp (prog_name, "ai-viewer") == 0)
     {
-      return run_viewer (argc, argv);
+      return viewer_main (argc, argv);
     }
   if (strcmp (prog_name, "ai-grep") == 0)
     {
@@ -77,29 +71,5 @@ main (int argc, char *argv[])
     {
       printf ("Run `%s tui` to launch the terminal user interface\n", argv[0]);
     }
-  return run_backend (argc, argv);
-}
-
-int
-run_backend (int argc, char *argv[])
-{
   return ai_main (argc, argv);
-}
-
-int
-run_tui (int argc, char *argv[])
-{
-  return tui_main (argc, argv);
-}
-
-int
-run_editor (int argc, char *argv[])
-{
-  return editor_main (argc, argv);
-}
-
-int
-run_viewer (int argc, char *argv[])
-{
-  return viewer_main (argc, argv);
 }
