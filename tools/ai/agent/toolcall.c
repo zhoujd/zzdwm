@@ -177,9 +177,14 @@ toolcall_append_call_arguments (Buffer *buffer, const ToolCall *call)
       if (buffer_append_string (&inner, "}") < 0)
         return -1;
     }
-  return buffer_append_string (buffer, "\"") < 0
-         || append_json_string_body (buffer, arguments, inner.length) < 0
-         || buffer_append_string (buffer, "\"") < 0;
+  /* -1, not the || chain's truth value: the one caller checks < 0, so a
+     bare 1 from an overflow here would flow on as success and leave the
+     assistant message carrying a truncated arguments string. */
+  if (buffer_append_string (buffer, "\"") < 0
+      || append_json_string_body (buffer, arguments, inner.length) < 0
+      || buffer_append_string (buffer, "\"") < 0)
+    return -1;
+  return 0;
 }
 
 /* The tool's wire name picks its kind; a name no built-in claims but a
