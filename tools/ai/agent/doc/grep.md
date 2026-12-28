@@ -14,7 +14,10 @@ contents line by line with a POSIX extended regular expression
 detected and skipped whole, never matched through their printable
 stretches, and lines longer than the 64 KB line limit are skipped
 unmatched — matching a truncated line could report a false hit or
-miss a real one past the cut. The tool runs without approval.
+miss a real one past the cut. The tool runs without approval. In
+the TUI the `[AI greps]` request line and the match rows land in
+the commands pane, joining the other file tools' echoes and
+output there.
 
 `context` (0-16, larger values clamp) asks for that many lines
 around each match in the same reply: context rows keep the

@@ -338,6 +338,7 @@ line_style_class (const char *text)
       || strncmp (text, "[AI requests patch]", 19) == 0 || strncmp (text, "[AI reads file]", 15) == 0
       || strncmp (text, "[AI lists dir]", 14) == 0 || strncmp (text, "[AI starts job]", 15) == 0
       || strncmp (text, "[AI stops job]", 14) == 0 || strncmp (text, "[AI memory tool]", 16) == 0
+      || strncmp (text, "[AI greps]", 10) == 0 || strncmp (text, "[AI finds files]", 16) == 0
       || strncmp (text, "[btw]", 5) == 0)
     return LINE_STYLE_AI;
   if (strncmp (text, "[You]", 5) == 0 || strncmp (text, "[steer]", 7) == 0)
@@ -351,7 +352,8 @@ line_style_class (const char *text)
       || strncmp (text, "[usage]", 7) == 0 || strncmp (text, "[session]", 9) == 0
       || strncmp (text, "[file read", 10) == 0 || strncmp (text, "[treadmill", 10) == 0
       || strncmp (text, "[wrap-up", 8) == 0 || strncmp (text, "[final-round", 12) == 0
-      || strncmp (text, "[dir listing", 12) == 0 || strncmp (text, "[patch applied", 14) == 0
+      || strncmp (text, "[dir listing", 12) == 0 || strncmp (text, "[grep: ", 7) == 0
+      || strncmp (text, "[find: ", 7) == 0 || strncmp (text, "[patch applied", 14) == 0
       || strncmp (text, "[undo", 5) == 0 || strncmp (text, "[trust", 6) == 0
       || strncmp (text, "[memory]", 8) == 0)
     return LINE_STYLE_STATUS;

@@ -3097,8 +3097,8 @@ class ToolTests(AgentHarness):
         self.assertEqual(replies[0]["name"], "task_state")
         self.assertIn("malformed", replies[0]["content"])
 
-    def run_terminal_one_shot(self, no_color=False):
-        endpoint = Endpoint([text_response("done")])
+    def run_terminal_one_shot(self, no_color=False, responses=None):
+        endpoint = Endpoint(responses if responses is not None else [text_response("done")])
         self.addCleanup(endpoint.thread.join, timeout=2)
         self.addCleanup(endpoint.close)
         master, slave = pty.openpty()
@@ -3134,6 +3134,15 @@ class ToolTests(AgentHarness):
     def test_terminal_structural_styling(self):
         output = self.run_terminal_one_shot()
         self.assertIn(b"\033[1;36m\r\n[AI Response]", output)
+        self.assertIn(b"\033[0m", output)
+
+    def test_terminal_search_tool_styling(self):
+        # The search echoes join the shared label table as AI-activity
+        # lines, so a tty colors them like the reads and listings.
+        output = self.run_terminal_one_shot(
+            responses=[named_tool_response("grep", {"pattern": "zzz_absent_zzz"}), text_response("done")]
+        )
+        self.assertIn(b"\033[1;36m\r\n[AI greps]", output)
         self.assertIn(b"\033[0m", output)
 
     def test_no_color_disables_terminal_styling(self):

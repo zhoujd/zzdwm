@@ -35,7 +35,9 @@ fnmatch glob in which a bare `*` crosses directories, with an
 optional `file` or `dir` type filter. A matched directory is
 listed with a trailing slash and still descended — its children
 may match too — and the walk root itself is never listed. The
-tool runs without approval.
+tool runs without approval. In the TUI the `[AI finds files]`
+request line and the listed paths land in the commands pane,
+joining the other file tools' echoes and output there.
 
 The glob understands `{c,h}` alternation — the idiom rg and fd
 users write, which plain fnmatch reads literally and matches
