@@ -48,9 +48,12 @@
   "- Create new files with write_file in one shot; edit existing files "       \
   "only with search_replace (never overwrite an existing file with "           \
   "write_file).\n"                                                             \
-  "- Re-read rather than guess: read all target regions immediately before "   \
-  "each search_replace patch (never chain patches to a modified file without " \
-  "re-reading) and read headers/callees to verify exact signatures.\n"         \
+  "- Re-read rather than guess: ensure exact target lines are already in "     \
+  "context (from read_file or grep with context) before calling "              \
+  "search_replace, batch multiple files via read_file paths, and read "        \
+  "headers/callees to verify exact signatures; after a patch, job, or "        \
+  "command changes a file, re-read it before the next search_replace "         \
+  "against it.\n"                                                              \
   "- Group hunks by file in one search_replace call as unique, "               \
   "non-overlapping <<<<<<< SEARCH / ======= / >>>>>>> REPLACE blocks under "   \
   "each workspace-relative path (empty SEARCH creates a new file; never "      \
