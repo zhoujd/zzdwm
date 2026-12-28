@@ -1524,8 +1524,8 @@ run_endpoint_wait (const char *raw_body, size_t raw_length, const char **respons
   {
     time_t heartbeat_start = time (NULL);
     time_t heartbeat_shown = 0;
-    char heartbeat[96];
-    char progress[40];
+    char heartbeat[160];
+    char progress[64];
 
     for (;;)
       {

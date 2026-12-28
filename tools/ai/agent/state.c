@@ -13,6 +13,7 @@ int round_current;
 int round_limit;
 int wrapup_limit;
 int window_start;
+int wrapup_notices;
 
 /* The trust list: whole first words, one fixed slot each. Everything
    about it is session-scoped — plain storage, no allocation, no file. */

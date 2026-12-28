@@ -682,14 +682,15 @@ class TuiTests(AgentHarness):
 
     def test_tui_routes_wrapup_notices_to_thoughts_pane(self):
         # The round-budget ladder's banners are turn-level status: the
-        # stall nudge, the wrap-up window's early entry, and a mutating
-        # tool refused inside it belong in the conversation flow, not
-        # among the tool output the commands pane collects. The ladder
+        # stall nudge, the wrap-up window's early entry, and a tool
+        # refused inside it belong in the conversation flow, not among
+        # the tool output the commands pane collects. The ladder
         # arithmetic with AI_TOOL_ROUNDS=9 and AI_WRAPUP_ROUNDS=2: the
         # stall nudge at round 1 (an eighth), the early window at round
-        # 2 (a quarter) with request 3 still tool-bearing, so the
-        # write_file call there is refused at the door, and the window's
-        # final request carries no tools and ends in text.
+        # 2 (a quarter) with request 3 still tool-bearing, and the
+        # list_dir call there — an exploration tool, the rescue gate's
+        # refused set — is refused at the door, while the window's final
+        # request carries no tools and ends in text.
         if shutil.which("tmux") is None:
             self.skipTest("tmux is required for TUI tool routing")
         with tempfile.TemporaryDirectory() as workspace:
@@ -697,7 +698,7 @@ class TuiTests(AgentHarness):
                 [
                     named_tool_response("list_dir", {"path": "."}),
                     named_tool_response("list_dir", {"path": "."}),
-                    named_tool_response("write_file", {"path": "late.txt", "content": "too late\n"}),
+                    named_tool_response("list_dir", {"path": "."}),
                     text_response("wrapped up"),
                 ]
             )
@@ -753,7 +754,7 @@ class TuiTests(AgentHarness):
                 f"window banner not in thoughts pane:\n{output}",
             )
             self.assertIn(
-                "[wrap-up window] write_file refused", thoughts,
+                "[wrap-up window] list_dir refused", thoughts,
                 f"refusal not in thoughts pane:\n{output}",
             )
             self.assertIn("wrapped up", thoughts, f"final text not in thoughts pane:\n{output}")

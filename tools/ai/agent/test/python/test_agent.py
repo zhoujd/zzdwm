@@ -2355,10 +2355,12 @@ class AgentTests(AgentHarness):
 
     def test_stall_ladder_nudges_then_enters_the_window_early(self):
         # Budget 12 with the default window 16 clamped to 3: the nudge
-        # lands at round 1, the escalation at 3, and the window entered
-        # early ends the run at 3 + 3 requests instead of spinning the
-        # whole budget. The run stays under the message-window fold
-        # threshold, so every recorded request is a conversation round.
+        # lands at round 1, the escalation at 3, and the rescue window
+        # entered early refuses the exploration tools for its requests —
+        # the listing rounds the script keeps offering land as refusals —
+        # until the window's final request ends the turn in text. The run
+        # stays under the message-window fold threshold, so every
+        # recorded request is a conversation round.
         result, endpoint = self.run_agent(
             [named_tool_response("list_dir", {"path": "."}) for _ in range(5)]
             + [text_response("done")],
@@ -2367,6 +2369,7 @@ class AgentTests(AgentHarness):
         )
         self.assertIn("[stall nudge sent after 1 rounds]", result.stdout)
         self.assertIn("[wrap-up window entered early at round 3]", result.stdout)
+        self.assertIn("[wrap-up window] list_dir refused", result.stdout)
         self.assertIn("done", result.stdout)
         self.assertEqual(len(endpoint.requests), 6)
         # Request 2 carries the nudge, request 4 the escalation; request
@@ -2377,16 +2380,20 @@ class AgentTests(AgentHarness):
         self.assertIn("the wrap-up window starts early", users[-1]["content"])
         self.assertNotIn("tools", endpoint.requests[5])
         self.assertIn("tools", endpoint.requests[4])
-        # The working indicator shows the window and the zero-patch
-        # stall while they happen.
-        self.assertIn("round 5/12, wrapup 2/3, patch 0", result.stdout)
+        # The working indicator shows the window (@ the entry round, n
+        # the notices so far: nudge then entry) and the zero-patch stall
+        # while they happen.
+        self.assertIn("round 5/12, wrapup 2/3 @4 n2, patch 0", result.stdout)
         # The request before the nudge carries no notice.
         for message in endpoint.requests[0]["messages"]:
             self.assertNotIn("SYSTEM NOTICE", message.get("content") or "")
 
-    def test_wrapup_window_refuses_mutating_tools_but_not_read_only(self):
-        # The window entered early at round 3 of a 12 budget refuses the
-        # patch but still answers the read-only listing.
+    def test_wrapup_rescue_refuses_exploration_until_the_first_edit(self):
+        # The window entered early at round 3 of a 12 budget is a rescue
+        # gate: the search_replace inside it still lands — the edits are
+        # the escape route, not the refused set — and the first landed
+        # edit lifts the window whole, so the list_dir after it answers
+        # with every tool live again.
         workspace = self.make_workspace({"app.txt": "old\n"})
         patch = (
             "app.txt\n"
@@ -2406,17 +2413,75 @@ class AgentTests(AgentHarness):
             workspace=workspace,
             full_access=True,
         )
-        self.assertIn("[wrap-up window] search_replace refused", result.stdout)
+        self.assertIn("[wrap-up window lifted: edit landed]", result.stdout)
         self.assertIn("done", result.stdout)
         self.assertEqual(len(endpoint.requests), 6)
-        # The refusal rides back as the call's tool result, so the next
-        # request's messages name the wrap-up window.
-        self.assertIn("wrap-up window is active", json.dumps(endpoint.requests[4]["messages"]))
-        # The read-only tool in the same window still answered, and the
-        # workspace never changed.
+        # Request 4 carries the entry notice promising the lift, request
+        # 5 the lift notice itself; request 6 — which the old window
+        # would have stripped — keeps its tools, and nothing was refused.
+        users = [m for m in endpoint.requests[3]["messages"] if m["role"] == "user"]
+        self.assertIn("lifts this window entirely", users[-1]["content"])
+        users = [m for m in endpoint.requests[4]["messages"] if m["role"] == "user"]
+        self.assertIn("the wrap-up window is lifted", users[-1]["content"])
+        self.assertIn("tools", endpoint.requests[5])
+        self.assertNotIn("[wrap-up window]", result.stdout)
+        # The listing after the lift answered, and the patch landed.
         self.assertIn("[AI lists dir]", result.stdout)
         with open(os.path.join(workspace, "app.txt")) as handle:
-            self.assertEqual(handle.read(), "old\n")
+            self.assertEqual(handle.read(), "new\n")
+        # The working indicator shows the post-lift state: the pair back
+        # at 0, the notice count still carrying the turn's three (nudge,
+        # entry, lift), and the landed patch.
+        self.assertIn("round 6/12, wrapup 0/3 n3, patch 1", result.stdout)
+
+    def test_wrapup_tail_window_refuses_mutating_tools_but_not_read_only(self):
+        # The budget's own window is the closing one: unlike the rescue
+        # gate, it refuses the mutating tools and never lifts, even with
+        # the turn's earlier edit already landed. The patch call inside
+        # it is refused at the door; the read-only listing still answers.
+        # Budget 8 with a 2-request window: the run stays under the
+        # message-window fold threshold, so every recorded request is a
+        # conversation round.
+        workspace = self.make_workspace({"app.txt": "old\n"})
+        patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "old\n"
+            "=======\n"
+            "new\n"
+            ">>>>>>> REPLACE\n"
+        )
+        result, endpoint = self.run_agent(
+            [named_tool_response("search_replace", {"patch": patch})]
+            + [named_tool_response("list_dir", {"path": "."}) for _ in range(5)]
+            + [named_tool_response("search_replace", {"patch": patch})]
+            + [text_response("done")],
+            "diagnose\n\n/exit\n\n",
+            tool_rounds="8",
+            extra_env={"AI_WRAPUP_ROUNDS": "2"},
+            workspace=workspace,
+            full_access=True,
+        )
+        self.assertIn("[wrap-up window entered: 2 requests left]", result.stdout)
+        self.assertIn("[wrap-up window] search_replace refused", result.stdout)
+        self.assertNotIn("[wrap-up window lifted", result.stdout)
+        self.assertIn("done", result.stdout)
+        self.assertEqual(len(endpoint.requests), 8)
+        # The refusal rides back as the call's tool result, so the next
+        # request's messages name the wrap-up window; that request is
+        # the window's last, which carries no tools at all.
+        self.assertIn("wrap-up window is active", json.dumps(endpoint.requests[7]["messages"]))
+        self.assertIn("tools", endpoint.requests[6])
+        self.assertNotIn("tools", endpoint.requests[7])
+        # The read-only tools in the run still answered, and the refused
+        # patch never landed a second change.
+        self.assertIn("[AI lists dir]", result.stdout)
+        with open(os.path.join(workspace, "app.txt")) as handle:
+            self.assertEqual(handle.read(), "new\n")
+        # The indicator names the entry round and the single notice
+        # (the entry — no nudge fires once a patch landed) while the
+        # window runs.
+        self.assertIn("round 7/8, wrapup 1/2 @7 n1, patch 1", result.stdout)
 
     def test_landed_patches_skip_the_stall_ladder(self):
         # A run that lands its edit hears nothing until the budget's own

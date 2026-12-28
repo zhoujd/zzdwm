@@ -603,8 +603,13 @@ output_drain_deferred (void (*erase) (void), void (*show) (const char *))
    pair when the window is off. The wrapup numerator counts requests
    since the window opened and rebases through it — 1/16 on the
    window's first request — clamped at the length, and 0 before entry
-   (the window is reserved, not running). The patch count is the turn's
-   landed edits, so a zero-patch stall reads patch 0 while it happens. */
+   (the window is reserved, not running). The pair carries two optional
+   sub-parts, space-joined inside the comma group: @N, the request the
+   window opened at, once one has (an early window lifted by its first
+   edit drops it again), and nK, the ladder's notices so far this turn
+   (stall nudge, window entries, the lift) once any fired. The patch
+   count is the turn's landed edits, so a zero-patch stall reads
+   patch 0 while it happens. */
 void
 round_progress_text (char *buffer, size_t capacity)
 {
@@ -621,8 +626,15 @@ round_progress_text (char *buffer, size_t capacity)
         window_round = 0;
       if (window_round > wrapup_limit)
         window_round = wrapup_limit;
-      snprintf (buffer, capacity, ", round %d/%d, wrapup %d/%d, patch %d", round_current, round_limit,
-                window_round, wrapup_limit, patches);
+      if (window_start > 0)
+        snprintf (buffer, capacity, ", round %d/%d, wrapup %d/%d @%d n%d, patch %d", round_current,
+                  round_limit, window_round, wrapup_limit, window_start, wrapup_notices, patches);
+      else if (wrapup_notices > 0)
+        snprintf (buffer, capacity, ", round %d/%d, wrapup %d/%d n%d, patch %d", round_current,
+                  round_limit, window_round, wrapup_limit, wrapup_notices, patches);
+      else
+        snprintf (buffer, capacity, ", round %d/%d, wrapup %d/%d, patch %d", round_current, round_limit,
+                  window_round, wrapup_limit, patches);
     }
   else
     snprintf (buffer, capacity, ", round %d/%d, patch %d", round_current, round_limit, patches);
@@ -631,7 +643,7 @@ round_progress_text (char *buffer, size_t capacity)
 void
 live_steering_prompt (void)
 {
-  char progress[40];
+  char progress[64];
 
   round_progress_text (progress, sizeof (progress));
   print_formatted ("[AI request active%s]\n[live steering active]\n", progress);

@@ -81,10 +81,10 @@ static int live_steering_active;
 static int ai_request_active;
 static time_t ai_request_started;
 /* The round/wrap-up segment each request's banner carries — ", round
-   3/128, wrapup 3/16", empty when no round is in flight yet — captured
-   verbatim so the working status composes the same text the
+   3/128, wrapup 3/16 @33 n2", empty when no round is in flight yet —
+   captured verbatim so the working status composes the same text the
    plain-terminal heartbeat shows. */
-static char ai_round_progress[40];
+static char ai_round_progress[64];
 /* The backend's network-retry notice ([reconnecting ...) raises this and
    [AI reconnected] — or the request's own end — lowers it, so while the
    endpoint itself is down the border names the wait "reconnecting": the

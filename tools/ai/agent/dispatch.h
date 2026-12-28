@@ -14,9 +14,11 @@
    at the post-execution break (dispatch_set_steering_drain), and
    reads the landed patch count for the round-budget ladder
    (dispatch_patches_applied, cleared per conversation and per turn by
-   dispatch_reset_patches) while raising and clearing the wrap-up
-   window's refusals as the ladder enters and leaves it
-   (dispatch_set_wrapup_window). */
+   dispatch_reset_patches) while setting the wrap-up window's gate
+   flavor as the ladder enters, lifts, and clears it
+   (dispatch_set_wrapup_window: 0 off, 1 the rescue gate refusing
+   exploration until the first edit, 2 the closing gate refusing the
+   mutating and shell tools). */
 void dispatch_configure (int timeout, int landlock, int subagent);
 void dispatch_set_ask_enabled (int enabled);
 
@@ -26,7 +28,7 @@ typedef int (*DispatchSteeringDrain) (char *steer, size_t capacity);
 void dispatch_set_steering_drain (DispatchSteeringDrain drain);
 void dispatch_reset_patches (void);
 int dispatch_patches_applied (void);
-void dispatch_set_wrapup_window (int active);
+void dispatch_set_wrapup_window (int mode);
 int dispatch_tool_calls (ToolCall *calls, size_t call_count,
                          const char *workspace_root, const char *current_directory);
 
