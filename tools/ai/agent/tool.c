@@ -402,8 +402,20 @@ tool_write_envelope (char *buffer, size_t capacity, const char *path, const char
           cursor = after;
         }
     }
-  used = (size_t)snprintf (buffer, capacity, "%s\n<<<<<<< SEARCH\n=======\n%s\n>>>>>>> REPLACE\n", path,
-                           content);
+  /* The separator before >>>>>>> REPLACE is conditional: the applier
+     strips exactly one final newline from the block, so when the body
+     brings its own terminator an extra separator would leave that
+     newline standing as a blank line, and the create path's appended
+     terminator would double it. With the separator emitted only when
+     the body lacks one, the created file ends with exactly one
+     trailing newline for every body shape. */
+  {
+    size_t content_length = strlen (content);
+
+    used = (size_t)snprintf (buffer, capacity, "%s\n<<<<<<< SEARCH\n=======\n%s%s>>>>>>> REPLACE\n", path,
+                             content,
+                             content_length > 0 && content[content_length - 1] == '\n' ? "" : "\n");
+  }
   return used < capacity ? 0 : -1;
 }
 

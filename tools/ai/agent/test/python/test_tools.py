@@ -1889,6 +1889,31 @@ class ToolTests(AgentHarness):
         with open(os.path.join(workspace, "existing.txt")) as handle:
             self.assertEqual(handle.read(), "old\n")
 
+    def test_write_file_adds_newline_only_when_missing(self):
+        # The schema promises "a trailing newline is added if missing":
+        # a body that already ends with its own terminator lands
+        # byte-identical, an explicit trailing blank line survives as
+        # one blank line, and a body without the terminator gains it.
+        workspace = self.make_workspace({})
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("write_file", {"path": "plain.txt", "content": "alpha\nbeta\n"}),
+                named_tool_response("write_file", {"path": "blank.txt", "content": "alpha\n\n"}),
+                named_tool_response("write_file", {"path": "none.txt", "content": "alpha\nbeta"}),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+            full_access=True,
+        )
+        for name, expected in (
+            ("plain.txt", b"alpha\nbeta\n"),
+            ("blank.txt", b"alpha\n\n"),
+            ("none.txt", b"alpha\nbeta\n"),
+        ):
+            with open(os.path.join(workspace, name), "rb") as handle:
+                self.assertEqual(handle.read(), expected, f"{name} landed wrong")
+
     def test_write_file_refuses_marker_lines(self):
         # A whole marker line inside the body would close the envelope
         # early, so the call is refused before anything is written.

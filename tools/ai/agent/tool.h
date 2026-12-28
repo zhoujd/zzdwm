@@ -149,8 +149,9 @@ int tool_read_file (const char *root, const char *path, long offset, long limit,
 int tool_list_dir (const char *root, const char *path, ToolResult *result);
 int tool_apply_patch (const char *root, const char *patch, ToolResult *result);
 /* Build the create-form SEARCH/REPLACE envelope a write_file call rides:
-   the patch engine's create path then gives the body one trailing
-   newline, refuses an existing file, and lands through the same
+   the patch engine's create path then gives the body exactly one
+   trailing newline (its own terminator is kept, never doubled), refuses
+   an existing file, and lands through the same
    rename-atomic save, worklog, and undo journal as any other patch.
    Returns 0 when built, -1 when PATH and CONTENT do not fit the buffer,
    1 when CONTENT contains a line that collides with a patch marker. */
