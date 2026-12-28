@@ -518,6 +518,67 @@ class TuiTests(AgentHarness):
             # C-Q is the one-press exit; F1 needs a pair now.
             subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
 
+    def test_tui_routes_multi_path_reads_to_command_pane(self):
+        # The array form's echo names every file on one line and rides
+        # the commands pane like the single-path read it extends; the
+        # per-file section headers land there too, not in thoughts.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI tool routing")
+        with tempfile.TemporaryDirectory() as workspace:
+            for name, body in (("a.txt", "alpha\n"), ("b.txt", "beta\n")):
+                with open(os.path.join(workspace, name), "w", encoding="utf-8") as handle:
+                    handle.write(body)
+            endpoint = Endpoint(
+                [
+                    named_tool_response("read_file", {"paths": ["a.txt", "b.txt"]}),
+                    text_response("finished"),
+                ]
+            )
+            self.addCleanup(endpoint.thread.join, timeout=2)
+            self.addCleanup(endpoint.close)
+            server = f"ai-tui-multipath-{os.getpid()}"
+            quiet_tmux_kill_server()
+            self.addCleanup(quiet_tmux_kill_server)
+            environment = self.child_env()
+            environment["AI_API_URL"] = f"http://127.0.0.1:{endpoint.port}/v1"
+            environment["AI_TIMEOUT_SECONDS"] = "2"
+            environment["AI_COMMAND_TIMEOUT_SECONDS"] = "2"
+            subprocess.run(
+                [
+                    "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "120", "-y", "30",
+                    "-n", server, TUI_EXECUTABLE, "tui", "-C", workspace,
+                ],
+                env=environment,
+                check=True,
+                timeout=5,
+            )
+            self.addCleanup(quiet_tmux_kill_session, server)
+            time.sleep(0.5)
+            subprocess.run(["tmux", "send-keys", "-t", server, "survey"], check=True)
+            subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+            deadline = time.monotonic() + 10
+            output = ""
+            while time.monotonic() < deadline:
+                output = subprocess.run(
+                    ["tmux", "capture-pane", "-p", "-t", server, "-S", "-"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                ).stdout
+                if "finished" in output and "[AI reads files]" in output:
+                    break
+                time.sleep(0.2)
+            thoughts, _, commands = output.partition("AI Command Status")
+            self.assertIn("[AI reads files]: a.txt, b.txt", commands, f"multi-path echo not in command pane:\n{output}")
+            self.assertIn("[file read: a.txt, 1 line]", commands, f"section header not in command pane:\n{output}")
+            # The pane renders the row's tab as spaces.
+            self.assertRegex(commands, r"1\s+alpha")
+            self.assertNotIn("[AI reads files]", thoughts)
+            self.assertNotIn("alpha", thoughts)
+            # C-Q is the one-press exit; F1 needs a pair now.
+            subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
+
     def test_tui_routes_wrapup_notices_to_thoughts_pane(self):
         # The round-budget ladder's banners are turn-level status: the
         # stall nudge, the wrap-up window's early entry, and a mutating

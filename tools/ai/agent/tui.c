@@ -1321,7 +1321,7 @@ display_agent_line (const char *line)
            || strncmp (line, "[AI starts job]", 15) == 0 || strncmp (line, "[AI stops job]", 14) == 0
            || strncmp (line, "[job ", 5) == 0
            || strncmp (line, "[command timed out after", 24) == 0 || strncmp (line, "[command completed]", 19) == 0
-           || strncmp (line, "[AI reads file]", 15) == 0 || strncmp (line, "[AI lists dir]", 14) == 0
+           || strncmp (line, "[AI reads file", 14) == 0 || strncmp (line, "[AI lists dir]", 14) == 0
            || strncmp (line, "[AI greps]", 10) == 0 || strncmp (line, "[AI finds files]", 16) == 0
            || strncmp (line, "[AI requests patch]", 19) == 0 || strncmp (line, "[file read", 10) == 0
            || strncmp (line, "[dir listing", 12) == 0 || strncmp (line, "[grep: ", 7) == 0

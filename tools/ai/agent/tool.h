@@ -33,6 +33,11 @@
    truncated line could report a false hit or miss a real one past the
    cut). */
 #define MAX_TOOL_LINE 65536
+/* read_file's array form: the bound on the paths array. Two through
+   MAX_READ_PATHS whole-file reads ride one reply inside the shared
+   TOOL_OUTPUT_SIZE budget, keeping one call's sections, ledger notes,
+   and re-encoded arguments bounded. */
+#define MAX_READ_PATHS 8
 /* Typed ops journaled per patch, one per hunk: the bound that keeps a
    journal entry fixed-size. A patch with more hunks is still applied
    and journaled, but marked not invertible. */
@@ -77,6 +82,11 @@ typedef struct
   char task_args[MAX_TASK_ARGS];
   char question[MAX_ASK_QUESTION];
   char path[PATH_MAX];
+  /* read_file's array form: the whole-file reads the call named, in
+     call order. path_count is 0 for the single-path form and for every
+     other tool; the parser keeps the two forms exclusive. */
+  char paths[MAX_READ_PATHS][PATH_MAX];
+  int path_count;
   char patch[MAX_PATCH];
   char tool_args[MAX_TOOL_ARGS];
   char pattern[256];
@@ -146,6 +156,17 @@ typedef struct
    every root; search_replace edits stay behind the human approval
    boundary in the dispatcher and accept the read-write roots only. */
 int tool_read_file (const char *root, const char *path, long offset, long limit, ToolResult *result);
+/* The array form: read every path whole, sections in call order inside
+   the one shared output budget, each headed by its own range status in
+   the single-path shapes. A path that fails to open becomes a per-file
+   Error section while the readable files still return; a path that
+   resolves outside the roots refuses the whole call with the
+   single-path refusal naming it. `delivered` receives one flag per
+   path, 1 exactly when that path's section returned at least one row:
+   the ledger pins those files alone, so a budget-exhausted section
+   never reads as already-read. */
+int tool_read_files (const char *root, const char *const *paths, size_t path_count,
+                     ToolResult *result, unsigned char *delivered);
 int tool_list_dir (const char *root, const char *path, ToolResult *result);
 int tool_apply_patch (const char *root, const char *patch, ToolResult *result);
 /* Build the create-form SEARCH/REPLACE envelope a write_file call rides:

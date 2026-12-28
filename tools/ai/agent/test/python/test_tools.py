@@ -1233,6 +1233,175 @@ class ToolTests(AgentHarness):
         )
         self.assertNotIn("root:", replies[0]["content"])
 
+    def test_read_file_paths_returns_sections_in_call_order(self):
+        # The array form surveys several files in one reply: one echo
+        # line, sections in call order each headed by the single-path
+        # status shape, and a joined top status naming every range.
+        workspace = self.make_workspace(
+            {"a.txt": "alpha\nbeta\n", "b.txt": "solo\n", "c.txt": "gamma\ndelta\n"}
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("read_file", {"paths": ["a.txt", "b.txt", "c.txt"]}),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        self.assertIn("[AI reads files]: a.txt, b.txt, c.txt", result.stdout)
+        replies = self.tool_replies(endpoint)
+        content = replies[0]["content"]
+        self.assertIn(
+            "[files read: a.txt, 2 lines; b.txt, 1 line; c.txt, 2 lines]", content
+        )
+        self.assertIn("[file read: a.txt, 2 lines]", content)
+        self.assertIn("[file read: b.txt, 1 line]", content)
+        self.assertIn("[file read: c.txt, 2 lines]", content)
+        # Sections keep call order, each file's rows numbered from 1.
+        self.assertLess(content.index("[file read: a.txt"), content.index("1\talpha"))
+        self.assertLess(content.index("2\tbeta"), content.index("[file read: b.txt"))
+        self.assertLess(content.index("1\tsolo"), content.index("[file read: c.txt"))
+        self.assertIn("1\tsolo", content)
+        self.assertIn("2\tdelta", content)
+        # The assistant message re-encodes the array form it carried, so
+        # the transcript stays a faithful record of what was asked.
+        calls = [
+            call
+            for message in endpoint.requests[1]["messages"]
+            if message.get("tool_calls")
+            for call in message["tool_calls"]
+        ]
+        self.assertEqual(
+            json.loads(calls[0]["function"]["arguments"]),
+            {"paths": ["a.txt", "b.txt", "c.txt"]},
+        )
+
+    def test_read_file_paths_pins_delivered_files_in_the_ledger(self):
+        workspace = self.make_workspace({"a.txt": "one\ntwo\n", "b.txt": "three\n"})
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("read_file", {"paths": ["a.txt", "b.txt"]}),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        first = self.pinned_ledger(endpoint.requests[1])
+        self.assertIsNotNone(first)
+        self.assertIn("a.txt (full), b.txt (full)", first["content"])
+
+    def test_read_file_paths_shares_one_output_budget(self):
+        # Sections share the 64 KiB window in call order: the first big
+        # file truncates on whole lines, and a later file that no longer
+        # fits reports 0 rows with the budget-exhausted clause — and
+        # stays out of the ledger, so a later single-path read can still
+        # reach it.
+        workspace = self.make_workspace(
+            {"big.txt": "x\n" * 70000, "tail.txt": "a\nb\nc\n"}
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("read_file", {"paths": ["big.txt", "tail.txt"]}),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint)
+        content = replies[0]["content"]
+        status = content.split("\n", 1)[0]
+        self.assertTrue(status.startswith("[files read: big.txt, lines 1-"), status)
+        self.assertIn(
+            " of 70000; tail.txt, 0 of 3 lines: output budget exhausted]", status
+        )
+        self.assertIn(
+            "[file read: tail.txt, 0 of 3 lines: output budget exhausted]", content
+        )
+        self.assertNotIn("1\ta", content)
+        self.assertIn("1\tx", result.stdout)
+        first = self.pinned_ledger(endpoint.requests[1])
+        self.assertIn("big.txt (full)", first["content"])
+        self.assertNotIn("tail.txt", first["content"])
+
+    def test_read_file_paths_reports_missing_file_while_readables_return(self):
+        # An unreadable member becomes a per-file Error section and the
+        # readable files still return, the same partial-apply shape
+        # search_replace honours hunk by hunk.
+        workspace = self.make_workspace({"present.txt": "here\n"})
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("read_file", {"paths": ["absent.txt", "present.txt"]}),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        self.assertIn("[AI reads files]: absent.txt, present.txt", result.stdout)
+        replies = self.tool_replies(endpoint)
+        content = replies[0]["content"]
+        self.assertIn("Error: cannot read absent.txt: ", content)
+        self.assertIn(
+            "[files read: absent.txt, unreadable; present.txt, 1 line]", content
+        )
+        self.assertIn("[file read: present.txt, 1 line]", content)
+        self.assertIn("1\there", content)
+        # The unreadable member never pins; the delivered one does.
+        first = self.pinned_ledger(endpoint.requests[1])
+        self.assertNotIn("absent.txt", first["content"])
+        self.assertIn("present.txt (full)", first["content"])
+
+    def test_read_file_paths_refuses_escaping_member_for_whole_call(self):
+        # One escaping path refuses the whole call with the single-path
+        # refusal shape naming it: a survey never half-executes across
+        # a boundary the model tried to cross.
+        workspace = self.make_workspace({"inside.txt": "data\n"})
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response(
+                    "read_file", {"paths": ["inside.txt", "../../etc/passwd"]}
+                ),
+                text_response("done"),
+            ],
+            "diagnose\n\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        replies = self.tool_replies(endpoint)
+        self.assertIn("resolves outside the workspace scope", replies[0]["content"])
+        self.assertIn("../../etc/passwd", replies[0]["content"])
+        self.assertNotIn("1\tdata", replies[0]["content"])
+        self.assertIsNone(self.pinned_ledger(endpoint.requests[1]))
+
+    def test_read_file_paths_rejects_malformed_shapes(self):
+        # The array form is narrow on purpose: both fields set, an empty
+        # or single-entry array, more than eight entries, a non-string
+        # entry, a non-array paths, or a window argument all land as the
+        # visible malformed-arguments reply, the same shape every other
+        # tool's bad arguments take.
+        workspace = self.make_workspace({"a.txt": "one\n", "b.txt": "two\n"})
+        shapes = [
+            {"path": "a.txt", "paths": ["a.txt", "b.txt"]},
+            {"paths": []},
+            {"paths": ["a.txt"]},
+            {"paths": ["a.txt"] * 9},
+            {"paths": ["a.txt", 7]},
+            {"paths": "a.txt"},
+            {"paths": ["a.txt", "b.txt"], "offset": 1},
+            {"paths": ["a.txt", "b.txt"], "limit": 5},
+        ]
+        for arguments in shapes:
+            with self.subTest(arguments=arguments):
+                result, endpoint = self.run_agent(
+                    [named_tool_response("read_file", arguments), text_response("done")],
+                    "diagnose\n\n\n/exit\n\n",
+                    workspace=workspace,
+                )
+                self.assertIn("Error: malformed or missing tool arguments.", result.stdout)
+                replies = self.tool_replies(endpoint)
+                self.assertIn(
+                    "Error: malformed or missing tool arguments.", replies[0]["content"]
+                )
+                self.assertNotIn("1\tone", replies[0]["content"])
+
     def test_file_tools_reach_the_tmp_root(self):
         # /tmp is a read-write built-in root, so reads and writes by
         # name both land — the prompt's scratch bullet made honest.

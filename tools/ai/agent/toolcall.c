@@ -58,6 +58,20 @@ toolcall_append_output (const ToolCall *call, const char *prefix, const char *ou
   return tool_message_sink (json, buffer.length);
 }
 
+/* Close the argument text: escape the assembled inner JSON into the
+   enclosing message string. Shared by every form's tail — the callers
+   check < 0, so an overflow here must surface as -1, never a bare 1
+   from the || chain that flows on as success. */
+static int
+append_wrapped_arguments (Buffer *buffer, const char *arguments, size_t length)
+{
+  if (buffer_append_string (buffer, "\"") < 0
+      || append_json_string_body (buffer, arguments, length) < 0
+      || buffer_append_string (buffer, "\"") < 0)
+    return -1;
+  return 0;
+}
+
 int
 toolcall_append_call_arguments (Buffer *buffer, const ToolCall *call)
 {
@@ -81,6 +95,27 @@ toolcall_append_call_arguments (Buffer *buffer, const ToolCall *call)
     }
   else
     {
+      if (call->kind == TOOL_READ_FILE && call->path_count > 0)
+        {
+          /* The array form re-encodes as the paths array the model sent;
+             offset and limit never ride it, exactly as parsed. */
+          size_t index;
+
+          if (buffer_append_string (&inner, "{\"paths\":[") < 0)
+            return -1;
+          for (index = 0; index < (size_t)call->path_count; index++)
+            {
+              if (index != 0 && buffer_append_string (&inner, ",") < 0)
+                return -1;
+              if (buffer_append_string (&inner, "\"") < 0
+                  || append_json_string_body (&inner, call->paths[index], strlen (call->paths[index])) < 0
+                  || buffer_append_string (&inner, "\"") < 0)
+                return -1;
+            }
+          if (buffer_append_string (&inner, "]}") < 0)
+            return -1;
+          return append_wrapped_arguments (buffer, arguments, inner.length);
+        }
       if (call->kind == TOOL_READ_FILE || call->kind == TOOL_LIST_DIR)
         {
           key = "path";
@@ -177,14 +212,7 @@ toolcall_append_call_arguments (Buffer *buffer, const ToolCall *call)
       if (buffer_append_string (&inner, "}") < 0)
         return -1;
     }
-  /* -1, not the || chain's truth value: the one caller checks < 0, so a
-     bare 1 from an overflow here would flow on as success and leave the
-     assistant message carrying a truncated arguments string. */
-  if (buffer_append_string (buffer, "\"") < 0
-      || append_json_string_body (buffer, arguments, inner.length) < 0
-      || buffer_append_string (buffer, "\"") < 0)
-    return -1;
-  return 0;
+  return append_wrapped_arguments (buffer, arguments, inner.length);
 }
 
 /* The tool's wire name picks its kind; a name no built-in claims but a
@@ -293,8 +321,14 @@ static int
 parse_path_arguments (ToolCall *call, cJSON *argument_object)
 {
   const cJSON *path = cJSON_GetObjectItemCaseSensitive (argument_object, "path");
+  const cJSON *paths = cJSON_GetObjectItemCaseSensitive (argument_object, "paths");
 
-  if (copy_json_string (path, call->path, sizeof (call->path)) < 0)
+  /* A missing or non-string path is fatal only for the single-path
+     form: read_file may instead carry a paths array, so the array's
+     presence defers the rejection to the shape validation below, and
+     copy_json_string leaves call->path empty when it fails. */
+  if (copy_json_string (path, call->path, sizeof (call->path)) < 0
+      && (call->kind != TOOL_READ_FILE || !cJSON_IsArray (paths)))
     {
       cJSON_Delete (argument_object);
       return -1;
@@ -306,6 +340,41 @@ parse_path_arguments (ToolCall *call, cJSON *argument_object)
       const cJSON *offset = cJSON_GetObjectItemCaseSensitive (argument_object, "offset");
       const cJSON *limit = cJSON_GetObjectItemCaseSensitive (argument_object, "limit");
 
+      if (paths != NULL)
+        {
+          /* The array form: two to eight whole-file reads in one call,
+             exclusive with path and with offset/limit — the form reads
+             whole files, so a window on a member makes no sense. Every
+             shape violation lands as the visible malformed-arguments
+             reply the generic valid=0 path already produces. */
+          const cJSON *entry;
+          size_t count = 0;
+
+          if (call->path[0] != 0 || !cJSON_IsArray (paths)
+              || cJSON_IsNumber (offset) || cJSON_IsNumber (limit))
+            {
+              cJSON_Delete (argument_object);
+              call->valid = 0;
+              call->path_count = 0;
+              return 0;
+            }
+          cJSON_ArrayForEach (entry, paths)
+            {
+              if (count == MAX_READ_PATHS
+                  || copy_json_string (entry, call->paths[count], sizeof (call->paths[count])) < 0)
+                {
+                  cJSON_Delete (argument_object);
+                  call->valid = 0;
+                  call->path_count = 0;
+                  return 0;
+                }
+              count++;
+            }
+          cJSON_Delete (argument_object);
+          call->path_count = count < 2 ? 0 : (int)count;
+          call->valid = call->path_count > 0;
+          return 0;
+        }
       if (cJSON_IsNumber (offset))
         call->offset = (long) offset->valuedouble;
       if (call->offset < 1)

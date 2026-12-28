@@ -18,8 +18,10 @@
                                                                                \
   "# Workflow\n"                                                               \
   "- Invoke tools immediately without narrating them first.\n"                 \
-  "- Batch parallel read_file or list_dir calls in 1-2 rounds, then "          \
-  "search_replace as soon as you have context for the first coherent change.\n"\
+  "- Survey context fast: one read_file call takes a paths array (2-8 "        \
+  "files, whole-file sections in one reply), list_dir calls batch in "         \
+  "parallel, then search_replace as soon as you have context for the first "   \
+  "coherent change.\n"                                                         \
   "- When target files are unknown, call grep, find_files, or list_dir on "    \
   "turn one; they run in-process with no approval and no host binaries, so "   \
   "prefer them over rg, fd, grep, and find in the terminal.\n"                 \
@@ -37,11 +39,11 @@
   "- Use read_file (with offset/limit instead of sed -n or head; check the "   \
   "returned line range for truncation), list_dir, grep, and find_files.\n"     \
   "- One read_file reply carries up to 64 KiB — well over a thousand lines "   \
-  "of source — so request the whole target region, or the whole file, in "    \
-  "one call instead of stacking narrow limit windows; the status names the "  \
+  "of source — so request the whole target region, or the whole file, in "     \
+  "one call instead of stacking narrow limit windows; the status names the "   \
   "exact range returned.\n"                                                    \
-  "- Call grep with context (0-16) to pull the lines around each match in "   \
-  "the same reply — one call pins exact SEARCH text without a follow-up "     \
+  "- Call grep with context (0-16) to pull the lines around each match in "    \
+  "the same reply — one call pins exact SEARCH text without a follow-up "      \
   "read_file.\n"                                                               \
   "- Create new files with write_file in one shot; edit existing files "       \
   "only with search_replace (never overwrite an existing file with "           \

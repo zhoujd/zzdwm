@@ -278,6 +278,163 @@ tool_read_file (const char *root, const char *path, long offset, long limit, Too
   return 0;
 }
 
+/* The per-file clause both a multi-path section header and the joined
+   top status print: exactly the shapes the single-path status uses, so
+   a section reads like a single reply about that one file. */
+static void
+read_section_clause (char *buffer, size_t capacity, const char *path, long rows, long total,
+                     long overflow_line)
+{
+  if (total == 0)
+    snprintf (buffer, capacity, "%s, 0 lines", path);
+  else if (rows == total)
+    snprintf (buffer, capacity, "%s, %ld line%s", path, rows, rows == 1 ? "" : "s");
+  else if (rows > 0)
+    snprintf (buffer, capacity, "%s, lines 1-%ld of %ld", path, rows, total);
+  else if (overflow_line > 0)
+    snprintf (buffer, capacity, "%s, 0 of %ld lines: line %ld is longer than the output window", path, total,
+              overflow_line);
+  else
+    /* Rows were skipped with none captured and no single overlong line:
+     the shared budget ended this file's section before its first row. */
+    snprintf (buffer, capacity, "%s, 0 of %ld lines: output budget exhausted", path, total);
+}
+
+int
+tool_read_files (const char *root, const char *const *paths, size_t path_count,
+                 ToolResult *result, unsigned char *delivered)
+{
+  static char output[TOOL_OUTPUT_SIZE + 1];
+  static char section[TOOL_OUTPUT_SIZE + 1];
+  char resolved[PATH_MAX];
+  size_t captured = 0;
+  size_t used = 13;
+  size_t index;
+  int status_truncated = 0;
+
+  result->body = output;
+  result->body_length = 0;
+  result->failed = 0;
+  memset (delivered, 0, path_count);
+  /* Containment is a whole-call gate: one escaping path refuses the
+     call with the single-path refusal shape naming it, so a multi-file
+     read never half-executes across a boundary the model tried to
+     cross. */
+  for (index = 0; index < path_count; index++)
+    if (tool_confine_path (root, paths[index], resolved, sizeof (resolved)) < 0)
+      {
+        tool_confine_refusal (paths[index], root, result->status, sizeof (result->status));
+        result->failed = 1;
+        return 0;
+      }
+  /* The top status joins one clause per file as each section lands. */
+  memcpy (result->status, "[files read: ", used);
+  for (index = 0; index < path_count; index++)
+    {
+      char line[MAX_TOOL_LINE];
+      char clause[PATH_MAX + 160];
+      char header[PATH_MAX + 192];
+      long number = 0;
+      long rows = 0;
+      long overflow_line = 0;
+      int counting = 0;
+      size_t section_captured = 0;
+      /* Room for the section's own header whatever shape it takes, so a
+         captured row never displaces the line that names its range. */
+      size_t reserve = strlen (paths[index]) + 192;
+      size_t budget = sizeof (output) - 1 - captured;
+      size_t bound = budget > reserve ? budget - reserve : 0;
+      FILE *file;
+
+      /* The pre-flight proved containment; resolve again for the open. */
+      tool_confine_path (root, paths[index], resolved, sizeof (resolved));
+      file = fopen (resolved, "rb");
+      if (file != NULL)
+        {
+          while (fgets (line, sizeof (line), file) != NULL)
+            {
+              size_t length = strlen (line);
+              char numbered[MAX_TOOL_LINE + 32];
+              size_t row_used;
+
+              number++;
+              if (counting)
+                continue;
+              while (length > 0 && line[length - 1] == '\n')
+                length--;
+              row_used = (size_t)snprintf (numbered, sizeof (numbered), "%ld\t%.*s\n", number, (int)length, line);
+              if (row_used >= sizeof (numbered))
+                row_used = sizeof (numbered) - 1;
+              if (section_captured + row_used > bound)
+                {
+                  /* A row that could not fit even an empty window is the
+                     single-path overlong line; anything else is the
+                     shared budget ending this section on a whole line. */
+                  if (rows == 0 && row_used > sizeof (output) - 1)
+                    overflow_line = number;
+                  counting = 1;
+                  continue;
+                }
+              memcpy (section + section_captured, numbered, row_used);
+              section_captured += row_used;
+              rows++;
+            }
+          fclose (file);
+          read_section_clause (clause, sizeof (clause), paths[index], rows, number, overflow_line);
+          snprintf (header, sizeof (header), "[file read: %s]\n", clause);
+        }
+      else
+        {
+          /* An unreadable member is a per-file section; the readable
+             files still return, exactly as a partial patch apply
+             reports per hunk. */
+          int length = snprintf (header, sizeof (header), "Error: cannot read %s: %s\n", paths[index],
+                                 strerror (errno));
+          snprintf (clause, sizeof (clause), "%s, unreadable", paths[index]);
+          /* A would-be length past the buffer means the error line was
+             truncated in place — drop it rather than report half an
+             error; the budget check below owns the fits-the-budget
+             decision. */
+          if (length < 0 || (size_t)length >= sizeof (header))
+            header[0] = 0;
+        }
+      {
+        size_t header_length = strlen (header);
+        if (header_length + section_captured <= budget)
+          {
+            memcpy (output + captured, header, header_length);
+            memcpy (output + captured + header_length, section, section_captured);
+            captured += header_length + section_captured;
+          }
+        /* Else even the header no longer fits the shared budget: the
+           section is dropped and the joined status alone carries the
+           file's clause. */
+      }
+      delivered[index] = rows > 0;
+      {
+        int written = snprintf (result->status + used, sizeof (result->status) - used, "%s%s", index ? "; " : "",
+                                clause);
+        if (written < 0 || (size_t)written >= sizeof (result->status) - used)
+          status_truncated = 1;
+        else
+          used += (size_t)written;
+      }
+    }
+  if (!status_truncated)
+    {
+      if (snprintf (result->status + used, sizeof (result->status) - used, "]") < 0)
+        status_truncated = 1;
+    }
+  if (status_truncated)
+    /* The joined clauses overflowed the status line: the count form
+       keeps it bounded, while every section header in the body still
+       names its file's range. */
+    snprintf (result->status, sizeof (result->status), "[files read: %zu paths]", path_count);
+  output[captured] = 0;
+  result->body_length = captured;
+  return 0;
+}
+
 int
 tool_list_dir (const char *root, const char *path, ToolResult *result)
 {

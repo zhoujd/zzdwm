@@ -11,7 +11,16 @@ The file tools work directly on paths instead of shell strings.
 workspace file (the same lines stream to your terminal, so nothing is
 concealed) — one reply carries up to 64 KiB, well over a thousand lines
 of source, so a target region is one call, not a stack of narrow
-windows, and the status names the exact range returned —
+windows, and the status names the exact range returned — and a
+`paths` array of two to eight entries reads several whole files in one
+reply: sections return in call order inside the same 64 KiB budget,
+each headed by its own status naming that file's range, an unreadable
+member becomes a per-file `Error` section while the readable files
+still return, a path outside the granted roots refuses the whole call
+with the refusal naming it, and `offset`/`limit` pair with the
+single-path form only. Only files whose sections returned rows join
+the [read this session] ledger, so a section the budget exhausted
+stays available for a later single-path read —
 `list_dir path` returns sorted entries with type and size, and
 both run without approval. `grep` takes a `context` count (0-16)
 that pulls the lines around each match into the same reply

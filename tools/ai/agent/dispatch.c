@@ -227,6 +227,57 @@ handle_read_file (ToolCall *call, const char *scope_root, char *steer)
   ToolResult tool;
   (void) steer;
 
+  if (call->path_count > 0)
+    {
+      unsigned char delivered[MAX_READ_PATHS];
+      const char *list[MAX_READ_PATHS];
+      char joined[MAX_LINE];
+      size_t used = 0;
+      size_t index;
+
+      for (index = 0; index < (size_t)call->path_count; index++)
+        list[index] = call->paths[index];
+      /* One echo line names the whole survey; long lists truncate with
+         the ellipsis, the same display mercy as any oversized label. */
+      for (index = 0; index < (size_t)call->path_count; index++)
+        {
+          int written = snprintf (joined + used, sizeof (joined) - used, "%s%s", index ? ", " : "",
+                                  list[index]);
+          if (written < 0 || (size_t)written >= sizeof (joined) - used - 4)
+            {
+              snprintf (joined + used, sizeof (joined) - used, "%s…", index ? " " : "");
+              break;
+            }
+          used += (size_t)written;
+        }
+      print_labeled_data ("\n[AI reads files]: ", joined);
+      if (tool_read_files (scope_root, list, (size_t)call->path_count, &tool, delivered) < 0
+          || tool.failed)
+        {
+          print_data_line (tool.status, strlen (tool.status));
+          if (toolcall_append_result (call, tool.status) < 0)
+            return -1;
+          return 0;
+        }
+      /* The human watches the same numbered lines the model receives,
+         written like live command output — control bytes visible as
+         \xNN, so nothing is concealed and file bytes cannot reprogram
+         the terminal. Each section header repeats the single-path
+         status shape, so the panes route it exactly like one file's
+         read. */
+      write_sanitized (tool.body, tool.body_length);
+      /* Only files that returned rows join the pinned ledger, and they
+         join before the reply lands: a compaction triggered while
+         appending the reply cannot then drop the fact that they were
+         read. A section the shared budget exhausted delivers nothing,
+         so it stays unpinned for a later single-path read. */
+      for (index = 0; index < (size_t)call->path_count; index++)
+        if (delivered[index])
+          msg_note_read (call->paths[index], 1, 0, 0);
+      if (append_bounded_output (call, tool.status, tool.body, tool.body_length, 0) < 0)
+        return -1;
+      return 0;
+    }
   print_labeled_data ("\n[AI reads file]: ", call->path);
   if (tool_read_file (scope_root, call->path, call->offset, call->limit, &tool) < 0
       || tool.failed)
