@@ -35,6 +35,7 @@
 #include "transport.h"
 #include "cli.h"
 #include "dispatch.h"
+#include "find.h"
 #include "request.h"
 #include "editor.h"
 #include "lisp.h"
@@ -1012,6 +1013,14 @@ print_startup_banner (void)
       else
         print_formatted ("Sandbox: lexical path filter (landlock unavailable on this kernel)\n");
     }
+  /* Only when the switch moved the searches off the built-in tools,
+     mirroring the extras and --quiet rows: the default banner keeps
+     its height, and the row's absence is itself the answer — the
+     built-in grep and find tools answer. The external pair takes the
+     directory sweeps with the built-in walker as fallback, the same
+     deal the subcommand helps state. */
+  if (search_engine_external ())
+    print_formatted ("Search: host rg and fd (AI_SEARCH_ENGINE=external)\n");
   print_formatted ("Session: %s\n", session_target ()[0] != 0 ? session_target () : "ephemeral (-S <name> saves it)");
   print_formatted (steering_multiline_keys_active ()
                       ? "Multiline: C-J newline, Enter submit. /help shows commands.\n"
