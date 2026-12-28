@@ -2700,10 +2700,10 @@ class AgentTests(AgentHarness):
             "diagnose\n\n/exit\n\n",
             extra_env={"AI_SEARCH_ENGINE": "external"},
         )
-        self.assertIn("Search: host rg and fd (AI_SEARCH_ENGINE=external)\n", result.stdout)
+        self.assertIn("Search: host rg and fd (external)\n", result.stdout)
         home = self.make_settings_home('{\n  "env": {\n    "AI_SEARCH_ENGINE": "external"\n  }\n}\n')
         result, _ = self.run_config_agent(home)
-        self.assertIn("Search: host rg and fd (AI_SEARCH_ENGINE=external)\n", result.stdout)
+        self.assertIn("Search: host rg and fd (external)\n", result.stdout)
 
     def test_settings_file_values_pass_through_validation(self):
         home = self.make_settings_home('{\n  "env": {\n    "AI_TOOL_ROUNDS": "1025"\n  }\n}\n')

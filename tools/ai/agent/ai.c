@@ -1046,7 +1046,7 @@ print_startup_banner (void)
      directory sweeps with the built-in walker as fallback, the same
      deal the subcommand helps state. */
   if (search_engine_external ())
-    print_formatted ("Search: host rg and fd (AI_SEARCH_ENGINE=external)\n");
+    print_formatted ("Search: host rg and fd (external)\n");
   print_formatted ("Session: %s\n", session_target ()[0] != 0 ? session_target () : "ephemeral (-S <name> saves it)");
   print_formatted (steering_multiline_keys_active ()
                       ? "Multiline: C-J newline, Enter submit. /help shows commands.\n"
