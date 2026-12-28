@@ -42,6 +42,20 @@ conversation history stays, only the request header changes — and bare
 `/model` names the current one. Like `-m`, it does not persist: a new run
 starts from `AI_MODEL`/`DEFAULT_MODEL`.
 
+`/status` answers "where does this run stand" at the idle prompt — the
+terminal's and the TUI's alike: the workspace root a `-C` run is scoped
+to, the session name when one is attached, the last commit subject, the
+working tree bounded to one screen, and the live job table. The tree is
+`git status --short` with the last ten entries kept — `… N more` counts
+what scrolled off, and `[status] tree clean` prints when nothing is
+dirty. Every part is a read-only probe and drops out quietly when it
+does not apply — no `-C`, no session name, outside a repository — while
+the job part always reports, even when it reports none. Jobs are read
+straight from the engine rather than through a tool call, so the table
+is live the moment the command runs; [Jobs](jobs.md) documents what
+its lines mean. Nothing joins the conversation, and a one-shot `-e` run
+has no prompt to type it at.
+
 `/btw <question>` asks the model one side question without touching the
 conversation. The text after the space is posted as its own one-off request
 — the model is told no conversation history is attached, so it answers

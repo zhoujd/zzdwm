@@ -12,6 +12,7 @@
 #include <termios.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 
 #include "def.h"
 #include "tool.h"
@@ -1729,11 +1730,128 @@ handle_help_command (void)
                    "/skills         list skills\n"
                    "/skill <name>   load a skill\n"
                    "/memory         list saved memories\n"
+                   "/status        show workspace, tree, last commit, and jobs\n"
                    "/plugins        list Lisp-defined commands and tools\n"
                    "/file <path>    attach a text file to the next prompt\n"
                    "@ <path>        same as /file\n"
                    "! <command>     run shell command\n"
                    "/exit, /quit    exit\n");
+}
+
+#define STATUS_TREE_LINES 10
+
+/* One read-only git probe in the process's working directory: the
+   prompt loop runs after the workspace is entered, so plain git
+   commands already see the right tree. Anything but a clean exit 0 —
+   no repository, no git — reads as failure and the caller drops
+   that part silently, the same verdict rule as the landing line's
+   tree probe. */
+static int
+status_git_probe (const char *command, char *chunk, size_t capacity)
+{
+  FILE *pipe = popen (command, "r");
+  size_t got;
+  int status;
+
+  if (pipe == NULL)
+    return 0;
+  got = fread (chunk, 1, capacity - 1, pipe);
+  status = pclose (pipe);
+  chunk[got] = 0;
+  return WIFEXITED (status) && WEXITSTATUS (status) == 0;
+}
+
+/* The tree part of /status: a clean tree says so; a busy one prints
+   its last entries with the dropped count in front — one screen,
+   not a dump. */
+static void
+status_print_tree (const char *chunk)
+{
+  const char *cursor = chunk;
+  size_t total = 0;
+  size_t skip;
+  size_t index = 0;
+
+  while (*cursor != 0)
+    {
+      total++;
+      cursor += strcspn (cursor, "\n");
+      if (*cursor == '\n')
+        cursor++;
+    }
+  if (total == 0)
+    {
+      print_formatted ("[status] tree clean\n");
+      return;
+    }
+  print_formatted ("[status] tree: %d %s\n", (int) total,
+                   total == 1 ? "entry" : "entries");
+  skip = total > STATUS_TREE_LINES ? total - STATUS_TREE_LINES : 0;
+  if (skip > 0)
+    print_formatted ("… %d more\n", (int) skip);
+  cursor = chunk;
+  while (*cursor != 0)
+    {
+      size_t length = strcspn (cursor, "\n");
+
+      if (index >= skip)
+        print_formatted ("%.*s\n", (int) length, cursor);
+      index++;
+      cursor += length;
+      if (*cursor == '\n')
+        cursor++;
+    }
+}
+
+/* /status is what the idle prompt answers to "where does this run
+   stand": the workspace root and session name it runs under, the
+   last landed commit, the working tree bounded to one screen, and
+   the live job table read straight from the engine rather than
+   through a tool call. The workspace, session, and git lines drop
+   out quietly when they do not apply — without -C, without a
+   session name, outside a repository — while the job part always
+   reports, even when it reports none. */
+static void
+handle_status_command (void)
+{
+  char tree[MAX_LINE];
+  char subject[MAX_LINE];
+  char listing[MAX_JOBS * 720 + 64];
+  const char *workspace = cli_workspace_directory ();
+  const char *session = session_name ();
+
+  if (workspace != NULL && workspace[0] != 0)
+    print_formatted ("[status] workspace: %s\n", workspace);
+  if (session[0] != 0)
+    print_formatted ("[status] session: %s\n", session);
+  if (status_git_probe ("git status --short 2>/dev/null", tree, sizeof (tree)))
+    {
+      if (status_git_probe ("git log -1 --pretty=%s 2>/dev/null", subject,
+                            sizeof (subject)))
+        {
+          subject[strcspn (subject, "\n")] = 0;
+          if (subject[0] != 0)
+            print_formatted ("[status] last commit: %s\n", subject);
+        }
+      status_print_tree (tree);
+    }
+  reap_jobs ();
+  if (jobs_list (listing, sizeof (listing)) == 0)
+    print_formatted ("[status] no jobs\n");
+  else
+    {
+      const char *line = listing;
+
+      while (*line != 0)
+        {
+          size_t length = strcspn (line, "\n");
+
+          print_formatted ("%.*s\n", (int) length, line);
+          line += length;
+          if (*line == '\n')
+            line++;
+        }
+    }
 }
 
 /* /export renders the live store, so it works without a saved
@@ -1878,6 +1996,11 @@ ai_main (int argc, char **argv)
       if (!one_shot && strcmp (prompt, "/memory") == 0)
         {
           handle_memory_command ();
+          continue;
+        }
+      if (!one_shot && strcmp (prompt, "/status") == 0)
+        {
+          handle_status_command ();
           continue;
         }
       if (!one_shot && strncmp (prompt, "/file", 5) == 0)

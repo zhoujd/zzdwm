@@ -69,7 +69,7 @@ static char file_output[TINY_LISP_HOST_RESULT_SIZE];
 static const char *builtin_commands[] = {
   "new",     "compact", "force",  "quiet",  "refresh", "model",
   "skills",  "skill",   "file",   "plugins", "help",   "exit",
-  "quit"
+  "quit",  "status"
 };
 
 /* Host return codes: 0 raises a Lisp error ("host command failed: <name>"),

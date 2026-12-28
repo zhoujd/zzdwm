@@ -183,6 +183,7 @@ test: $(TARGET) test-execpath
 	python3 test/python/test_tui.py
 	python3 test/python/test_memory.py
 	python3 test/python/test_lisp.py
+	python3 test/python/test_status.py
 
 # The resolver's boundary matrix needs a buffer sized to the exact edge
 # of a link target, which /proc/self/exe cannot be aimed at from
