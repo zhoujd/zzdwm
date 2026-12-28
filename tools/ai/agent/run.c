@@ -279,8 +279,14 @@ run_command_capture (const char *command, char *output, size_t capacity, size_t 
     ;
   if (!quiet)
     {
-      steering_end_live_input ();
+      /* End live input only after the line break: the queued-steering
+         notice ending prints must start on its own row, not glue onto a
+         command tail the output left mid-line — command output often
+         ends without a newline, and the glued prefix then defeats the
+         TUI's notice swallow. The request wait path keeps this order for
+         the same reason. */
       print_line_break ();
+      steering_end_live_input ();
       print_formatted ("[live steering inactive]\n");
     }
   close (pipe_fds[0]);

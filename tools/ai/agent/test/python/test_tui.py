@@ -4028,6 +4028,110 @@ class TuiTests(AgentHarness):
         output = self.capture_tui(server)
         self.assertNotIn("[live steering queued", output)
 
+    def test_tui_command_steering_ack_lands_on_its_own_row(self):
+        # A shell command's output often ends without a newline, and the
+        # command wait path ends live input at teardown by printing the
+        # queued-steering acknowledgment. That notice must start on its
+        # own row: the TUI swallows it by line prefix, so an ack glued
+        # onto the unterminated command tail defeats the swallow and the
+        # steering text prints a second time — the live-steering double
+        # echo. The request wait path breaks the line before its ack for
+        # the same reason; the command path must keep the same order.
+        endpoint = Endpoint(
+            [
+                tool_response("printf steer-tail; sleep 4"),
+                text_response("done"),
+            ]
+        )
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        workspace = self.make_workspace({})
+        server = f"ai-tui-cmd-steer-{os.getpid()}"
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = self.child_env()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "30",
+                "AI_COMMAND_TIMEOUT_SECONDS": "15",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-s", server, TUI_EXECUTABLE, "tui", "-C", workspace,
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+        time.sleep(0.3)
+        subprocess.run(
+            ["tmux", "send-keys", "-t", server, "go", "Enter"], check=True, timeout=5
+        )
+        # Allow the command, then wait for its unterminated output tail.
+        deadline = time.monotonic() + 10
+        output = ""
+        while time.monotonic() < deadline:
+            output = self.capture_tui(server)
+            if "Command decision: a allow" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("Command decision: a allow", output, f"decision prompt missing:\n{output}")
+        subprocess.run(
+            ["tmux", "send-keys", "-t", server, "a", "Enter"], check=True, timeout=5
+        )
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            output = self.capture_tui(server)
+            if "steer-tail" in output:
+                break
+            time.sleep(0.2)
+        self.assertIn("steer-tail", output, f"command output missing:\n{output}")
+        # The command sleeps well past this submission, so the direction
+        # lands inside the command's live-steering window.
+        time.sleep(0.5)
+        subprocess.run(
+            ["tmux", "send-keys", "-t", server,
+             "you can take over and continue on the TODO brief", "Enter"],
+            check=True,
+            timeout=5,
+        )
+        # The command ends, the acknowledgment prints, and the post-command
+        # steering prompt follows it; capture the full scrollback so a
+        # glued row cannot hide below the visible window.
+        deadline = time.monotonic() + 15
+        full = ""
+        while time.monotonic() < deadline:
+            full = subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server, "-S", "-"],
+                check=True, capture_output=True, text=True, timeout=5,
+            ).stdout
+            if "Next request: s steer" in full:
+                break
+            time.sleep(0.2)
+        self.assertIn(
+            "Next request: s steer", full, f"post-command prompt missing:\n{full}"
+        )
+        time.sleep(0.5)
+        full = subprocess.run(
+            ["tmux", "capture-pane", "-p", "-t", server, "-S", "-"],
+            check=True, capture_output=True, text=True, timeout=5,
+        ).stdout
+        steering = "you can take over and continue on the TODO brief"
+        self.assertEqual(
+            full.count(steering),
+            1,
+            f"steering text printed {full.count(steering)} time(s) — the queue "
+            f"acknowledgment escaped the TUI swallow:\n{full}",
+        )
+        self.assertNotIn(
+            "steer-tail[live steering", full, f"ack glued onto the command tail:\n{full}"
+        )
+
 
 if __name__ == "__main__":
     unittest.main(testRunner=ProgressTestRunner)
