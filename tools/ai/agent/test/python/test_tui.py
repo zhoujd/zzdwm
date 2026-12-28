@@ -3570,7 +3570,7 @@ class TuiTests(AgentHarness):
         # on its own so "longest 0s" does not sit frozen while a job runs.
         if shutil.which("tmux") is None:
             self.skipTest("tmux is required for the TUI jobs border")
-        endpoint = Endpoint([tool_response("sleep 6", name="start_job"), text_response("done")])
+        endpoint = Endpoint([named_tool_response("job", {"action": "start", "command": "sleep 6"}), text_response("done")])
         self.addCleanup(endpoint.thread.join, timeout=2)
         self.addCleanup(endpoint.close)
         server = f"ai-tui-jobs-{os.getpid()}"

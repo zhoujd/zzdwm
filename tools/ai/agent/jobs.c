@@ -45,7 +45,7 @@ job_state_name (const Job *job)
    so a poll without an id still shows progress: a supervised suite run
    polled the listing form only and, with output invisible there, read
    a healthy sleep-heavy suite as deadlocked and killed it. Bytes
-   outside printable ASCII become spaces in this summary; job_status
+   outside printable ASCII become spaces in this summary; job status
    with the id shows the exact tail. Fills `text` with one indented
    line per captured log line, each newline-terminated, and returns the
    filled length; 0 means nothing recent to show. */

@@ -65,14 +65,23 @@ typedef enum
   TOOL_FIND_FILES,
   TOOL_SEARCH_REPLACE,
   TOOL_WRITE_FILE,
-  TOOL_START_JOB,
-  TOOL_JOB_STATUS,
-  TOOL_STOP_JOB,
+  TOOL_JOB,
   TOOL_TASK,
   TOOL_LISP,
   TOOL_MEMORY,
   TOOL_ASK_USER,
 } ToolKind;
+
+/* The job tool's action parameter: which lifecycle step the call wants.
+   NONE is the memset default for a call whose action never parsed. */
+typedef enum
+{
+  JOB_ACTION_NONE,
+  JOB_ACTION_START,
+  JOB_ACTION_STATUS,
+  JOB_ACTION_STOP,
+  JOB_ACTION_LIST,
+} JobAction;
 
 typedef struct
 {
@@ -94,6 +103,8 @@ typedef struct
   long offset;
   long limit;
   int job_id;
+  /* The job tool's parsed action; command and job_id carry the rest. */
+  JobAction job_action;
   int case_fold;
   /* grep context rows: 0 none; the engine clamps the top itself. */
   int context;

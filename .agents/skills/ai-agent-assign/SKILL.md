@@ -128,7 +128,7 @@ Conventions:
   with pinned reads at the head — metrics are per active window.
 - Do not intervene on recoverable stumbles. Observed self-corrections:
   stopping a silent suite job and re-running it timeout-wrapped,
-  switching from `job_status` polling (one model round per poll) to
+  switching from `job` status polling (one model round per poll) to
   sleep and ps-liveness waits, diagnosing failed SEARCH hunks with od.
   Intervene only for real damage: a git commit (reset it), build.sh, or
   scope escape. One pacing exception: zero patches by round ~30 with a

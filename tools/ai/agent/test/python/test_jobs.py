@@ -34,9 +34,9 @@ class JobTests(AgentHarness):
     def test_start_job_status_and_stop_round_trip(self):
         result, endpoint = self.run_agent(
             [
-                named_tool_response("start_job", {"command": "echo job-output; sleep 30"}),
-                named_tool_response("job_status", {"id": 1}),
-                named_tool_response("stop_job", {"id": 1}),
+                named_tool_response("job", {"action": "start", "command": "echo job-output; sleep 30"}),
+                named_tool_response("job", {"action": "status", "id": 1}),
+                named_tool_response("job", {"action": "stop", "id": 1}),
                 text_response("done"),
             ],
             "watch the suite\n\n/exit\n\n",
@@ -60,9 +60,9 @@ class JobTests(AgentHarness):
     def test_job_log_tail_drops_older_bytes(self):
         result, endpoint = self.run_agent(
             [
-                named_tool_response("start_job", {"command": "seq 1 50000; sleep 30"}),
-                named_tool_response("job_status", {"id": 1}),
-                named_tool_response("stop_job", {"id": 1}),
+                named_tool_response("job", {"action": "start", "command": "seq 1 50000; sleep 30"}),
+                named_tool_response("job", {"action": "status", "id": 1}),
+                named_tool_response("job", {"action": "stop", "id": 1}),
                 text_response("done"),
             ],
             "watch\n\n/exit\n\n",
@@ -81,9 +81,9 @@ class JobTests(AgentHarness):
         # failure mode that once read a healthy suite as deadlocked.
         result, endpoint = self.run_agent(
             [
-                named_tool_response("start_job", {"command": "printf 'alpha\\nbeta\\n'; sleep 30"}),
-                named_tool_response("job_status", {}),
-                named_tool_response("stop_job", {"id": 1}),
+                named_tool_response("job", {"action": "start", "command": "printf 'alpha\\nbeta\\n'; sleep 30"}),
+                named_tool_response("job", {"action": "status"}),
+                named_tool_response("job", {"action": "stop", "id": 1}),
                 text_response("done"),
             ],
             "watch\n\n/exit\n\n",
@@ -100,7 +100,7 @@ class JobTests(AgentHarness):
     def test_start_job_requires_approval(self):
         result, endpoint = self.run_agent(
             [
-                named_tool_response("start_job", {"command": "sleep 30"}),
+                named_tool_response("job", {"action": "start", "command": "sleep 30"}),
                 text_response("done"),
             ],
             "go\n\nn\n/exit\n\n",
@@ -113,8 +113,8 @@ class JobTests(AgentHarness):
     def test_stop_job_escalates_to_sigkill(self):
         result, endpoint = self.run_agent(
             [
-                named_tool_response("start_job", {"command": "trap '' TERM; while :; do sleep 1; done"}),
-                named_tool_response("stop_job", {"id": 1}),
+                named_tool_response("job", {"action": "start", "command": "trap '' TERM; while :; do sleep 1; done"}),
+                named_tool_response("job", {"action": "stop", "id": 1}),
                 text_response("done"),
             ],
             "go\n\n/exit\n\n",
@@ -129,8 +129,8 @@ class JobTests(AgentHarness):
         # returns EOF at once, and the agent's own input is never stolen.
         result, endpoint = self.run_agent(
             [
-                named_tool_response("start_job", {"command": 'read -r v; echo "read:[$v]"'}),
-                named_tool_response("job_status", {"id": 1}),
+                named_tool_response("job", {"action": "start", "command": 'read -r v; echo "read:[$v]"'}),
+                named_tool_response("job", {"action": "status", "id": 1}),
                 text_response("done"),
             ],
             "go\n\n/exit\n\n",
@@ -142,13 +142,40 @@ class JobTests(AgentHarness):
         self.assertIn("exit status 0", status_reply)
         self.assertIn("[bye]", result.stdout)
 
+    def test_job_start_is_exempt_from_command_timeout(self):
+        # The command timeout bounds foreground commands only: a started
+        # job outlives it, and the later status poll sees the job finish.
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("job", {"action": "start", "command": "sleep 2; echo slept-well"}),
+                named_tool_response("job", {"action": "status", "id": 1}),
+                text_response("done"),
+            ],
+            "go\n\n/exit\n\n",
+            full_access=True,
+            command_timeout="1",
+            # The delayed reply rides the same request the status poll
+            # waits on, so the API timeout must outlive the delay: at
+            # the default 2s the request would time out and retry its
+            # way past the job's own 2s sleep.
+            api_timeout="10",
+            delay=3,
+            timeout=30,
+        )
+        replies = self.tool_replies(endpoint, 2)
+        self.assertIn("[job 1 started]", replies[0]["content"])
+        self.assertIn("exempt from the command timeout", replies[0]["content"])
+        self.assertNotIn("command timed out", replies[0]["content"])
+        self.assertIn("slept-well", replies[1]["content"])
+        self.assertIn("exit status 0", replies[1]["content"])
+
     def test_job_status_reports_job_control_stop_as_paused(self):
         # A job that stops itself with SIGSTOP surfaces as paused, and
         # agent exit still cleans it up.
         result, endpoint = self.run_agent(
             [
-                named_tool_response("start_job", {"command": "kill -STOP $$; sleep 30"}),
-                named_tool_response("job_status", {"id": 1}),
+                named_tool_response("job", {"action": "start", "command": "kill -STOP $$; sleep 30"}),
+                named_tool_response("job", {"action": "status", "id": 1}),
                 text_response("done"),
             ],
             "go\n\n/exit\n\n",
@@ -161,12 +188,12 @@ class JobTests(AgentHarness):
         self.assertIn("[1 job stopped]", result.stdout)
 
     def test_stop_job_resumes_then_terminates_paused_job(self):
-        # stop_job SIGCONTs a job-control-stopped child before SIGTERM so
+        # job stop SIGCONTs a job-control-stopped child before SIGTERM so
         # it dies with 143 instead of lingering for the SIGKILL.
         result, endpoint = self.run_agent(
             [
-                named_tool_response("start_job", {"command": "kill -STOP $$; sleep 30"}),
-                named_tool_response("stop_job", {"id": 1}),
+                named_tool_response("job", {"action": "start", "command": "kill -STOP $$; sleep 30"}),
+                named_tool_response("job", {"action": "stop", "id": 1}),
                 text_response("done"),
             ],
             "go\n\n/exit\n\n",
@@ -179,7 +206,7 @@ class JobTests(AgentHarness):
     def test_agent_exit_stops_running_jobs(self):
         result, endpoint = self.run_agent(
             [
-                named_tool_response("start_job", {"command": "sleep 30"}),
+                named_tool_response("job", {"action": "start", "command": "sleep 30"}),
                 text_response("done"),
             ],
             "go\n\n/exit\n\n",
@@ -191,7 +218,7 @@ class JobTests(AgentHarness):
     def test_job_status_without_jobs(self):
         result, endpoint = self.run_agent(
             [
-                named_tool_response("job_status", {}),
+                named_tool_response("job", {"action": "status"}),
                 text_response("done"),
             ],
             "go\n\n/exit\n\n",
@@ -203,13 +230,65 @@ class JobTests(AgentHarness):
     def test_job_status_unknown_id(self):
         result, endpoint = self.run_agent(
             [
-                named_tool_response("job_status", {"id": 9}),
+                named_tool_response("job", {"action": "status", "id": 9}),
                 text_response("done"),
             ],
             "go\n\n/exit\n\n",
             full_access=True,
         )
         self.assertIn("no job with id 9", self.tool_replies(endpoint, 1)[0]["content"])
+
+    def test_job_list_action_reports_no_jobs(self):
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("job", {"action": "list"}),
+                text_response("done"),
+            ],
+            "go\n\n/exit\n\n",
+            full_access=True,
+        )
+        self.assertIn("no jobs", result.stdout)
+        self.assertIn("No jobs have been started.", self.tool_replies(endpoint, 1)[0]["content"])
+        self.assertIn("[bye]", result.stdout)
+
+    def test_job_unknown_action_is_malformed(self):
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("job", {"action": "bogus"}),
+                text_response("done"),
+            ],
+            "go\n\n/exit\n\n",
+            full_access=True,
+        )
+        self.assertIn("malformed or missing tool arguments", result.stdout)
+        self.assertIn("malformed or missing tool arguments", self.tool_replies(endpoint, 1)[0]["content"])
+        self.assertIn("[bye]", result.stdout)
+
+    def test_job_start_without_command_is_malformed(self):
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("job", {"action": "start"}),
+                text_response("done"),
+            ],
+            "go\n\n/exit\n\n",
+            full_access=True,
+        )
+        self.assertIn("malformed or missing tool arguments", result.stdout)
+        self.assertIn("malformed or missing tool arguments", self.tool_replies(endpoint, 1)[0]["content"])
+        self.assertIn("[bye]", result.stdout)
+
+    def test_job_stop_without_id_is_malformed(self):
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("job", {"action": "stop"}),
+                text_response("done"),
+            ],
+            "go\n\n/exit\n\n",
+            full_access=True,
+        )
+        self.assertIn("malformed or missing tool arguments", result.stdout)
+        self.assertIn("malformed or missing tool arguments", self.tool_replies(endpoint, 1)[0]["content"])
+        self.assertIn("[bye]", result.stdout)
 
     @unittest.skipUnless(landlock_supported(), "kernel predates Landlock")
     def test_start_job_landlock_confines_home_write(self):
@@ -223,9 +302,9 @@ class JobTests(AgentHarness):
         workspace = self.make_workspace({"keep": "x"})
         result, endpoint = self.run_agent(
             [
-                named_tool_response("start_job", {"command": "echo probe > $HOME/ai-landlock-probe; sleep 30"}),
-                named_tool_response("job_status", {"id": 1}),
-                named_tool_response("stop_job", {"id": 1}),
+                named_tool_response("job", {"action": "start", "command": "echo probe > $HOME/ai-landlock-probe; sleep 30"}),
+                named_tool_response("job", {"action": "status", "id": 1}),
+                named_tool_response("job", {"action": "stop", "id": 1}),
                 text_response("done"),
             ],
             "go\n\na\n\na\n\n/exit\n\n",
@@ -249,9 +328,9 @@ class JobTests(AgentHarness):
         # test environment passes no USER, so the uid names the directory.
         result, endpoint = self.run_agent(
             [
-                named_tool_response("start_job", {"command": "echo tmp-job-output; sleep 30"}),
-                named_tool_response("job_status", {"id": 1}),
-                named_tool_response("stop_job", {"id": 1}),
+                named_tool_response("job", {"action": "start", "command": "echo tmp-job-output; sleep 30"}),
+                named_tool_response("job", {"action": "status", "id": 1}),
+                named_tool_response("job", {"action": "stop", "id": 1}),
                 text_response("done"),
             ],
             "watch\n\n/exit\n\n",
@@ -272,9 +351,9 @@ class JobTests(AgentHarness):
         self.addCleanup(shutil.rmtree, home, ignore_errors=True)
         result, endpoint = self.run_agent(
             [
-                named_tool_response("start_job", {"command": "echo home-job-output; sleep 30"}),
-                named_tool_response("job_status", {"id": 1}),
-                named_tool_response("stop_job", {"id": 1}),
+                named_tool_response("job", {"action": "start", "command": "echo home-job-output; sleep 30"}),
+                named_tool_response("job", {"action": "status", "id": 1}),
+                named_tool_response("job", {"action": "stop", "id": 1}),
                 text_response("done"),
             ],
             "watch\n\n/exit\n\n",
@@ -295,9 +374,9 @@ class JobTests(AgentHarness):
         # everything else.
         result, endpoint = self.run_agent(
             [
-                named_tool_response("start_job", {"command": "echo nohome-job-output; sleep 30"}),
-                named_tool_response("job_status", {"id": 1}),
-                named_tool_response("stop_job", {"id": 1}),
+                named_tool_response("job", {"action": "start", "command": "echo nohome-job-output; sleep 30"}),
+                named_tool_response("job", {"action": "status", "id": 1}),
+                named_tool_response("job", {"action": "stop", "id": 1}),
                 text_response("done"),
             ],
             "watch\n\n/exit\n\n",
@@ -336,15 +415,16 @@ class JobTests(AgentHarness):
         endpoint = Endpoint(
             [
                 named_tool_response(
-                    "start_job",
+                    "job",
                     {
+                        "action": "start",
                         "command": (
                             "if head -c 1 /dev/tty >/dev/null 2>&1; "
                             "then echo attached-tty; else echo detached-no-tty; fi"
                         )
                     },
                 ),
-                named_tool_response("job_status", {"id": 1}),
+                named_tool_response("job", {"action": "status", "id": 1}),
                 text_response("all finished"),
             ],
             delay=0.5,
@@ -556,8 +636,7 @@ class JobTests(AgentHarness):
         )
         tool_names = {tool["function"]["name"] for tool in endpoint.requests[0]["tools"]}
         self.assertNotIn("run_terminal_command", tool_names)
-        self.assertNotIn("start_job", tool_names)
-        self.assertNotIn("stop_job", tool_names)
+        self.assertNotIn("job", tool_names)
         self.assertIn("read_file", tool_names)
         self.assertIn("search_replace", tool_names)
         self.assertIn("task_state", tool_names)
@@ -570,7 +649,7 @@ class JobTests(AgentHarness):
         # guard as the terminal tool, full access included.
         result, endpoint = self.run_agent(
             [
-                named_tool_response("start_job", {"command": "git push origin master"}),
+                named_tool_response("job", {"action": "start", "command": "git push origin master"}),
                 text_response("done"),
             ],
             exec_prompt="ship it",
@@ -589,8 +668,8 @@ class JobTests(AgentHarness):
         result, endpoint = self.run_agent(
             [
                 named_tool_response(
-                    "start_job",
-                    {"command": 'git commit -m "ship it\n\nGenerated with Claude Code"'},
+                    "job",
+                    {"action": "start", "command": 'git commit -m "ship it\n\nGenerated with Claude Code"'},
                 ),
                 text_response("done"),
             ],
@@ -613,7 +692,7 @@ class JobTests(AgentHarness):
         # spawns.
         result, endpoint = self.run_agent(
             [
-                named_tool_response("start_job", {"command": "git merge origin/master"}),
+                named_tool_response("job", {"action": "start", "command": "git merge origin/master"}),
                 text_response("done"),
             ],
             exec_prompt="merge it",

@@ -67,7 +67,7 @@ static int wrapup_rounds = DEFAULT_WRAPUP_ROUNDS;
 static char thinking_effort[8];
 static int streaming_enabled = 1;
 static int landlock_enabled = 1;
-/* --no-shell analyst mode: no terminal or job tools, file tools and
+/* --no-shell analyst mode: no terminal or job tool, file tools and
    task_state only. Also forced onto TUI-mode subagents, whose approvals
    cannot be routed anywhere safe. */
 /* Set in a delegated subagent (AI_SUBAGENT=1 in the environment): the

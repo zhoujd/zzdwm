@@ -100,7 +100,7 @@ dispatch_set_wrapup_window (int mode)
   wrapup_mode = mode;
 }
 
-/* Read the last `capacity` bytes of a job log for job_status; bytes
+/* Read the last `capacity` bytes of a job log for job status; bytes
    before that are counted as dropped so the model knows the tail rule. */
 static size_t
 read_log_tail (const char *path, char *buffer, size_t capacity, size_t *dropped)
@@ -595,7 +595,7 @@ handle_start_job (ToolCall *call, const char *scope_root, char *steer)
     return -1;
   if (run_validate_workspace_command (call->command) < 0)
     return append_scope_blocked_result (call, scope_root);
-  /* The same staged summary for a commit a start_job would run: the
+  /* The same staged summary for a commit a job start would run: the
      job prompts for approval exactly like a terminal command, so it
      gets the same what-would-this-land row above its prompt. */
   if (steer[0] == 0 && !full_access && trusted_prefix_matches (call->command) == NULL
@@ -623,7 +623,7 @@ handle_start_job (ToolCall *call, const char *scope_root, char *steer)
       if (spawned < 0)
         {
           snprintf (result, sizeof (result), "%s", spawned == -2
-                      ? "Error: too many jobs are running; stop one with stop_job before starting another."
+                      ? "Error: too many jobs are running; stop one with job stop before starting another."
                       : "Execution error: cannot start the job.");
           if (toolcall_append_result (call, result) < 0)
             return -1;
@@ -636,7 +636,7 @@ handle_start_job (ToolCall *call, const char *scope_root, char *steer)
       run_landing_note (call->command);
       snprintf (result, sizeof (result),
                 "[job %d started] Output appends to the job log; it is exempt from the command timeout. "
-                "Poll with job_status %d and stop it with stop_job %d when done.",
+                "Poll with job status %d and stop it with job stop %d when done.",
                 job_id, job_id, job_id);
       if (toolcall_append_result (call, result) < 0)
         return -1;
@@ -684,7 +684,7 @@ handle_job_status (ToolCall *call, const char *scope_root, char *steer)
 
     if (job == NULL)
       {
-        snprintf (result, sizeof (result), "Error: no job with id %d; job_status without id lists them.",
+        snprintf (result, sizeof (result), "Error: no job with id %d; use job list to see them.",
                   call->job_id);
         print_formatted ("%s\n", result);
         if (toolcall_append_result (call, result) < 0)
@@ -703,7 +703,7 @@ handle_job_status (ToolCall *call, const char *scope_root, char *steer)
       else if (job->state == JOB_PAUSED)
         snprintf (result, sizeof (result),
                   "job %d: paused by a job-control signal, %lds elapsed, pid %d. "
-                  "Resume with kill -CONT %d, or stop_job %d ends it. Log tail:",
+                  "Resume with kill -CONT %d, or job stop %d ends it. Log tail:",
                   job->id, elapsed, job->pid, job->pid, job->id);
       else
         snprintf (result, sizeof (result), "job %d: %s after %lds, exit status %d. Log tail:", job->id, state,
@@ -774,7 +774,7 @@ handle_stop_job (ToolCall *call, const char *scope_root, char *steer)
   job = job_by_id (call->job_id);
   if (job == NULL)
     {
-      snprintf (result, sizeof (result), "Error: no job with id %d; job_status without id lists them.",
+      snprintf (result, sizeof (result), "Error: no job with id %d; use job list to see them.",
                 call->job_id);
       print_formatted ("%s\n", result);
       if (toolcall_append_result (call, result) < 0)
@@ -808,6 +808,33 @@ handle_stop_job (ToolCall *call, const char *scope_root, char *steer)
   if (run_post_execution_steer (steer, MAX_COMMAND) < 0)
     return -1;
   return 0;
+}
+
+/* One job tool, four actions. The parser has already vetted the
+   argument shape, so this only routes: start spawns the command under
+   the same approval rules as a foreground run, status and list are
+   read-only peeks (list is status over every job), and stop walks the
+   termination ladder behind its own approval. */
+static int
+handle_job (ToolCall *call, const char *scope_root, char *steer)
+{
+  switch (call->job_action)
+    {
+    case JOB_ACTION_START:
+      return handle_start_job (call, scope_root, steer);
+    case JOB_ACTION_STATUS:
+      return handle_job_status (call, scope_root, steer);
+    case JOB_ACTION_LIST:
+      /* list is status with no id; drop any id the call carried. */
+      call->job_id = 0;
+      return handle_job_status (call, scope_root, steer);
+    case JOB_ACTION_STOP:
+      return handle_stop_job (call, scope_root, steer);
+    default:
+      break;
+    }
+  print_formatted ("Error: job call without an action; use start, status, stop, or list.\n");
+  return toolcall_append_result (call, "Error: job call without an action; use start, status, stop, or list.");
 }
 
 /* Collect the fanned-out subagents: every settled slot hands its result
@@ -1210,9 +1237,7 @@ static const struct
   {TOOL_FIND_FILES, handle_find_files},
   {TOOL_SEARCH_REPLACE, handle_search_replace},
   {TOOL_WRITE_FILE, handle_write_file},
-  {TOOL_START_JOB, handle_start_job},
-  {TOOL_JOB_STATUS, handle_job_status},
-  {TOOL_STOP_JOB, handle_stop_job},
+  {TOOL_JOB, handle_job},
   {TOOL_TASK, handle_task},
   {TOOL_LISP, handle_lisp_tool},
   {TOOL_MEMORY, handle_memory},
@@ -1227,8 +1252,8 @@ static const struct
    quarter of the budget with zero edits) inverts the pressure: the
    model has collected enough context, so the exploration tools are
    the refused ones until its first edit lands — read_file, the edit
-   tools, and the shell stay live. start_job and task spawn background
-   work either way, so both flavors refuse them. */
+   tools, and the shell stay live. A job's start action and a task
+   spawn background work either way, so both flavors refuse them. */
 static int
 wrapup_refuse_call (ToolCall *call)
 {
@@ -1237,7 +1262,12 @@ wrapup_refuse_call (ToolCall *call)
 
   switch (call->kind)
     {
-    case TOOL_START_JOB:
+    case TOOL_JOB:
+      /* Only start spawns work; status, list, and stop read or end
+         jobs, so they pass in both windows. */
+      if (call->job_action != JOB_ACTION_START)
+        return 0;
+      break;
     case TOOL_TASK:
       break;
     case TOOL_TERMINAL:
@@ -1344,7 +1374,7 @@ dispatch_tool_calls (ToolCall *calls, size_t call_count,
           if (toolcall_append_result (call,
                                       "Error: unsupported tool; use run_terminal_command, read_file, list_dir, "
                                       "grep, find_files, search_replace, write_file, task_state, task, "
-                                      "start_job, job_status, stop_job, ask_user, or a plugin tool.")
+                                      "job, ask_user, or a plugin tool.")
               < 0)
             return -1;
         }

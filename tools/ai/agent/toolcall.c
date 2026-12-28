@@ -237,12 +237,8 @@ classify_tool_call (ToolCall *call)
     call->kind = TOOL_SEARCH_REPLACE;
   else if (strcmp (call->name, "write_file") == 0)
     call->kind = TOOL_WRITE_FILE;
-  else if (strcmp (call->name, "start_job") == 0)
-    call->kind = TOOL_START_JOB;
-  else if (strcmp (call->name, "job_status") == 0)
-    call->kind = TOOL_JOB_STATUS;
-  else if (strcmp (call->name, "stop_job") == 0)
-    call->kind = TOOL_STOP_JOB;
+  else if (strcmp (call->name, "job") == 0)
+    call->kind = TOOL_JOB;
   else if (strcmp (call->name, "task") == 0)
     call->kind = TOOL_TASK;
   else if (strcmp (call->name, "memory") == 0)
@@ -517,14 +513,45 @@ parse_patch_arguments (ToolCall *call, cJSON *argument_object)
 static int
 parse_job_arguments (ToolCall *call, cJSON *argument_object)
 {
+  const cJSON *action = cJSON_GetObjectItemCaseSensitive (argument_object, "action");
   const cJSON *id = cJSON_GetObjectItemCaseSensitive (argument_object, "id");
+  const char *action_name = cJSON_GetStringValue (action);
 
+  call->job_action = JOB_ACTION_NONE;
   call->job_id = 0;
+  call->command[0] = 0;
+  if (action_name == NULL)
+    action_name = "";
+  if (strcmp (action_name, "start") == 0)
+    call->job_action = JOB_ACTION_START;
+  else if (strcmp (action_name, "status") == 0)
+    call->job_action = JOB_ACTION_STATUS;
+  else if (strcmp (action_name, "stop") == 0)
+    call->job_action = JOB_ACTION_STOP;
+  else if (strcmp (action_name, "list") == 0)
+    call->job_action = JOB_ACTION_LIST;
+  if (call->job_action == JOB_ACTION_START)
+    {
+      const cJSON *command = cJSON_GetObjectItemCaseSensitive (argument_object, "command");
+
+      if (copy_json_string (command, call->command, sizeof (call->command)) < 0)
+        {
+          cJSON_Delete (argument_object);
+          return -1;
+        }
+    }
   if (cJSON_IsNumber (id))
     call->job_id = (int)id->valuedouble;
   cJSON_Delete (argument_object);
-  /* job_status without an id lists every job; stop_job needs one. */
-  call->valid = call->kind == TOOL_JOB_STATUS || call->job_id >= 1;
+  /* The action decides what the call must carry: start wants a command,
+     stop an id, and status only uses an id to pick one job - without one
+     it lists them all, like list. A missing or unknown action, a start
+     with no command, or a stop with no id is a malformed-argument error
+     here, not a handler refusal. */
+  call->valid = (call->job_action == JOB_ACTION_START && call->command[0] != 0)
+                || call->job_action == JOB_ACTION_STATUS
+                || (call->job_action == JOB_ACTION_STOP && call->job_id >= 1)
+                || call->job_action == JOB_ACTION_LIST;
   return 0;
 }
 
@@ -672,7 +699,7 @@ toolcall_parse (const cJSON *tool_call, ToolCall *call)
     return parse_write_arguments (call, argument_object);
   if (call->kind == TOOL_SEARCH_REPLACE)
     return parse_patch_arguments (call, argument_object);
-  if (call->kind == TOOL_JOB_STATUS || call->kind == TOOL_STOP_JOB)
+  if (call->kind == TOOL_JOB)
     return parse_job_arguments (call, argument_object);
   if (call->kind == TOOL_TASK)
     return parse_task_arguments (call, argument_object);

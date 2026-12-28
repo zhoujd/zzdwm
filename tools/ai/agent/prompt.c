@@ -71,7 +71,7 @@
   "- Keep head, tail, awk, or sed in terminal only for piping command "        \
   "output or reading external paths like job logs.\n"                          \
   "- Never launch interactive TUIs/editors or conceal/misrepresent output.\n"  \
-  "- Use start_job, job_status, and stop_job for long-running builds, "        \
+  "- Use the job tool (start, status, stop, list) for long-running builds, "   \
   "tests, or daemons.\n"                                                       \
   "- Use task for isolated sub-investigations or parallel workstreams "        \
   "(multiple task calls run concurrently).\n"                                  \

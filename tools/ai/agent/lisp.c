@@ -192,9 +192,7 @@ static const char *builtin_tools[] = {
   "search_replace",
   "task_state",
   "task",
-  "start_job",
-  "job_status",
-  "stop_job"
+  "job"
 };
 
 static int

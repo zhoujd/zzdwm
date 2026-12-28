@@ -1,16 +1,17 @@
 # Background Jobs
 
-Background jobs with `start_job`, `job_status`, and `stop_job`.
+Background jobs through the `job` tool: `start`, `status`, `stop`, and `list`.
 
-Background jobs run the long parts out of band. `start_job` launches a
+Background jobs run the long parts out of band. Action `start` launches a
 command through `/bin/sh -c` with no command timeout and appends its output
 to a log file named after the job's process id: `~/.ai/jobs/<session>-<pid>.log`
 with `-S <session>`, `/tmp/ai-jobs-$USER/<pid>.log` without one; it
 passes the same approval prompt, workspace scoping, and Landlock confinement
-as a regular command. `job_status` with an id reports how long the job has
-run — or its exit status once reaped — with a bounded tail of its log, and
-without an id it summarizes every job this session; it is read-only and needs
-no approval. `stop_job` terminates a job with SIGTERM and escalates to
+as a regular command. Action `status` with an id reports how long the job
+has run — or its exit status once reaped — with a bounded tail of its log,
+and without an id — action `list` is the explicit spelling — it summarizes
+every job this session; both are read-only and need no approval. Action `stop`
+terminates a job with SIGTERM and escalates to
 SIGKILL after a one-second grace period. Exited jobs are reaped between tool
 rounds and before each model request, and leaving the agent stops every live
 job. In the TUI the command pane border shows `jobs: N running (longest Xs)`

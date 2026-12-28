@@ -49,9 +49,9 @@ class StatusTests(AgentHarness):
         result, endpoint = self.run_agent(
             [
                 named_tool_response(
-                    "start_job", {"command": "echo status-job-output; sleep 30"}),
+                    "job", {"action": "start", "command": "echo status-job-output; sleep 30"}),
                 text_response("done"),
-                named_tool_response("stop_job", {"id": 1}),
+                named_tool_response("job", {"action": "stop", "id": 1}),
                 text_response("done"),
             ],
             "watch\n\n/status\n\nhalt\n\n/exit\n\n",

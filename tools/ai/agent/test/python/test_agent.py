@@ -195,8 +195,8 @@ class AgentTests(AgentHarness):
         # case) leaves the cursor mid-line; the next notice must step below
         # it instead of gluing to the tail.
         responses = [
-            named_tool_response("start_job", {"command": "printf abcdef"}),
-            named_tool_response("job_status", {"id": 1}),
+            named_tool_response("job", {"action": "start", "command": "printf abcdef"}),
+            named_tool_response("job", {"action": "status", "id": 1}),
         ]
         responses.extend(tool_response("true") for _ in range(11))
         responses.append(text_response("done"))

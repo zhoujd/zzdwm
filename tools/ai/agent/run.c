@@ -267,7 +267,7 @@ run_command_capture (const char *command, char *output, size_t capacity, size_t 
           print_line_break ();
           print_formatted ("[command timed out after %d seconds]\n", command_timeout);
           /* A command timeout is a recoverable tool result, not a run
-             failure: the model can retry as a job (start_job is exempt
+             failure: the model can retry as a job (its start action is exempt
              from -t), so this must not touch agent_exit_status — a
              one-shot run would otherwise end here without the model
              ever seeing the timeout it is positioned to recover from.

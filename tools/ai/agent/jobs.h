@@ -24,7 +24,7 @@ typedef enum
 {
   JOB_RUNNING,
   /* Stopped by job control (SIGTTIN/SIGTSTP/SIGSTOP) and still live:
-     resumable by SIGCONT — job_status names the pid so the model can
+     resumable by SIGCONT — job status names the pid so the model can
      run kill -CONT itself — and terminable by job_terminate. */
   JOB_PAUSED,
   JOB_EXITED,
@@ -50,15 +50,15 @@ typedef struct
    this module, which may reuse its slot. */
 Job *job_by_id (int id);
 
-/* The state name exactly as the job_status and stop_job messages print
+/* The state name exactly as the job status and stop messages print
    it: "running", "paused", "exited", or "stopped". */
 const char *job_state_name (const Job *job);
 
-/* The job_status listing for a call without an id: one line per job for
+/* The job status listing for a call without an id: one line per job for
    the human through the labeled-data printers, and the same facts folded
    into `listing` for the model. Each running job also carries the last
    few lines of its job log, on screen and in `listing` alike, so a poll
-   without an id still shows progress (job_status with the id remains
+   without an id still shows progress (job status with the id remains
    the exact, fuller tail). `listing` gets the summary text,
    NUL-terminated within `capacity` (which must exceed 0 and is expected
    to size MAX_JOBS entries with their tail blocks). Returns the number

@@ -443,6 +443,7 @@ class AgentHarness(unittest.TestCase):
         extra_env=None,
         url_host="127.0.0.1",
         summarize_response=None,
+        api_timeout="2",
     ):
         endpoint = Endpoint(responses, delay, summarize_response)
         self.addCleanup(endpoint.close)
@@ -455,7 +456,7 @@ class AgentHarness(unittest.TestCase):
             cwd = scratch.name
         settings = {
             "AI_API_URL": f"http://{url_host}:{endpoint.port}/v1",
-            "AI_TIMEOUT_SECONDS": "2",
+            "AI_TIMEOUT_SECONDS": api_timeout,
             "AI_COMMAND_TIMEOUT_SECONDS": command_timeout,
             "PATH": os.environ["PATH"],
             # Sessions live under $HOME/.ai/projects, so every run gets

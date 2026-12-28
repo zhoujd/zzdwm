@@ -259,7 +259,7 @@ msg_drop_oldest (void)
   if (!drop_notice_sent)
     {
       drop_notice_sent = 1;
-      /* The drop can fire right after raw mid-line output, like a job_status
+      /* The drop can fire right after raw mid-line output, like a job status
          log tail; status markers start on their own line. */
       print_line_break ();
       print_formatted ("[context] Dropped the oldest non-system message.\n");

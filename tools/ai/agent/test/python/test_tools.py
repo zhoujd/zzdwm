@@ -803,10 +803,8 @@ class ToolTests(AgentHarness):
                 "write_file",
                 "task_state",
                 "task",
-                "start_job",
-                "job_status",
+                "job",
                 "ask_user",
-                "stop_job",
                 "memory",
             },
         )
@@ -3256,7 +3254,7 @@ class ToolTests(AgentHarness):
         self.assertIn(
             "Error: unsupported tool; use run_terminal_command, read_file, list_dir, "
             "grep, find_files, search_replace, write_file, task_state, task, "
-            "start_job, job_status, stop_job, ask_user, or a plugin tool.",
+            "job, ask_user, or a plugin tool.",
             replies[0]["content"],
         )
 
