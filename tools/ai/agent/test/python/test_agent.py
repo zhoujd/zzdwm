@@ -21,7 +21,7 @@ from harness import (
     register_pty_cleanup, register_reap_cleanup, quiet_tmux_kill_session,
     quiet_tmux_kill_server, tool_response, named_tool_response,
     text_response, sse_response, task_state_response, ProgressTestRunner,
-    Endpoint, SlowResponse
+    Endpoint, SlowResponse, claim_pty_controlling_terminal
 )
 
 
@@ -531,6 +531,49 @@ class AgentTests(AgentHarness):
         messages = endpoint.requests[0]["messages"]
         user = next(m for m in messages if m["role"] == "user")
         self.assertIn("first line\nsecond line", user["content"])
+
+    def test_ctrl_c_at_idle_prompt_keeps_landing_on_its_own_row(self):
+        # The idle prompt is an open typing row the editor leaves the
+        # cursor on, and a real Ctrl-C there exits with the row still
+        # open — the landing report used to glue straight onto
+        # "[You]: ". The pty must be the agent's controlling terminal
+        # so \x03 delivers SIGINT exactly as the user's terminal does.
+        endpoint = Endpoint([])
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        workspace = self.make_workspace({})
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE, "-C", workspace],
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.STDOUT,
+            env={
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "8",
+                "NO_COLOR": "1",
+                "PATH": os.environ["PATH"],
+                "HOME": self.scratch_home(),
+            },
+            preexec_fn=claim_pty_controlling_terminal,
+        )
+        os.close(slave)
+        register_pty_cleanup(self, process, master)
+
+        output = read_until(master, b"[You]: ", 10)
+        # Let the editor's keyboard protocol settle: an interrupt racing
+        # the raw-mode switch can land as a plain key read instead.
+        time.sleep(0.3)
+        os.write(master, b"\x03")
+        process.wait(timeout=10)
+        output += self.drain_pty(master)
+        self.assertIn(b"[landing]", output)
+        self.assertIn(b"[bye]", output)
+        self.assertNotIn(
+            b"[You]: [landing]",
+            output,
+            "the landing report glued onto the idle prompt row",
+        )
 
     def test_tty_backspace_removes_full_runes(self):
         endpoint = Endpoint([text_response("done")])

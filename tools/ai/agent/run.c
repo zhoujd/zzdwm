@@ -1641,6 +1641,12 @@ run_landing_report (void)
   else
     snprintf (push_text, sizeof (push_text), "%d", landing_pushes);
   tree_text = landing_tree < 0 ? "" : (landing_tree ? ", worktree dirty" : ", worktree clean");
+  /* The interactive prompt is an open typing row — the editor draws it
+     without a trailing newline so the answer types on that row — and a
+     Ctrl-C or EOF at the prompt exits with the cursor still sitting on
+     it. The report must start on its own row, not glue onto the
+     abandoned prompt; the break is a no-op when the row already ended. */
+  print_line_break ();
   print_formatted ("[landing] %d commits%s, tag %s, push %s%s\n",
                    landing_commits, subject_text, tag_text, push_text, tree_text);
 }
