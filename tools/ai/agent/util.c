@@ -352,6 +352,7 @@ line_style_class (const char *text)
       || strncmp (text, "[usage]", 7) == 0 || strncmp (text, "[session]", 9) == 0
       || strncmp (text, "[file read", 10) == 0 || strncmp (text, "[treadmill", 10) == 0
       || strncmp (text, "[wrap-up", 8) == 0 || strncmp (text, "[final-round", 12) == 0
+      || strncmp (text, "[stall", 6) == 0
       || strncmp (text, "[dir listing", 12) == 0 || strncmp (text, "[grep: ", 7) == 0
       || strncmp (text, "[find: ", 7) == 0 || strncmp (text, "[patch applied", 14) == 0
       || strncmp (text, "[undo", 5) == 0 || strncmp (text, "[trust", 6) == 0

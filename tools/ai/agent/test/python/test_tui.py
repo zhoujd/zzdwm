@@ -518,6 +518,155 @@ class TuiTests(AgentHarness):
             # C-Q is the one-press exit; F1 needs a pair now.
             subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
 
+    def test_tui_routes_wrapup_notices_to_thoughts_pane(self):
+        # The round-budget ladder's banners are turn-level status: the
+        # stall nudge, the wrap-up window's early entry, and a mutating
+        # tool refused inside it belong in the conversation flow, not
+        # among the tool output the commands pane collects. The ladder
+        # arithmetic with AI_TOOL_ROUNDS=9 and AI_WRAPUP_ROUNDS=2: the
+        # stall nudge at round 1 (an eighth), the early window at round
+        # 2 (a quarter) with request 3 still tool-bearing, so the
+        # write_file call there is refused at the door, and the window's
+        # final request carries no tools and ends in text.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI tool routing")
+        with tempfile.TemporaryDirectory() as workspace:
+            endpoint = Endpoint(
+                [
+                    named_tool_response("list_dir", {"path": "."}),
+                    named_tool_response("list_dir", {"path": "."}),
+                    named_tool_response("write_file", {"path": "late.txt", "content": "too late\n"}),
+                    text_response("wrapped up"),
+                ]
+            )
+            self.addCleanup(endpoint.thread.join, timeout=2)
+            self.addCleanup(endpoint.close)
+            server = f"ai-tui-wrapup-{os.getpid()}"
+            quiet_tmux_kill_server()
+            self.addCleanup(quiet_tmux_kill_server)
+            environment = self.child_env()
+            environment.update(
+                {
+                    "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                    "AI_TIMEOUT_SECONDS": "2",
+                    "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                    "AI_TOOL_ROUNDS": "9",
+                    "AI_WRAPUP_ROUNDS": "2",
+                    "PATH": os.environ["PATH"],
+                }
+            )
+            subprocess.run(
+                [
+                    "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "120", "-y", "30",
+                    "-n", server, TUI_EXECUTABLE, "tui", "-C", workspace,
+                ],
+                env=environment,
+                check=True,
+                timeout=5,
+            )
+            self.addCleanup(quiet_tmux_kill_session, server)
+            time.sleep(0.5)
+            subprocess.run(["tmux", "send-keys", "-t", server, "wrap"], check=True)
+            subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+            deadline = time.monotonic() + 10
+            output = ""
+            while time.monotonic() < deadline:
+                output = subprocess.run(
+                    ["tmux", "capture-pane", "-p", "-t", server, "-S", "-"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                ).stdout
+                if "wrapped up" in output and "wrap-up window entered" in output:
+                    break
+                time.sleep(0.2)
+            thoughts, _, commands = output.partition("AI Command Status")
+            self.assertIn(
+                "[stall nudge sent after 1 rounds]", thoughts,
+                f"stall nudge not in thoughts pane:\n{output}",
+            )
+            self.assertIn(
+                "[wrap-up window entered early at round 2]", thoughts,
+                f"window banner not in thoughts pane:\n{output}",
+            )
+            self.assertIn(
+                "[wrap-up window] write_file refused", thoughts,
+                f"refusal not in thoughts pane:\n{output}",
+            )
+            self.assertIn("wrapped up", thoughts, f"final text not in thoughts pane:\n{output}")
+            self.assertNotIn("wrap-up window", commands, f"ladder notice leaked to command pane:\n{output}")
+            self.assertNotIn("stall nudge", commands, f"nudge leaked to command pane:\n{output}")
+            self.assertIn("[AI lists dir]", commands, f"read-only echo not in command pane:\n{output}")
+            # C-Q is the one-press exit; F1 needs a pair now.
+            subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
+
+    def test_tui_routes_final_round_notice_to_thoughts_pane(self):
+        # The no-window endgame's warning rides the same routing: with
+        # the ladder off (AI_WRAPUP_ROUNDS=0) the last round before the
+        # budget sends the final-round notice, and it reads with the
+        # conversation, not the tool output.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI tool routing")
+        with tempfile.TemporaryDirectory() as workspace:
+            endpoint = Endpoint(
+                [
+                    named_tool_response("list_dir", {"path": "."}),
+                    text_response("done"),
+                ]
+            )
+            self.addCleanup(endpoint.thread.join, timeout=2)
+            self.addCleanup(endpoint.close)
+            server = f"ai-tui-finalround-{os.getpid()}"
+            quiet_tmux_kill_server()
+            self.addCleanup(quiet_tmux_kill_server)
+            environment = self.child_env()
+            environment.update(
+                {
+                    "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                    "AI_TIMEOUT_SECONDS": "2",
+                    "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                    "AI_TOOL_ROUNDS": "2",
+                    "AI_WRAPUP_ROUNDS": "0",
+                    "PATH": os.environ["PATH"],
+                }
+            )
+            subprocess.run(
+                [
+                    "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "120", "-y", "30",
+                    "-n", server, TUI_EXECUTABLE, "tui", "-C", workspace,
+                ],
+                env=environment,
+                check=True,
+                timeout=5,
+            )
+            self.addCleanup(quiet_tmux_kill_session, server)
+            time.sleep(0.5)
+            subprocess.run(["tmux", "send-keys", "-t", server, "wrap"], check=True)
+            subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+            deadline = time.monotonic() + 10
+            output = ""
+            while time.monotonic() < deadline:
+                output = subprocess.run(
+                    ["tmux", "capture-pane", "-p", "-t", server, "-S", "-"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                ).stdout
+                if "done" in output and "[final-round notice sent]" in output:
+                    break
+                time.sleep(0.2)
+            thoughts, _, commands = output.partition("AI Command Status")
+            self.assertIn(
+                "[final-round notice sent]", thoughts,
+                f"final-round notice not in thoughts pane:\n{output}",
+            )
+            self.assertNotIn("[final-round", commands, f"notice leaked to command pane:\n{output}")
+            self.assertIn("[AI lists dir]", commands, f"read-only echo not in command pane:\n{output}")
+            # C-Q is the one-press exit; F1 needs a pair now.
+            subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
+
     def test_tui_add_dir_flag_is_forwarded(self):
         # The TUI re-execs the backend with reconstructed arguments, so a
         # grant typed on the TUI's own command line must ride along: the

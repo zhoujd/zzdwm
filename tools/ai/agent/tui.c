@@ -1332,6 +1332,16 @@ display_agent_line (const char *line)
       output_mode = PANE_COMMANDS;
       routed = 1;
     }
+  else if (strncmp (line, "[wrap-up", 8) == 0 || strncmp (line, "[final-round", 12) == 0
+           || strncmp (line, "[stall", 6) == 0)
+    {
+      /* The round-budget ladder's notices are turn-level status — the
+         window opening, a tool refused inside it, the closing warnings —
+         and read in the thoughts pane's conversation flow, not among
+         the tool output the commands pane collects. */
+      output_mode = PANE_THOUGHTS;
+      routed = 1;
+    }
   else if (strncmp (line, "[You]", 5) == 0 || strncmp (line, "[live steering", 14) == 0
            || strncmp (line, "[a]llow", 7) == 0 || strncmp (line, "[edited command]", 16) == 0
            || strncmp (line, "[steer]", 7) == 0 || strncmp (line, "[s]teer", 7) == 0

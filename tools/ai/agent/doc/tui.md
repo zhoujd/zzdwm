@@ -22,7 +22,11 @@ the gesture and swaps to `F1/C-C again within 2s quits` while a pair is
 pending, and any other key starts the pair over — so a mis-hit `F1` beside
 `F2`/`F3` costs a hint, not the session. While a request or command runs,
 `ESC` interrupts it — the interrupt is reported in the thoughts pane and the
-session continues, unlike the `C-C` quit pair.
+session continues, unlike the `C-C` quit pair. The round-budget ladder's
+notices — the stall nudge, the wrap-up window banners, a tool refused
+inside the window, the final-round warning — land in the thoughts pane
+too, so the turn's closing status stays in the conversation flow instead
+of among the tool output below.
 
 The layout keys: `F2` maximizes the thoughts pane and `F3` the commands
 one; while a pane is maximized, `Tab` swaps the maximization directly to
