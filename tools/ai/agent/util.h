@@ -117,9 +117,9 @@ void print_formatted (const char *format, ...);
    bounded pieces so a stream stays O(n). */
 int write_sanitized (const char *data, size_t length);
 
-/* /quiet state: when set, AI-run command output folds on screen instead
-   of streaming (print_folded_output below). The fold is display-only —
-   the model still receives the full bounded output tail. */
+/* /quiet state: when set, AI-run command and tool output folds on screen
+   instead of streaming (print_folded_output below). The fold is
+   display-only — the model still receives the full bounded output tail. */
 void print_set_quiet (int enabled);
 int print_quiet (void);
 

@@ -221,6 +221,20 @@ typedef int (*ToolHandler) (ToolCall *call, const char *scope_root, char *steer)
 
 static char output[CAPTURE_SIZE + 1];
 
+/* The read-only tools' bodies print like live command output — control
+   bytes visible, nothing concealed — except under /quiet, where the bulk
+   folds on screen the same way command output does: display-only, the
+   model still receives the full body. An empty body prints nothing
+   either way. */
+static void
+print_tool_body (const char *body, size_t length, const char *kind)
+{
+  if (print_quiet () && length > 0)
+    print_folded_output (length, kind);
+  else
+    write_sanitized (body, length);
+}
+
 static int
 handle_read_file (ToolCall *call, const char *scope_root, char *steer)
 {
@@ -265,7 +279,7 @@ handle_read_file (ToolCall *call, const char *scope_root, char *steer)
          the terminal. Each section header repeats the single-path
          status shape, so the panes route it exactly like one file's
          read. */
-      write_sanitized (tool.body, tool.body_length);
+      print_tool_body (tool.body, tool.body_length, "file content");
       /* Only files that returned rows join the pinned ledger, and they
          join before the reply lands: a compaction triggered while
          appending the reply cannot then drop the fact that they were
@@ -291,7 +305,7 @@ handle_read_file (ToolCall *call, const char *scope_root, char *steer)
      written like live command output — control bytes visible as
      \xNN, so nothing is concealed and file bytes cannot reprogram
      the terminal. */
-  write_sanitized (tool.body, tool.body_length);
+  print_tool_body (tool.body, tool.body_length, "file content");
   /* The read succeeded, so it joins the pinned ledger before the reply
      lands: a compaction triggered while appending the reply cannot then
      drop the fact that this file was read. */
@@ -315,7 +329,7 @@ handle_list_dir (ToolCall *call, const char *scope_root, char *steer)
         return -1;
       return 0;
     }
-  write_sanitized (tool.body, tool.body_length);
+  print_tool_body (tool.body, tool.body_length, "directory listing");
   /* Listings join the ledger like reads: a compacted model re-lists
      directories it already listed just as readily as it re-reads files. */
   msg_note_read (call->path, call->offset, call->limit, 1);
@@ -469,7 +483,7 @@ handle_grep (ToolCall *call, const char *scope_root, char *steer)
         return -1;
       return 0;
     }
-  write_sanitized (tool.body, tool.body_length);
+  print_tool_body (tool.body, tool.body_length, "grep matches");
   msg_note_cmd_read (call->path, call->pattern);
   if (append_bounded_output (call, tool.status, tool.body, tool.body_length, 0) < 0)
     return -1;
@@ -492,7 +506,7 @@ handle_find_files (ToolCall *call, const char *scope_root, char *steer)
         return -1;
       return 0;
     }
-  write_sanitized (tool.body, tool.body_length);
+  print_tool_body (tool.body, tool.body_length, "find results");
   msg_note_cmd_read (call->path, call->glob);
   if (append_bounded_output (call, tool.status, tool.body, tool.body_length, 0) < 0)
     return -1;

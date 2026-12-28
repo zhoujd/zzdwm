@@ -1979,10 +1979,12 @@ class TuiTests(AgentHarness):
         output = ""
         while time.monotonic() < deadline:
             output = pane_text()
-            if "Command output folds on screen" in output:
+            if "Command and tool output fold on screen" in output:
                 break
             time.sleep(0.2)
-        self.assertIn("Command output folds on screen", output, f"TUI --quiet banner missing:\n{output}")
+        self.assertIn(
+            "Command and tool output fold on screen", output, f"TUI --quiet banner missing:\n{output}"
+        )
 
     def test_tui_undo_report_lands_in_the_thoughts_pane(self):
         # /undo output belongs with the model-visible notes, not the

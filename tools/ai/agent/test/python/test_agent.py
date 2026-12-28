@@ -64,7 +64,7 @@ class AgentTests(AgentHarness):
             "diagnose\n\na\n\n\n/exit\n\n",
             flags=["--quiet"],
         )
-        self.assertIn("Command output folds on screen (--quiet)", result.stdout)
+        self.assertIn("Command and tool output fold on screen (--quiet)", result.stdout)
         self.assertIn("[command output folded]\n", result.stdout)
         self.assertIn("[output folded: 692 bytes, exit status 0", result.stdout)
         self.assertNotIn("\n7\n8\n9\n", result.stdout)
@@ -91,7 +91,9 @@ class AgentTests(AgentHarness):
             "/quiet\n\n/quiet\n\ndiagnose\n\na\n\n\n/exit\n\n",
         )
         self.assertIn("[quiet mode is now ON", result.stdout)
-        self.assertIn("[quiet mode is now OFF; command output streams in full]", result.stdout)
+        self.assertIn(
+            "[quiet mode is now OFF; command and tool output stream in full]", result.stdout
+        )
         self.assertNotIn("[output folded", result.stdout)
         self.assertIn("\n7\n8\n9\n", result.stdout)
 
@@ -104,6 +106,48 @@ class AgentTests(AgentHarness):
         self.assertIn("[shell command]: seq 1 30", result.stdout)
         self.assertIn("\n7\n8\n9\n", result.stdout)
         self.assertNotIn("[output folded", result.stdout)
+
+    def test_quiet_folds_tool_bodies_on_screen(self):
+        # The built-in tools' bodies fold under /quiet exactly like
+        # command output: the marker lines stay, the screen skips the
+        # bulk, and the model's tool results keep the full content — the
+        # fold is display-only. read_file and grep stand in for the five
+        # body-printing tools; the read-only path needs no approval.
+        big = "".join(f"line-{i}\n" for i in range(1, 201))
+        workspace = self.make_workspace(
+            {
+                "big.txt": big,
+                "note.txt": "alpha needle\nbeta needle\nplain row\n",
+            }
+        )
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("read_file", {"path": "big.txt"}),
+                named_tool_response("grep", {"pattern": "needle"}),
+                text_response("done"),
+            ],
+            "/quiet\n\ndiagnose\n\n/exit\n\n",
+            workspace=workspace,
+        )
+        self.assertIn("[quiet mode is now ON", result.stdout)
+        self.assertIn("[AI reads file]: big.txt", result.stdout)
+        # The fold counts the numbered lines the model receives, so the
+        # byte total is the tab-prefixed form, not the raw file size.
+        numbered = "".join(f"{i}\tline-{i}\n" for i in range(1, 201))
+        self.assertIn(f"[output folded: {len(numbered)} bytes, file content", result.stdout)
+        self.assertNotIn("\nline-150\n", result.stdout, "the fold peeked at the file body")
+        self.assertIn("[AI greps]: needle", result.stdout)
+        self.assertIn(", grep matches", result.stdout)
+        self.assertNotIn("alpha needle", result.stdout, "the fold peeked at the grep body")
+        self.assertEqual(result.stdout.count("[output folded:"), 2)
+        read_round = "".join(
+            message.get("content") or "" for message in endpoint.requests[1]["messages"]
+        )
+        self.assertIn("line-150", read_round, "the fold reached the model's tool result")
+        grep_round = "".join(
+            message.get("content") or "" for message in endpoint.requests[2]["messages"]
+        )
+        self.assertIn("alpha needle", grep_round, "the model lost the grep matches")
 
     def test_force_choice_enables_full_access_at_runtime(self):
         result, endpoint = self.run_agent(

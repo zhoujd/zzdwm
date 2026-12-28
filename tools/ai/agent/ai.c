@@ -1032,7 +1032,7 @@ print_startup_banner (void)
      height; in the TUI this one line is the visible proof the flag
      reached the backend. */
   if (print_quiet ())
-    print_formatted ("Command output folds on screen (--quiet); /quiet shows it in full.\n");
+    print_formatted ("Command and tool output fold on screen (--quiet); /quiet shows it in full.\n");
 }
 
 /* A one-shot run has no banner, and nothing else prints until the model
@@ -1094,14 +1094,15 @@ open_session (void)
   return 0;
 }
 
-/* Flips the display-only fold for command output; the note at the
-   call site in ai_main covers what the fold does and does not touch. */
+/* Flips the display-only fold for command and tool output; the note at
+   the call site in ai_main covers what the fold does and does not
+   touch. */
 static void
 handle_quiet_command (void)
 {
   print_set_quiet (!print_quiet ());
-  print_formatted (print_quiet () ? "[quiet mode is now ON; command output folds on screen]\n"
-                                  : "[quiet mode is now OFF; command output streams in full]\n");
+  print_formatted (print_quiet () ? "[quiet mode is now ON; command and tool output fold on screen]\n"
+                                  : "[quiet mode is now OFF; command and tool output stream in full]\n");
 }
 
 /* The live half of --no-ask: the request builder consults the
@@ -1789,10 +1790,11 @@ ai_main (int argc, char **argv)
       if (!one_shot && strcmp (prompt, "/quiet") == 0)
         {
           /* The clean layout, the same one in the plain terminal and the
-             TUI: AI command output folds on screen — command lines and
-             exit statuses stay — so the scroll stays a conversation. The
-             fold is display-only (the model still gets its full bounded
-             tail), and ! commands the human typed never fold. */
+             TUI: AI command and tool output folds on screen — command
+             lines, exit statuses, and tool markers stay — so the scroll
+             stays a conversation. The fold is display-only (the model
+             still gets its full bounded tail), and ! commands the human
+             typed never fold. */
           handle_quiet_command ();
           continue;
         }

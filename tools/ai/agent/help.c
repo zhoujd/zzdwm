@@ -65,7 +65,7 @@ static const HelpOption help_options[] = {
     HELP_GROUP_MODEL, HELP_CLI },
   { "--btw <question>", "Ask the model one side question and exit",
     HELP_GROUP_MODEL, HELP_CLI },
-  { "--quiet", "Fold AI command output on screen (same as /quiet)",
+  { "--quiet", "Fold AI command and tool output on screen (same as /quiet)",
     HELP_GROUP_MODEL, HELP_CLI | HELP_TUI },
   { "--ui", "Use the line-oriented UI protocol",
     HELP_GROUP_MODEL, HELP_CLI },
