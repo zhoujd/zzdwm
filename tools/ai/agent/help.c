@@ -2,6 +2,7 @@
 /* help.c - shared help text for the ai and ai tui command lines. */
 #include <stddef.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "help.h"
 
@@ -35,9 +36,9 @@ static const HelpOption help_options[] = {
     HELP_GROUP_WORKSPACE, HELP_CLI | HELP_TUI },
   { "--no-shell", "File tools and task_state only; no terminal or job tools",
     HELP_GROUP_WORKSPACE, HELP_CLI },
-  { "--no-vcs", "Block git commit, git tag, and git push (the commit-convention"
-    " gate - no git merge, no attribution footers - is default-on and stays"
-    " on with or without this flag)",
+  { "--no-vcs", "Block git commit, tag, and push; the commit-convention\n"
+    "gate (no git merge, no attribution footers) is default-on\n"
+    "and stays on with or without this flag",
     HELP_GROUP_WORKSPACE, HELP_CLI },
   { "--no-lisp-tools", "Strip plugin-defined tools from the model's tool list",
     HELP_GROUP_WORKSPACE, HELP_CLI },
@@ -90,6 +91,26 @@ static const char *const group_names[HELP_GROUP_COUNT] = {
   "Maintenance & Info"
 };
 
+/* One option line: the flag column, then the description. A description
+   too long for one line continues after an embedded newline, and each
+   continuation line indents to the description column so a long entry
+   wraps inside the flag gutter instead of stretching one printed line
+   past the terminal width. */
+static void
+print_option (FILE *stream, const HelpOption *option)
+{
+  const char *desc = option->desc;
+  const char *newline;
+
+  fprintf (stream, "%-24s", option->flags);
+  while ((newline = strchr (desc, '\n')) != NULL)
+    {
+      fprintf (stream, "%.*s\n%-24s", (int) (newline - desc), desc, "");
+      desc = newline + 1;
+    }
+  fprintf (stream, "%s\n", desc);
+}
+
 /* The groups are contiguous in the table, so a group change emits its
    header; the newline before each header separates the first one from
    the usage lines the caller already printed. */
@@ -111,7 +132,7 @@ print_common_options (FILE *stream, int surface)
           group = option->group;
           fprintf (stream, "\n%s:\n", group_names[group]);
         }
-      fprintf (stream, "%-24s%s\n", option->flags, option->desc);
+      print_option (stream, option);
     }
 }
 
