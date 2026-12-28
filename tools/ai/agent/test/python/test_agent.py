@@ -475,6 +475,12 @@ class AgentTests(AgentHarness):
         os.write(master, b"second line")
         os.write(master, b"\r")
         output += read_until(master, b"[AI Response]", 10)
+        # /exit must land after the editor's keyboard protocol is live,
+        # not in the canonical window before it; the prompt may have
+        # ridden in the response chunk already.
+        tail = output[output.rfind(b"[AI Response]"):]
+        if b"[You]: " not in tail:
+            output += read_until(master, b"[You]: ", 10)
         os.write(master, b"/exit\r")
         output += read_until(master, b"[bye]", 5)
         self.assertIn(b"second line", output)
@@ -510,6 +516,12 @@ class AgentTests(AgentHarness):
         os.write(master, b"\x7f")
         os.write(master, b"\r")
         output += read_until(master, b"[AI Response]", 10)
+        # Same guard: /exit must land after the editor's keyboard
+        # protocol is live, not in the canonical window before it; the
+        # prompt may have ridden in the response chunk already.
+        tail = output[output.rfind(b"[AI Response]"):]
+        if b"[You]: " not in tail:
+            output += read_until(master, b"[You]: ", 10)
         os.write(master, b"/exit\r")
         read_until(master, b"[bye]", 5)
         messages = endpoint.requests[0]["messages"]
@@ -577,6 +589,12 @@ class AgentTests(AgentHarness):
         output += read_until(master, b"[q]uit: ", 10)
         os.write(master, b"n\r")
         output += read_until(master, b"[AI Response]", 10)
+        # Same guard: /exit must land after the editor's keyboard
+        # protocol is live, not in the canonical window before it; the
+        # prompt may have ridden in the response chunk already.
+        tail = output[output.rfind(b"[AI Response]"):]
+        if b"[You]: " not in tail:
+            output += read_until(master, b"[You]: ", 10)
         os.write(master, b"/exit\r")
         output += read_until(master, b"[bye]", 5)
         self.assertIn(b"[You]: run command", output)
@@ -1225,6 +1243,14 @@ class AgentTests(AgentHarness):
         os.write(master, b"again\r")
         output += read_until(master, b"after", 20)
         self.assertIn(b"after", output, f"session did not survive the interrupt:\n{output.decode(errors='replace')}")
+        # /exit must land after the editor's keyboard protocol is live:
+        # keystrokes that arrive in the canonical window between the
+        # response and the editor's raw mode get ICRNL-translated, so
+        # Enter reads as C-J and the prompt stalls on a continuation
+        # line. The prompt may have ridden in the response chunk already.
+        tail = output[output.rfind(b"after"):]
+        if b"[You]: " not in tail:
+            output += read_until(master, b"[You]: ", 10)
         os.write(master, b"/exit\r")
         output += read_until(master, b"[bye]", 10)
         self.assertIn(b"[bye]", output)
@@ -1252,6 +1278,11 @@ class AgentTests(AgentHarness):
             output,
             f"session did not survive the cancel:\n{output.decode(errors='replace')}",
         )
+        # Same guard as the interrupt test: /exit must land after the
+        # editor's keyboard protocol is live, not in the canonical window.
+        tail = output[output.rfind(b"after"):]
+        if b"[You]: " not in tail:
+            output += read_until(master, b"[You]: ", 10)
         os.write(master, b"/exit\r")
         output += read_until(master, b"[bye]", 10)
         self.assertIn(b"[bye]", output)
@@ -1868,6 +1899,12 @@ class AgentTests(AgentHarness):
         output += read_until(master, b"[You]: ", 5)
         os.write(master, b"gamma\r")
         output += read_until(master, b"turn-three-done", 10)
+        # Same guard: /exit must land after the editor's keyboard
+        # protocol is live, not in the canonical window before it; the
+        # prompt may have ridden in the response chunk already.
+        tail = output[output.rfind(b"turn-three-done"):]
+        if b"[You]: " not in tail:
+            output += read_until(master, b"[You]: ", 10)
         os.write(master, b"/exit\r")
         output += read_until(master, b"[bye]", 5)
         self.assertIn(b"[context] Folding 2 message(s)", output)
