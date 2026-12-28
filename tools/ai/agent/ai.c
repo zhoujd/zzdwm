@@ -1730,7 +1730,7 @@ handle_help_command (void)
                    "/skills         list skills\n"
                    "/skill <name>   load a skill\n"
                    "/memory         list saved memories\n"
-                   "/status        show workspace, tree, last commit, and jobs\n"
+                   "/status         show workspace, tree, last commit, and jobs\n"
                    "/plugins        list Lisp-defined commands and tools\n"
                    "/file <path>    attach a text file to the next prompt\n"
                    "@ <path>        same as /file\n"
