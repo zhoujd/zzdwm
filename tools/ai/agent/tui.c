@@ -2223,8 +2223,51 @@ tui_main (int argc, char **argv)
     }
   if (agent_pid > 0)
     {
+      /* SIGTERM unwinds every backend state, but the closing writes,
+         an in-flight tool body or the unwind's queued lines, still
+         need the pipe drained to complete, and write_all retries EINTR
+         unconditionally: a write blocked on a pipe nobody reads never
+         returns. A plain waitpid stops reading at exactly that moment
+         and wedges both processes. Drain while waiting and bound the
+         wait: a backend that outlives the deadline is SIGKILLed. The
+         transcript already holds every landed record, so nothing is
+         lost that the hang would not lose too. */
+      time_t deadline = time (NULL) + 5;
+
       kill (agent_pid, SIGTERM);
-      waitpid (agent_pid, &status, 0);
+      for (;;)
+        {
+          pid_t reaped = waitpid (agent_pid, &status, WNOHANG);
+
+          if (reaped == agent_pid)
+            break;
+          if (reaped < 0)
+            break;
+          if (time (NULL) >= deadline)
+            {
+              kill (agent_pid, SIGKILL);
+              while (waitpid (agent_pid, &status, 0) < 0 && errno == EINTR)
+                continue;
+              break;
+            }
+          if (agent_stdout >= 0)
+            {
+              struct pollfd descriptor;
+              char chunk[4096];
+              ssize_t received;
+
+              descriptor.fd = agent_stdout;
+              descriptor.events = POLLIN;
+              if (poll (&descriptor, 1, 100) > 0)
+                {
+                  received = read (agent_stdout, chunk, sizeof (chunk));
+                  if (received <= 0)
+                    usleep (100000);
+                }
+            }
+          else
+            usleep (100000);
+        }
     }
   if (agent_stdin >= 0)
     close (agent_stdin);

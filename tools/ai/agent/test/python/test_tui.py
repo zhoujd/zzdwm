@@ -579,6 +579,107 @@ class TuiTests(AgentHarness):
             # C-Q is the one-press exit; F1 needs a pair now.
             subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
 
+    def test_tui_ctrl_q_quits_promptly_while_backend_writes_large_output(self):
+        # The TUI drains the backend pipe one 1024-byte chunk per input
+        # loop pass, so about 10 KiB/s, while tool bodies are written at
+        # memory speed. One 64 KiB body mostly fits the pipe, but a
+        # second big read starts writing while the pipe is still full of
+        # the first, so its write stays blocked for many seconds. C-Q
+        # used to park the TUI in a bare waitpid right then: with no
+        # reader left, write_all retries EINTR forever and both processes
+        # wedge. The exit now drains while waiting and SIGKILLs a backend
+        # that outlives the deadline, so the session must end inside it.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI quit teardown")
+        with tempfile.TemporaryDirectory() as workspace:
+            for name, fill in (("big1.txt", "x"), ("big2.txt", "y")):
+                with open(os.path.join(workspace, name), "w", encoding="utf-8") as handle:
+                    handle.write((fill * 699 + "\n") * 200)
+            endpoint = Endpoint(
+                [
+                    named_tool_response("read_file", {"path": "big1.txt"}),
+                    named_tool_response("read_file", {"path": "big2.txt"}),
+                    text_response("done"),
+                ]
+            )
+            self.addCleanup(endpoint.thread.join, timeout=2)
+            self.addCleanup(endpoint.close)
+            server = f"ai-tui-ctrlq-{os.getpid()}"
+            quiet_tmux_kill_server()
+            self.addCleanup(quiet_tmux_kill_server)
+            # A wedged backend survives the tmux server teardown as an
+            # orphan blocked in write(); only SIGKILL reaps it.
+            def kill_stray_backend(workspace=workspace):
+                if shutil.which("pkill") is not None:
+                    subprocess.run(
+                        ["pkill", "-9", "-f", f"--ui -C {workspace}"],
+                        capture_output=True,
+                    )
+            self.addCleanup(kill_stray_backend)
+            environment = self.child_env()
+            environment["AI_API_URL"] = f"http://127.0.0.1:{endpoint.port}/v1"
+            environment["AI_TIMEOUT_SECONDS"] = "2"
+            environment["AI_COMMAND_TIMEOUT_SECONDS"] = "2"
+            subprocess.run(
+                [
+                    "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                    "-s", server, TUI_EXECUTABLE, "tui", "-C", workspace,
+                ],
+                env=environment,
+                check=True,
+                timeout=5,
+            )
+            self.addCleanup(quiet_tmux_kill_session, server)
+            time.sleep(0.5)
+            subprocess.run(["tmux", "send-keys", "-t", server, "survey"], check=True)
+            subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+            # The second body's rows reaching the pane means its write is
+            # underway against a pipe still carrying the first body, so
+            # the backend is blocked in write() for the next many KiB.
+            deadline = time.monotonic() + 25
+            output = ""
+            while time.monotonic() < deadline:
+                output = subprocess.run(
+                    ["tmux", "capture-pane", "-p", "-t", server, "-S", "-"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                ).stdout
+                if "y" * 50 in output:
+                    break
+                time.sleep(0.2)
+            self.assertIn("y" * 50, output, f"second body never reached the pane:\n{output}")
+            subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
+            # The drain frees the pipe, the blocked write completes, the
+            # backend unwinds, and the session dies well inside the
+            # deadline the exit sequence enforces.
+            quit_deadline = time.monotonic() + 10
+            while time.monotonic() < quit_deadline:
+                if (
+                    subprocess.run(
+                        ["tmux", "has-session", "-t", server],
+                        capture_output=True,
+                        timeout=5,
+                    ).returncode
+                    != 0
+                ):
+                    break
+                time.sleep(0.2)
+            alive = (
+                subprocess.run(
+                    ["tmux", "has-session", "-t", server],
+                    capture_output=True,
+                    timeout=5,
+                ).returncode
+                == 0
+            )
+            self.assertFalse(
+                alive,
+                "C-Q during a blocked large tool write left the TUI wedged "
+                "(session still alive after the exit deadline)",
+            )
+
     def test_tui_routes_wrapup_notices_to_thoughts_pane(self):
         # The round-budget ladder's banners are turn-level status: the
         # stall nudge, the wrap-up window's early entry, and a mutating
