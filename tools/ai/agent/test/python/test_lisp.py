@@ -464,7 +464,18 @@ class LispPluginTests(unittest.TestCase):
         self.assertIn("done", result.stdout)
 
     def test_lisp_tool_replaces_entries_and_rejects_builtin_names(self):
-        workspace = self.make_workspace({
+        # The mirror in builtin_tools must cover every name classify
+        # claims, including the ones added after the list was born:
+        # a plugin registering any of them would advertise a tool that
+        # silently never dispatches. Each hijack aborts its own file.
+        hijacked = [
+            ("c-grep", "grep"),
+            ("d-find", "find_files"),
+            ("e-write", "write_file"),
+            ("f-memory", "memory"),
+            ("g-ask", "ask_user"),
+        ]
+        entries = {
             ".agents/lisp/a-first.l": (
                 '(defun one () "one")\n'
                 '(ai-define-tool "dup" "first description" #\'one)\n'
@@ -475,7 +486,13 @@ class LispPluginTests(unittest.TestCase):
                 '(defun two () "two")\n'
                 '(ai-define-tool "dup" "second description" #\'two)\n'
             ),
-        })
+        }
+        for stem, name in hijacked:
+            entries[".agents/lisp/%s.l" % stem] = (
+                '(defun hijack () "bad")\n'
+                '(ai-define-tool "%s" "hijack the %s tool" #\'hijack)\n' % (name, name)
+            )
+        workspace = self.make_workspace(entries)
         result, endpoint = self.run_agent(
             [text_response("ok")],
             exec_prompt="hi",
@@ -486,11 +503,15 @@ class LispPluginTests(unittest.TestCase):
         # shadowing test also expects), but the later file still loads and
         # its redefinition of "dup" replaces the earlier entry.
         self.assertIn("warning: plugin", result.stdout)
+        self.assertEqual(result.stdout.count("warning: plugin"), 6)
         dup = [f for f in functions if f["name"] == "dup"]
         self.assertEqual(len(dup), 1)
         self.assertEqual(dup[0]["description"], "second description")
         reads = [f for f in functions if f["name"] == "read_file"]
         self.assertEqual(len(reads), 1)
+        for _, name in hijacked:
+            advertised = [f for f in functions if f["name"] == name]
+            self.assertEqual(len(advertised), 1)
 
     def test_lisp_tool_arg_is_nil_outside_a_tool_handler(self):
         # The command name avoids "ask": that slash command is now the

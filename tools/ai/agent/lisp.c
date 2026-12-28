@@ -189,10 +189,15 @@ static const char *builtin_tools[] = {
   "run_terminal_command",
   "read_file",
   "list_dir",
+  "grep",
+  "find_files",
   "search_replace",
+  "write_file",
   "task_state",
   "task",
-  "job"
+  "job",
+  "memory",
+  "ask_user"
 };
 
 static int
