@@ -12,10 +12,7 @@
    every value settles in configure_environment and enter_workspace
    before setup_runtime calls request_configure, and the /model and
    /ask commands mirror live through request_set_model and
-   request_set_ask_enabled. The round-budget ladder in ai.c raises
-   request_set_tools_suppressed for the wrap-up window's final request,
-   which omits the tools array entirely, and clears it at the next
-   turn's start. */
+   request_set_ask_enabled. */
 
 int add_skills_message (void);
 int add_workspace_message (void);
@@ -29,6 +26,5 @@ void request_configure (const char *model_value, const char *thinking_value,
                         const char *current_directory_value);
 void request_set_model (const char *model_value);
 void request_set_ask_enabled (int enabled);
-void request_set_tools_suppressed (int suppressed);
 
 #endif /* AI_REQUEST_H */

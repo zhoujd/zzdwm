@@ -1336,9 +1336,9 @@ display_agent_line (const char *line)
            || strncmp (line, "[stall", 6) == 0)
     {
       /* The round-budget ladder's notices are turn-level status — the
-         window opening, a tool refused inside it, the closing warnings —
-         and read in the thoughts pane's conversation flow, not among
-         the tool output the commands pane collects. */
+         window opening and lifting, the closing warnings — and read in
+         the thoughts pane's conversation flow, not among the tool
+         output the commands pane collects. */
       output_mode = PANE_THOUGHTS;
       routed = 1;
     }

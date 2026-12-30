@@ -68,7 +68,7 @@ counts with no tree verdict. `--no-vcs` runs report the zero tally for the
 same reason. A run stopped by the round budget prints the same line after
 the stop notice — the wrap-up window can end a stalled run well before the
 budget (the notice says the window closed with zero edits landed), while a
-run that lands its edits runs to the budget's own window, whose final
-request carries no tools so the answer arrives as text (see
+run that lands its edits runs to the budget's own window, whose notice
+asks for the final answer in text (see
 [Configuration](config.md) for the ladder) — and interactive runs print it
 at the final idle prompt before exit (see [Sessions](sessions.md)).

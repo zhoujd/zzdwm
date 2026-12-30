@@ -745,15 +745,15 @@ class TuiTests(AgentHarness):
 
     def test_tui_routes_wrapup_notices_to_thoughts_pane(self):
         # The round-budget ladder's banners are turn-level status: the
-        # stall nudge, the wrap-up window's early entry, and a tool
-        # refused inside it belong in the conversation flow, not among
-        # the tool output the commands pane collects. The ladder
-        # arithmetic with AI_TOOL_ROUNDS=9 and AI_WRAPUP_ROUNDS=2: the
-        # stall nudge at round 1 (an eighth), the early window at round
-        # 2 (a quarter) with request 3 still tool-bearing, and the
-        # list_dir call there — an exploration tool, the rescue gate's
-        # refused set — is refused at the door, while the window's final
-        # request carries no tools and ends in text.
+        # stall nudge and the wrap-up window's early entry belong in the
+        # conversation flow, not among the tool output the commands pane
+        # collects. The ladder arithmetic with AI_TOOL_ROUNDS=9 and
+        # AI_WRAPUP_ROUNDS=2: the stall nudge at round 1 (an eighth),
+        # the early window at round 2 (a quarter) with request 3 still
+        # tool-bearing, and the list_dir call there — an exploration
+        # tool inside the rescue window — still answers at the door,
+        # since the ladder never refuses a call; the turn ends in text
+        # when the model answers.
         if shutil.which("tmux") is None:
             self.skipTest("tmux is required for TUI tool routing")
         with tempfile.TemporaryDirectory() as workspace:
@@ -816,10 +816,7 @@ class TuiTests(AgentHarness):
                 "[wrap-up window entered early at round 2]", thoughts,
                 f"window banner not in thoughts pane:\n{output}",
             )
-            self.assertIn(
-                "[wrap-up window] list_dir refused", thoughts,
-                f"refusal not in thoughts pane:\n{output}",
-            )
+            self.assertNotIn("refused", thoughts, f"a tool was refused:\n{output}")
             self.assertIn("wrapped up", thoughts, f"final text not in thoughts pane:\n{output}")
             self.assertNotIn("wrap-up window", commands, f"ladder notice leaked to command pane:\n{output}")
             self.assertNotIn("stall nudge", commands, f"nudge leaked to command pane:\n{output}")

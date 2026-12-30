@@ -1830,8 +1830,9 @@ class AgentTests(AgentHarness):
             "go\n\n/exit\n\n",
             full_access=True,
             # The window stays off: with zero landed edits the ladder
-            # would enter it early and start refusing the printf calls,
-            # changing the fold-and-drop arithmetic this test pins.
+            # would enter it early and end the turn at the window's
+            # stop, changing the fold-and-drop arithmetic this test
+            # pins.
             extra_env={"AI_WRAPUP_ROUNDS": "0"},
             tool_rounds="40",
             summarize_response=text_response("folded summary"),
@@ -2322,7 +2323,8 @@ class AgentTests(AgentHarness):
 
     # Every response keeps the round loop alive, so the ladder runs to
     # its marks: with budget 4 and window 2 the window is clamped to one
-    # request — the budget's last — which carries no tools at all.
+    # request — the budget's last — which asks for the final answer in
+    # text while every tool stays live.
     def test_wrapup_window_covers_the_budget_tail(self):
         result, endpoint = self.run_agent(
             [named_tool_response("list_dir", {"path": "."}) for _ in range(3)]
@@ -2334,10 +2336,10 @@ class AgentTests(AgentHarness):
         self.assertIn("[wrap-up window entered: 1 requests left]", result.stdout)
         self.assertIn("done", result.stdout)
         self.assertEqual(len(endpoint.requests), 4)
-        # The window's final request carries no tools array at all, so
-        # the turn cannot help but end in text; the requests before it
-        # still offer the full set.
-        self.assertNotIn("tools", endpoint.requests[3])
+        # The window's final request keeps the full tools array: the
+        # ladder steers by notice, never by refusing a call, so the turn
+        # ends in text only because the model gives its answer.
+        self.assertIn("tools", endpoint.requests[3])
         self.assertIn("tools", endpoint.requests[2])
         # The entry notice rides as the newest user message of request 4;
         # the pinned read ledger block trails it.
@@ -2356,9 +2358,10 @@ class AgentTests(AgentHarness):
     def test_stall_ladder_nudges_then_enters_the_window_early(self):
         # Budget 12 with the default window 16 clamped to 3: the nudge
         # lands at round 1, the escalation at 3, and the rescue window
-        # entered early refuses the exploration tools for its requests —
-        # the listing rounds the script keeps offering land as refusals —
-        # until the window's final request ends the turn in text. The run
+        # entered early only bounds the turn — the listing rounds the
+        # script keeps offering inside the window all answer, since the
+        # ladder never refuses a call, until the window's final request
+        # ends the turn in text. The run
         # stays under the message-window fold threshold, so every
         # recorded request is a conversation round.
         result, endpoint = self.run_agent(
@@ -2369,17 +2372,19 @@ class AgentTests(AgentHarness):
         )
         self.assertIn("[stall nudge sent after 1 rounds]", result.stdout)
         self.assertIn("[wrap-up window entered early at round 3]", result.stdout)
-        self.assertIn("[wrap-up window] list_dir refused", result.stdout)
+        self.assertNotIn("refused", result.stdout)
         self.assertIn("done", result.stdout)
         self.assertEqual(len(endpoint.requests), 6)
         # Request 2 carries the nudge, request 4 the escalation; request
-        # 6 — the window's last — carries no tools at all.
+        # 6 — the window's last — keeps the full tools array, and every
+        # listing the script offered inside the window answered.
         users = [m for m in endpoint.requests[1]["messages"] if m["role"] == "user"]
         self.assertIn("1 tool rounds elapsed with zero edits landed", users[-1]["content"])
         users = [m for m in endpoint.requests[3]["messages"] if m["role"] == "user"]
         self.assertIn("the wrap-up window starts early", users[-1]["content"])
-        self.assertNotIn("tools", endpoint.requests[5])
+        self.assertIn("tools", endpoint.requests[5])
         self.assertIn("tools", endpoint.requests[4])
+        self.assertEqual(result.stdout.count("[AI lists dir]"), 5)
         # The working indicator shows the window (@ the entry round, n
         # the notices so far: nudge then entry) and the zero-patch stall
         # while they happen.
@@ -2388,12 +2393,11 @@ class AgentTests(AgentHarness):
         for message in endpoint.requests[0]["messages"]:
             self.assertNotIn("SYSTEM NOTICE", message.get("content") or "")
 
-    def test_wrapup_rescue_refuses_exploration_until_the_first_edit(self):
+    def test_wrapup_rescue_window_lifts_whole_on_the_first_edit(self):
         # The window entered early at round 3 of a 12 budget is a rescue
-        # gate: the search_replace inside it still lands — the edits are
-        # the escape route, not the refused set — and the first landed
-        # edit lifts the window whole, so the list_dir after it answers
-        # with every tool live again.
+        # bound, not a gate: the search_replace inside it lands with
+        # every tool live, and the first landed edit lifts the window
+        # whole, so the list_dir after it runs on the restored budget.
         workspace = self.make_workspace({"app.txt": "old\n"})
         patch = (
             "app.txt\n"
@@ -2417,14 +2421,14 @@ class AgentTests(AgentHarness):
         self.assertIn("done", result.stdout)
         self.assertEqual(len(endpoint.requests), 6)
         # Request 4 carries the entry notice promising the lift, request
-        # 5 the lift notice itself; request 6 — which the old window
-        # would have stripped — keeps its tools, and nothing was refused.
+        # 5 the lift notice itself; request 6 keeps its tools, and
+        # nothing was refused anywhere in the run.
         users = [m for m in endpoint.requests[3]["messages"] if m["role"] == "user"]
         self.assertIn("lifts this window entirely", users[-1]["content"])
         users = [m for m in endpoint.requests[4]["messages"] if m["role"] == "user"]
         self.assertIn("the wrap-up window is lifted", users[-1]["content"])
         self.assertIn("tools", endpoint.requests[5])
-        self.assertNotIn("[wrap-up window]", result.stdout)
+        self.assertNotIn("refused", result.stdout)
         # The listing after the lift answered, and the patch landed.
         self.assertIn("[AI lists dir]", result.stdout)
         with open(os.path.join(workspace, "app.txt")) as handle:
@@ -2434,16 +2438,16 @@ class AgentTests(AgentHarness):
         # entry, lift), and the landed patch.
         self.assertIn("round 6/12, wrapup 0/3 n3, patch 1", result.stdout)
 
-    def test_wrapup_tail_window_refuses_mutating_tools_but_not_read_only(self):
+    def test_wrapup_tail_window_runs_every_tool_and_never_lifts(self):
         # The budget's own window is the closing one: unlike the rescue
-        # gate, it refuses the mutating tools and never lifts, even with
-        # the turn's earlier edit already landed. The patch call inside
-        # it is refused at the door; the read-only listing still answers.
-        # Budget 8 with a 2-request window: the run stays under the
+        # window it never lifts, even with the turn's edits already
+        # landed — but it is a bound, not a gate, so the second patch
+        # inside it executes and lands its change all the same. Budget 8
+        # with a 2-request window: the run stays under the
         # message-window fold threshold, so every recorded request is a
         # conversation round.
         workspace = self.make_workspace({"app.txt": "old\n"})
-        patch = (
+        first_patch = (
             "app.txt\n"
             "<<<<<<< SEARCH\n"
             "old\n"
@@ -2451,10 +2455,18 @@ class AgentTests(AgentHarness):
             "new\n"
             ">>>>>>> REPLACE\n"
         )
+        second_patch = (
+            "app.txt\n"
+            "<<<<<<< SEARCH\n"
+            "new\n"
+            "=======\n"
+            "newer\n"
+            ">>>>>>> REPLACE\n"
+        )
         result, endpoint = self.run_agent(
-            [named_tool_response("search_replace", {"patch": patch})]
+            [named_tool_response("search_replace", {"patch": first_patch})]
             + [named_tool_response("list_dir", {"path": "."}) for _ in range(5)]
-            + [named_tool_response("search_replace", {"patch": patch})]
+            + [named_tool_response("search_replace", {"patch": second_patch})]
             + [text_response("done")],
             "diagnose\n\n/exit\n\n",
             tool_rounds="8",
@@ -2463,21 +2475,20 @@ class AgentTests(AgentHarness):
             full_access=True,
         )
         self.assertIn("[wrap-up window entered: 2 requests left]", result.stdout)
-        self.assertIn("[wrap-up window] search_replace refused", result.stdout)
         self.assertNotIn("[wrap-up window lifted", result.stdout)
+        self.assertNotIn("refused", result.stdout)
         self.assertIn("done", result.stdout)
         self.assertEqual(len(endpoint.requests), 8)
-        # The refusal rides back as the call's tool result, so the next
-        # request's messages name the wrap-up window; that request is
-        # the window's last, which carries no tools at all.
-        self.assertIn("wrap-up window is active", json.dumps(endpoint.requests[7]["messages"]))
+        # Every request of the window carries the full tools array,
+        # including its last.
         self.assertIn("tools", endpoint.requests[6])
-        self.assertNotIn("tools", endpoint.requests[7])
-        # The read-only tools in the run still answered, and the refused
-        # patch never landed a second change.
+        self.assertIn("tools", endpoint.requests[7])
+        # The listings answered throughout, and the second patch — a
+        # mutating call inside the closing window — landed its change.
         self.assertIn("[AI lists dir]", result.stdout)
+        self.assertEqual(result.stdout.count("[patch applied: 1 hunk"), 2)
         with open(os.path.join(workspace, "app.txt")) as handle:
-            self.assertEqual(handle.read(), "new\n")
+            self.assertEqual(handle.read(), "newer\n")
         # The indicator names the entry round and the single notice
         # (the entry — no nudge fires once a patch landed) while the
         # window runs.
@@ -2485,8 +2496,8 @@ class AgentTests(AgentHarness):
 
     def test_landed_patches_skip_the_stall_ladder(self):
         # A run that lands its edit hears nothing until the budget's own
-        # window: no nudge, no early entry, and the window still closes
-        # the turn in text.
+        # window: no nudge, no early entry, and the window still bounds
+        # the turn.
         workspace = self.make_workspace({"app.txt": "old\n"})
         patch = (
             "app.txt\n"
@@ -2513,7 +2524,7 @@ class AgentTests(AgentHarness):
         # after it applied.
         self.assertIn("[AI request active, round 2/10, wrapup 0/2, patch 1]", result.stdout)
         self.assertEqual(len(endpoint.requests), 10)
-        self.assertNotIn("tools", endpoint.requests[9])
+        self.assertIn("tools", endpoint.requests[9])
         with open(os.path.join(workspace, "app.txt")) as handle:
             self.assertEqual(handle.read(), "new\n")
 
@@ -2530,7 +2541,7 @@ class AgentTests(AgentHarness):
         self.assertIn("[stall nudge sent after 2 rounds]", result.stdout)
         self.assertIn("[wrap-up window entered early at round 4]", result.stdout)
         self.assertEqual(len(endpoint.requests), 8)
-        self.assertNotIn("tools", endpoint.requests[7])
+        self.assertIn("tools", endpoint.requests[7])
 
     def test_small_budgets_skip_the_stall_nudges(self):
         # A budget of 8 or fewer never nudges: the end-of-budget window
@@ -2546,7 +2557,7 @@ class AgentTests(AgentHarness):
         self.assertIn("[wrap-up window entered: 2 requests left]", result.stdout)
         self.assertEqual(len(endpoint.requests), 8)
         self.assertIn("tools", endpoint.requests[6])
-        self.assertNotIn("tools", endpoint.requests[7])
+        self.assertIn("tools", endpoint.requests[7])
 
     def test_zero_window_keeps_final_notice_and_hard_stop(self):
         # AI_WRAPUP_ROUNDS = 0 turns the window off and keeps the plain
@@ -2565,21 +2576,6 @@ class AgentTests(AgentHarness):
             self.assertIn("tools", request)
         users = [m for m in endpoint.requests[3]["messages"] if m["role"] == "user"]
         self.assertIn("last response before the 4-round limit", users[-1]["content"])
-
-    def test_tools_return_after_the_window_ends(self):
-        # The window's final request strips the tools array; the next
-        # turn must offer the full set again.
-        result, endpoint = self.run_agent(
-            [named_tool_response("list_dir", {"path": "."}) for _ in range(3)]
-            + [text_response("done")]
-            + [text_response("again done")],
-            "diagnose\n\nagain\n\n/exit\n\n",
-            tool_rounds="4",
-            extra_env={"AI_WRAPUP_ROUNDS": "2"},
-        )
-        self.assertEqual(len(endpoint.requests), 5)
-        self.assertNotIn("tools", endpoint.requests[3])
-        self.assertIn("tools", endpoint.requests[4])
 
     # The ladder follows the budget, not a fixed round: any turn that
     # finishes far below the marks hears nothing at all.

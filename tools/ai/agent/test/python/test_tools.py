@@ -721,7 +721,7 @@ class ToolTests(AgentHarness):
 
     def test_wrapup_command_off_disables_the_ladder(self):
         # The same budget-4 drive with the ladder off: no window entry,
-        # no nudges, no tool suppression on the tail request — the
+        # no nudges, no tail notices — the
         # budget itself is the only stop, and the working indicator
         # drops its wrapup pair.
         result, endpoint = self.run_agent(
@@ -3915,7 +3915,7 @@ class ToolTests(AgentHarness):
         self.assertIn("[patch applied: 1 hunk", result.stdout)
         users = [m for m in endpoint.requests[3]["messages"] if m["role"] == "user"]
         self.assertIn("the wrap-up window starts now", users[-1]["content"])
-        self.assertNotIn("tools", endpoint.requests[3])
+        self.assertIn("tools", endpoint.requests[3])
 
     def test_global_skill_loads_and_injects(self):
         home = tempfile.mkdtemp()

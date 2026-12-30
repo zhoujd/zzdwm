@@ -24,14 +24,13 @@ built-in defaults. The environment carries the same keys either way:
   model off mid-stride with no answer at all. A turn with zero edits
   landed now escalates on its own: an advisory stall nudge at an eighth
   of the budget asks the model to start landing edits, and at a quarter
-  the wrap-up window opens early as a rescue gate — the exploration
-  tools are refused until the first edit lands (read_file, the edit
-  tools, and the shell still answer), and the first landed edit lifts
-  the window whole. A turn that has landed edits hears nothing until
-  the budget's own tail window — the last wrap-up requests, which
-  refuses the edits and the shell instead and carries no tools on its
-  final request, so the turn ends in text. The ladder's marks per
-  setting pair are tabulated in [Steering and
+  the wrap-up window opens early — its notice puts the bound on the
+  table (the turn ends at the window's stop unless an edit lands, and
+  the first landed edit lifts the window whole). A turn that has landed
+  edits hears nothing until the budget's own tail window — the last
+  wrap-up requests, whose notice asks for the final answer in text.
+  The ladder never refuses a tool: every request keeps the full set.
+  The ladder's marks per setting pair are tabulated in [Steering and
   Interruption](steering.md). Set to `0` the whole ladder is off and
   the plain endgame remains: a final-round warning on the last request
   before the limit, then the hard stop. Default: 16.

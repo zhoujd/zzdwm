@@ -44,16 +44,6 @@ static int ask_user_enabled = 1;
    indicators print it as the patch segment. */
 static int patches_applied;
 
-/* The wrap-up window's gate: the ladder in ai.c raises it when the
-   window enters, and the dispatcher then refuses the gated tools above
-   the handlers — one check, every path. Two flavors share the door:
-   the rescue gate (1) refuses the exploration tools until the first
-   edit lands — the model has read enough, and the edit tools stay live
-   so the escape route never closes — while the closing gate (2)
-   refuses the mutating and shell tools once the turn's remaining
-   requests cannot read a result. */
-static int wrapup_mode;
-
 /* ai.c's line-aware steering drain, registered once at setup: queued
    live lines join the dispatch blob through it, with /btw command
    lines executed at this break instead of shipped to the model. */
@@ -92,12 +82,6 @@ int
 dispatch_patches_applied (void)
 {
   return patches_applied;
-}
-
-void
-dispatch_set_wrapup_window (int mode)
-{
-  wrapup_mode = mode;
 }
 
 /* Read the last `capacity` bytes of a job log for job status; bytes
@@ -1250,61 +1234,6 @@ static const struct
   {TOOL_ASK_USER, handle_ask_user},
 };
 
-/* The wrap-up window refuses its gated tools at the door. The closing
-   window (the ladder's tail entry) ends the turn in text: a tool that
-   changes the workspace or spawns work would land after the model's
-   last chance to read the result, so only read-only tools and ask_user
-   go through their handlers. The rescue window (the early entry, a
-   quarter of the budget with zero edits) inverts the pressure: the
-   model has collected enough context, so the exploration tools are
-   the refused ones until its first edit lands — read_file, the edit
-   tools, and the shell stay live. A job's start action and a task
-   spawn background work either way, so both flavors refuse them. */
-static int
-wrapup_refuse_call (ToolCall *call)
-{
-  int rescue = wrapup_mode == 1;
-  char message[MAX_NAME + 320];
-
-  switch (call->kind)
-    {
-    case TOOL_JOB:
-      /* Only start spawns work; status, list, and stop read or end
-         jobs, so they pass in both windows. */
-      if (call->job_action != JOB_ACTION_START)
-        return 0;
-      break;
-    case TOOL_TASK:
-      break;
-    case TOOL_TERMINAL:
-    case TOOL_SEARCH_REPLACE:
-    case TOOL_WRITE_FILE:
-      if (rescue)
-        return 0;
-      break;
-    case TOOL_GREP:
-    case TOOL_FIND_FILES:
-    case TOOL_LIST_DIR:
-      if (!rescue)
-        return 0;
-      break;
-    default:
-      return 0;
-    }
-  snprintf (message, sizeof (message),
-            rescue
-              ? "Error: the wrap-up window is active: %s is refused until your first edit "
-                "lands — you have read enough. Land your edits; read_file, edits, and shell "
-                "commands still answer."
-              : "Error: the wrap-up window is active: %s is refused for the rest of this turn. "
-                "Finish your answer in text; read-only tools still answer.",
-            call->name);
-  print_formatted ("[wrap-up window] %s refused\n", call->name);
-  if (toolcall_append_result (call, message) < 0)
-    return -1;
-  return 1;
-}
-
 int
 dispatch_tool_calls (ToolCall *calls, size_t call_count,
                      const char *workspace_root, const char *current_directory)
@@ -1330,19 +1259,6 @@ dispatch_tool_calls (ToolCall *calls, size_t call_count,
             }
       if (handler != NULL)
         {
-          int refused;
-
-          if (wrapup_mode)
-            {
-              refused = wrapup_refuse_call (call);
-              if (refused < 0)
-                {
-                  run_task_cancel ();
-                  return -1;
-                }
-              if (refused > 0)
-                continue;
-            }
           if (handler (call, scope_root, steer) < 0)
             {
               /* Quit or fatal error: no spawned subagent may outlive

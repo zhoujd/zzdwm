@@ -615,16 +615,17 @@ add_pending_request_steering (void)
    information collection until the round limit cuts the model off
    mid-stride with no answer at all. A turn with zero edits landed now
    escalates on its own: an advisory stall nudge at an eighth of the
-   budget, then the wrap-up window entered early at a quarter as a
-   rescue gate — the exploration tools are refused until the first edit
-   lands, and the first landed edit lifts the window whole so the turn
-   continues on the plain budget. A window that never sees an edit ends
-   the turn in text: its final request carries no tools, and the
-   closing rules take over. A run that lands its edits hears nothing
-   until the budget's own window — the last wrapup-rounds requests,
-   which never lifts: there the window is the stop, not the push.
-   AI_WRAPUP_ROUNDS = 0 turns the whole ladder off and keeps the plain
-   endgame: one final-round warning, then the stop. */
+   budget, then the wrap-up window entered early at a quarter. The
+   ladder is steering, not gating: every tool answers throughout, the
+   notices ask the model to land its edits or finish in text, and the
+   window works purely as a bound — the first landed edit lifts an
+   early window whole so the turn continues on the plain budget, while
+   a window that never sees an edit ends the turn at its stop. A run
+   that lands its edits hears nothing until the budget's own window —
+   the last wrapup-rounds requests, which never lifts: there the
+   window is the stop, not the push. AI_WRAPUP_ROUNDS = 0 turns the
+   whole ladder off and keeps the plain endgame: one final-round
+   warning, then the stop. */
 
 /* The ladder's first rung: advisory, every tool still live. */
 static int
@@ -642,10 +643,10 @@ add_stall_nudge (int round)
 }
 
 /* The window's entry notice: the early entry says why — zero edits at
-   the escalation round — and flips the pressure, refusing the
-   exploration tools until the first edit lands rather than refusing
-   the edits themselves; the budget's own entry just names the closing
-   rules. */
+   the escalation round — and asks for edits with the budget on the
+   table; the budget's own entry just names the closing rules. Tools
+   stay live either way: the window is a bound on the turn, not a gate
+   on the calls. */
 static int
 add_window_notice (int round, int requests_left, int early)
 {
@@ -654,18 +655,17 @@ add_window_notice (int round, int requests_left, int early)
   wrapup_notices++;
   if (early)
     snprintf (message, sizeof (message),
-              "SYSTEM NOTICE: %d tool rounds elapsed with zero edits landed, so the wrap-up window "
-              "starts early: for the next %d requests, the exploration tools (list_dir, grep, "
-              "find_files, and the background job tools) are refused — you have read enough. "
-              "read_file, edits, and shell commands still answer, and the first edit you land "
-              "lifts this window entirely: the full round budget comes back. Land your edits "
-              "now; if this task truly needs no changes, finish your answer in text.",
+              "SYSTEM NOTICE: %d tool rounds elapsed with zero edits landed, so the wrap-up "
+              "window starts early: unless you land an edit, the turn ends after %d more "
+              "requests. The first edit you land lifts this window entirely — the full round "
+              "budget comes back. You have read enough: land your edits now; if this task "
+              "truly needs no changes, finish your answer in text.",
               round, requests_left);
   else
     snprintf (message, sizeof (message),
-              "SYSTEM NOTICE: the wrap-up window starts now: for the last %d requests, edits and "
-              "shell commands are refused — read-only tools still answer, and the final request "
-              "carries no tools at all. Give your final answer in text.",
+              "SYSTEM NOTICE: the wrap-up window starts now: the turn ends after these %d "
+              "requests. Wrap up and give your final answer in text — a tool call on the last "
+              "request is wasted, because its result arrives after your last chance to read it.",
               requests_left);
   print_formatted (early ? "[wrap-up window entered early at round %d]\n"
                           : "[wrap-up window entered: %d requests left]\n",
@@ -675,7 +675,7 @@ add_window_notice (int round, int requests_left, int early)
 
 /* The rescue window's lift: the first edit landed, so the push worked.
    The model must hear it in-band — without this notice it would keep
-   expecting refusals that no longer happen. */
+   pacing itself against a stop that no longer applies. */
 static int
 add_lift_notice (void)
 {
@@ -684,8 +684,8 @@ add_lift_notice (void)
   wrapup_notices++;
   snprintf (message, sizeof (message),
             "SYSTEM NOTICE: your first edit landed, so the wrap-up window is lifted — the "
-            "full round budget is restored and every tool answers again. Land the remaining "
-            "edits; the budget's own tail window still applies at the end.");
+            "full round budget is restored. Land the remaining edits; the budget's own tail "
+            "window still applies at the end.");
   print_formatted ("[wrap-up window lifted: edit landed]\n");
   return msg_add_text ("user", message, 0);
 }
@@ -1276,10 +1276,8 @@ run_conversation_turn (void)
   wrapup_notices = 0;
   /* The ladder and the window are per-turn: a fresh prompt starts a
      fresh count of landed edits, and a window left over from the last
-     turn cannot refuse tools or strip the payload of this one. */
+     turn cannot bound the requests of this one. */
   dispatch_reset_patches ();
-  dispatch_set_wrapup_window (0);
-  request_set_tools_suppressed (0);
   if (transport_call_endpoint_threaded (&response_start, response_storage) < 0)
     {
       size_t old_count;
@@ -1329,20 +1327,19 @@ run_conversation_turn (void)
     {
       /* The rescue lift: an early window exists to push a slow start
          into landing its edits, and the first landed edit means the
-         push worked — the window and its refusals go away whole, and
-         the turn continues on the plain budget. The budget's own tail
+         push worked — the window goes away whole, and the turn
+         continues on the plain budget. The budget's own tail
          window (window_end == the limit) never lifts: there the
          window is the stop, not the push. */
       if (window_end > 0 && window_end < max_tool_rounds && dispatch_patches_applied () > 0)
         {
           window_end = 0;
           window_start = 0;
-          dispatch_set_wrapup_window (0);
           if (add_lift_notice () < 0)
             return 1;
         }
-      /* The stop: a window's last request carries no tools, so a
-         response that still wants tools here ignored the payload —
+      /* The stop: a window's last round is the turn's last, so a
+         response that still wants tools here ignored the notice —
          the turn is over either way. Without a window
          (AI_WRAPUP_ROUNDS = 0) the budget itself stops the turn. */
       if (round >= (window_end > 0 ? window_end : max_tool_rounds))
@@ -1374,7 +1371,6 @@ run_conversation_turn (void)
               if (window_end > max_tool_rounds)
                 window_end = max_tool_rounds;
               window_start = round + 1;
-              dispatch_set_wrapup_window (1);
               if (add_window_notice (round, window_end - round, 1) < 0)
                 return 1;
             }
@@ -1382,7 +1378,6 @@ run_conversation_turn (void)
             {
               window_end = max_tool_rounds;
               window_start = round + 1;
-              dispatch_set_wrapup_window (2);
               if (add_window_notice (round, window_end - round, 0) < 0)
                 return 1;
             }
@@ -1407,10 +1402,7 @@ run_conversation_turn (void)
       /* Loop round k issues response k+1: the indicators count the
          response in flight, 1-based, so the limit's last request
          reads round_limit/round_limit and the round a retry resends
-         (round-- above) republishes the same number. The window's
-         final request carries no tools at all, so the last turn
-         cannot help but return text. */
-      request_set_tools_suppressed (window_end > 0 && round + 1 == window_end);
+         (round-- above) republishes the same number. */
       round_current = round + 1;
       if (transport_call_endpoint_threaded (&response_start, response_storage) < 0)
         {
