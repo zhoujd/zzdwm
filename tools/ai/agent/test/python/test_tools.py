@@ -695,6 +695,67 @@ class ToolTests(AgentHarness):
         self.assertIn("model name must be shorter than", result.stdout)
         self.assertEqual(endpoint.requests[0]["model"], "starting-model")
 
+    def test_bare_wrapup_command_reports_current_window(self):
+        result, endpoint = self.run_agent(
+            [text_response("unused")],
+            "/wrapup\n\n/exit\n\n",
+        )
+        self.assertIn("[wrapup: 16 rounds]", result.stdout)
+        self.assertEqual(endpoint.requests, [])
+
+    def test_wrapup_command_sets_window_for_next_prompt(self):
+        # The runtime twin of the budget-tail drive: /wrapup 2 under a
+        # budget of 4 clamps to the same one-request window the startup
+        # AI_WRAPUP_ROUNDS=2 run enters, so the command's value reaches
+        # the ladder the next turn arms.
+        result, endpoint = self.run_agent(
+            [named_tool_response("list_dir", {"path": "."}) for _ in range(3)]
+            + [text_response("done")],
+            "/wrapup 2\n\ndiagnose\n\n/exit\n\n",
+            tool_rounds="4",
+        )
+        self.assertIn("[wrapup: 2 rounds from the next prompt]", result.stdout)
+        self.assertIn("[wrap-up window entered: 1 requests left]", result.stdout)
+        self.assertIn("done", result.stdout)
+        self.assertEqual(len(endpoint.requests), 4)
+
+    def test_wrapup_command_off_disables_the_ladder(self):
+        # The same budget-4 drive with the ladder off: no window entry,
+        # no nudges, no tool suppression on the tail request — the
+        # budget itself is the only stop, and the working indicator
+        # drops its wrapup pair.
+        result, endpoint = self.run_agent(
+            [named_tool_response("list_dir", {"path": "."}) for _ in range(3)]
+            + [text_response("done")],
+            "/wrapup off\n\ndiagnose\n\n/exit\n\n",
+            tool_rounds="4",
+        )
+        self.assertIn("[wrapup: off from the next prompt]", result.stdout)
+        self.assertIn("done", result.stdout)
+        self.assertNotIn("[wrap-up window", result.stdout)
+        self.assertNotIn("[stall nudge", result.stdout)
+        self.assertIn("[AI request active, round 1/4, patch 0]", result.stdout)
+        self.assertEqual(len(endpoint.requests), 4)
+        for request in endpoint.requests:
+            self.assertIn("tools", request)
+
+    def test_wrapup_command_rejects_bad_argument(self):
+        result, endpoint = self.run_agent(
+            [text_response("unused")],
+            "/wrapup -2\n\n/wrapup\n\n/exit\n\n",
+        )
+        self.assertIn("error: /wrapup wants a round count", result.stdout)
+        self.assertIn("[wrapup: 16 rounds]", result.stdout)
+        self.assertEqual(endpoint.requests, [])
+
+    def test_help_lists_wrapup_command(self):
+        result, endpoint = self.run_agent(
+            [text_response("unused")],
+            "/help\n\n/exit\n\n",
+        )
+        self.assertIn("/wrapup [n|off] set wrap-up window rounds, off disables", result.stdout)
+        self.assertEqual(endpoint.requests, [])
+
     def test_help_lists_btw_command(self):
         result, endpoint = self.run_agent(
             [text_response("unused")],

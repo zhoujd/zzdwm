@@ -142,13 +142,15 @@ print_env_help (FILE *stream)
   fprintf (stream, "\n"
                   "Environment configures AI_API_URL, AI_MODEL, AI_API_KEY or\n"
                   "OPENAI_API_KEY, AI_TIMEOUT_SECONDS, AI_COMMAND_TIMEOUT_SECONDS and\n"
-                  "AI_THINKING. AI_TOOL_ROUNDS is also supported. Set AI_STREAM=0 to\n"
-                  "buffer responses instead of streaming them, AI_LANDLOCK=0 to drop\n"
-                  "the OS-level workspace sandbox, AI_PAGER to hand the viewer's\n"
-                  "file to that command instead of the built-in pager,\n"
-                  "AI_SEARCH_ENGINE=external to search with the host's rg and fd,\n"
-                  "and NO_COLOR to disable styling. The AI_ keys above also\n"
-                  "live in ~/.ai/settings.json.\n");
+                  "AI_THINKING. AI_TOOL_ROUNDS and AI_WRAPUP_ROUNDS are also\n"
+                  "supported; AI_WRAPUP_ROUNDS=0 turns the advisory wrap-up ladder\n"
+                  "off for the run, and /wrapup flips it live between prompts. Set\n"
+                  "AI_STREAM=0 to buffer responses instead of streaming them,\n"
+                  "AI_LANDLOCK=0 to drop the OS-level workspace sandbox, AI_PAGER\n"
+                  "to hand the viewer's file to that command instead of the\n"
+                  "built-in pager, AI_SEARCH_ENGINE=external to search with the\n"
+                  "host's rg and fd, and NO_COLOR to disable styling. The AI_\n"
+                  "keys above also live in ~/.ai/settings.json.\n");
 }
 
 void

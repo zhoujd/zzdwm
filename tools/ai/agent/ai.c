@@ -1713,6 +1713,46 @@ handle_model_command (char *name)
     }
 }
 
+/* Bare /wrapup reports the advisory ladder's window; a count or off
+   re-points it from the next prompt on — the runtime twin of the
+   startup AI_WRAPUP_ROUNDS parse, which reads the setting once before
+   the loop. The value only matters at a turn's start, where the
+   ladder re-arms, and a line typed while a round runs steers instead
+   of commanding, so there is no mid-turn switch to race. */
+static void
+handle_wrapup_command (char *argument)
+{
+  char *end;
+  long rounds;
+
+  trim_spaces (argument);
+  if (argument[0] == 0)
+    {
+      if (wrapup_rounds > 0)
+        print_formatted ("[wrapup: %d rounds]\n", wrapup_rounds);
+      else
+        print_formatted ("[wrapup: off]\n");
+      return;
+    }
+  if (strcmp (argument, "off") == 0)
+    rounds = 0;
+  else
+    {
+      errno = 0;
+      rounds = strtol (argument, &end, 10);
+      if (errno == ERANGE || end == argument || *end != 0 || rounds < 0 || rounds > MAX_TOOL_ROUNDS)
+        {
+          print_formatted ("error: /wrapup wants a round count 0-%d or off\n", MAX_TOOL_ROUNDS);
+          return;
+        }
+    }
+  wrapup_rounds = (int)rounds;
+  if (wrapup_rounds > 0)
+    print_formatted ("[wrapup: %d rounds from the next prompt]\n", wrapup_rounds);
+  else
+    print_formatted ("[wrapup: off from the next prompt]\n");
+}
+
 static void
 handle_help_command (void)
 {
@@ -1726,6 +1766,7 @@ handle_help_command (void)
                    "/ask            toggle whether the model may ask you questions\n"
                    "/refresh        restore terminal charset\n"
                    "/model <name>   switch model\n"
+                   "/wrapup [n|off] set wrap-up window rounds, off disables\n"
                    "/btw <question> ask the model a side question\n"
                    "/skills         list skills\n"
                    "/skill <name>   load a skill\n"
@@ -2027,6 +2068,12 @@ ai_main (int argc, char **argv)
       if (!one_shot && strncmp (prompt, "/model", 6) == 0 && (prompt[6] == 0 || prompt[6] == ' '))
         {
           handle_model_command (prompt + 6);
+          continue;
+        }
+      if (!one_shot && strncmp (prompt, "/wrapup", 7) == 0
+          && (prompt[7] == 0 || prompt[7] == ' ' || prompt[7] == '\t'))
+        {
+          handle_wrapup_command (prompt + 7);
           continue;
         }
       if (!one_shot && strcmp (prompt, "/help") == 0)
