@@ -518,6 +518,69 @@ class TuiTests(AgentHarness):
             # C-Q is the one-press exit; F1 needs a pair now.
             subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
 
+    def test_tui_routes_engine_tagged_search_banners_to_command_pane(self):
+        # AI_SEARCH_ENGINE=external tags the search echoes with the
+        # engine in flight; the parenthesized suffix must not defeat the
+        # pane router's prefix match, or the banners drift into thoughts.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for TUI tool routing")
+        with tempfile.TemporaryDirectory() as workspace:
+            with open(os.path.join(workspace, "note.txt"), "w", encoding="utf-8") as handle:
+                handle.write("needle line\n")
+            endpoint = Endpoint(
+                [
+                    named_tool_response("grep", {"pattern": "needle"}),
+                    named_tool_response("find_files", {"glob": "*.txt"}),
+                    text_response("finished"),
+                ]
+            )
+            self.addCleanup(endpoint.thread.join, timeout=2)
+            self.addCleanup(endpoint.close)
+            server = f"ai-tui-extsearch-{os.getpid()}"
+            quiet_tmux_kill_server()
+            self.addCleanup(quiet_tmux_kill_server)
+            environment = self.child_env()
+            environment["AI_API_URL"] = f"http://127.0.0.1:{endpoint.port}/v1"
+            environment["AI_TIMEOUT_SECONDS"] = "2"
+            environment["AI_COMMAND_TIMEOUT_SECONDS"] = "2"
+            environment["AI_SEARCH_ENGINE"] = "external"
+            subprocess.run(
+                [
+                    "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "120", "-y", "30",
+                    "-n", server, TUI_EXECUTABLE, "tui", "-C", workspace,
+                ],
+                env=environment,
+                check=True,
+                timeout=5,
+            )
+            self.addCleanup(quiet_tmux_kill_session, server)
+            time.sleep(0.5)
+            subprocess.run(["tmux", "send-keys", "-t", server, "search"], check=True)
+            subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+            deadline = time.monotonic() + 10
+            output = ""
+            while time.monotonic() < deadline:
+                output = subprocess.run(
+                    ["tmux", "capture-pane", "-p", "-t", server, "-S", "-"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                ).stdout
+                if "finished" in output and "[AI finds files (fd)]" in output:
+                    break
+                time.sleep(0.2)
+            thoughts, _, commands = output.partition("AI Command Status")
+            self.assertIn("[AI greps (rg)]", commands, f"grep echo not in command pane:\n{output}")
+            self.assertIn("note.txt:1:needle line", commands, f"match row not in command pane:\n{output}")
+            self.assertIn("[AI finds files (fd)]", commands, f"find echo not in command pane:\n{output}")
+            self.assertIn("note.txt", commands, f"find row not in command pane:\n{output}")
+            self.assertNotIn("[AI greps (rg)]", thoughts)
+            self.assertNotIn("needle line", thoughts)
+            self.assertNotIn("[AI finds files (fd)]", thoughts)
+            # C-Q is the one-press exit; F1 needs a pair now.
+            subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
+
     def test_tui_routes_multi_path_reads_to_command_pane(self):
         # The array form's echo names every file on one line and rides
         # the commands pane like the single-path read it extends; the

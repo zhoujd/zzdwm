@@ -3289,7 +3289,7 @@ class ToolTests(AgentHarness):
         self.assertEqual(replies[0]["name"], "task_state")
         self.assertIn("malformed", replies[0]["content"])
 
-    def run_terminal_one_shot(self, no_color=False, responses=None):
+    def run_terminal_one_shot(self, no_color=False, responses=None, extra_env=None):
         endpoint = Endpoint(responses if responses is not None else [text_response("done")])
         self.addCleanup(endpoint.thread.join, timeout=2)
         self.addCleanup(endpoint.close)
@@ -3302,6 +3302,8 @@ class ToolTests(AgentHarness):
         }
         if no_color:
             environment["NO_COLOR"] = ""
+        if extra_env:
+            environment.update(extra_env)
         process = subprocess.Popen(
             [EXECUTABLE, "-e", "diagnose"],
             stdin=subprocess.DEVNULL,
@@ -3335,6 +3337,17 @@ class ToolTests(AgentHarness):
             responses=[named_tool_response("grep", {"pattern": "zzz_absent_zzz"}), text_response("done")]
         )
         self.assertIn(b"\033[1;36m\r\n[AI greps]", output)
+        self.assertIn(b"\033[0m", output)
+
+    def test_terminal_engine_tagged_search_styling(self):
+        # The engine-tagged echoes keep the AI-activity color: the
+        # (rg)/(fd) suffix must not defeat the label table's prefix
+        # match, which would drop the banner to body styling.
+        output = self.run_terminal_one_shot(
+            responses=[named_tool_response("grep", {"pattern": "zzz_absent_zzz"}), text_response("done")],
+            extra_env={"AI_SEARCH_ENGINE": "external"},
+        )
+        self.assertIn(b"\033[1;36m\r\n[AI greps (rg)]", output)
         self.assertIn(b"\033[0m", output)
 
     def test_no_color_disables_terminal_styling(self):

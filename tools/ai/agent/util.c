@@ -338,7 +338,7 @@ line_style_class (const char *text)
       || strncmp (text, "[AI requests patch]", 19) == 0 || strncmp (text, "[AI reads file", 14) == 0
       || strncmp (text, "[AI lists dir]", 14) == 0 || strncmp (text, "[AI starts job]", 15) == 0
       || strncmp (text, "[AI stops job]", 14) == 0 || strncmp (text, "[AI memory tool]", 16) == 0
-      || strncmp (text, "[AI greps]", 10) == 0 || strncmp (text, "[AI finds files]", 16) == 0
+      || strncmp (text, "[AI greps", 9) == 0 || strncmp (text, "[AI finds files", 15) == 0
       || strncmp (text, "[btw]", 5) == 0)
     return LINE_STYLE_AI;
   if (strncmp (text, "[You]", 5) == 0 || strncmp (text, "[steer]", 7) == 0)

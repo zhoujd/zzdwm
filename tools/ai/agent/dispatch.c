@@ -478,7 +478,10 @@ handle_grep (ToolCall *call, const char *scope_root, char *steer)
   (void) steer;
 
   snprintf (what, sizeof (what), "%.200s in %.380s", call->pattern, call->path);
-  print_labeled_data ("\n[AI greps]: ", what);
+  if (search_engine_external ())
+    print_labeled_data ("\n[AI greps (rg)]: ", what);
+  else
+    print_labeled_data ("\n[AI greps]: ", what);
   if (tool_grep (scope_root, call->path, call->pattern, call->glob, call->case_fold, call->context, &tool)
         < 0
       || tool.failed)
@@ -503,7 +506,10 @@ handle_find_files (ToolCall *call, const char *scope_root, char *steer)
   (void) steer;
 
   snprintf (what, sizeof (what), "%.120s in %.380s", call->glob, call->path);
-  print_labeled_data ("\n[AI finds files]: ", what);
+  if (search_engine_external ())
+    print_labeled_data ("\n[AI finds files (fd)]: ", what);
+  else
+    print_labeled_data ("\n[AI finds files]: ", what);
   if (tool_find_files (scope_root, call->path, call->glob, call->find_type, &tool) < 0 || tool.failed)
     {
       print_data_line (tool.status, strlen (tool.status));
