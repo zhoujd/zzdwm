@@ -52,10 +52,10 @@ eighths (`[auto-steer: final zero-edit warning sent after N rounds]`) —
 each riding exactly one request as a pinned block, each asking for
 edits while leaving the read-only escape open: an investigative task is
 invited to answer directly, never pressed into fabricating changes.
-The final warning splits by mode — an interactive run may stop and
-check in with the user on how to proceed, while a one-shot run is told
-outright not to stop for confirmation and to land the patch or emit
-its final report. The
+The final warning splits by mode — an interactive run may use ask_user
+or simply stop to check in with the user on how to proceed, while a
+one-shot run is told outright not to stop for confirmation and to land
+the patch or emit its final report. The
 first landed edit silences every remaining nudge, and budgets of eight
 rounds or less skip them entirely. The ladder never refuses a call and
 never strips the tools array, so a legitimate multi-file audit or

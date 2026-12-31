@@ -672,9 +672,9 @@ add_steer_nudge (int tier, int round)
       else
         snprintf (message, sizeof (message),
                   "SYSTEM NOTICE: %d tool rounds elapsed with zero edits landed. Either apply "
-                  "a concrete patch immediately, or stop and check in with the user on how "
-                  "to proceed (or answer directly if the request is read-only). No further "
-                  "edit warnings until the round budget.",
+                  "a concrete patch immediately, or use ask_user (or stop) to check in with "
+                  "the user on how to proceed (or answer directly if the request is read-only). "
+                  "No further edit warnings until the round budget.",
                   round);
       print_formatted ("[auto-steer: final zero-edit warning sent after %d rounds]\n", round);
     }
