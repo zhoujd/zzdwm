@@ -41,34 +41,18 @@ run. `/model <name>` switches models from the next request on — the
 conversation history stays, only the request header changes — and bare
 `/model` names the current one. Like `-m`, it does not persist: a new run
 starts from `AI_MODEL`/`DEFAULT_MODEL`.
-`/wrapup [n|off]` re-points the wrap-up grace — the runtime twin of
-`AI_WRAPUP_ROUNDS`, read when the grace starts: a line at the `[You]`
-prompt sets the next turn's, and one typed while a round runs executes
-at the next break and re-points the turn in flight while its budget
-still runs. Bare `/wrapup` reports the grace in flight
-(`[wrapup: 16 rounds]`), a count re-points it (`[wrapup: 32 rounds
-from the next grace]`), `off` collapses the grace to the single
-toolless final request for the session,
+`/wrapup [n|off]` re-points the wrap-up grace from the next prompt on —
+the runtime twin of `AI_WRAPUP_ROUNDS`, read where a turn's ladder
+re-arms, so a line typed while a round runs is steering, never a
+mid-turn switch. Bare `/wrapup` reports the grace in flight
+(`[wrapup: 16 rounds]`), a count re-points it (`[wrapup: 32 rounds from
+the next prompt]`), `off` collapses the grace to the single toolless
+final request for the session,
 and anything else is refused with the accepted range. Like `/model` it
 does not persist: a new run starts from the setting's value. The budget
 itself (`AI_TOOL_ROUNDS`) stays startup-only; [Steering and
 Interruption](steering.md) holds the ladder the grace rides and the
 marks per setting pair.
-
-The state commands share `/btw`'s live reach: `/force`, `/quiet`,
-`/ask`, `/model`, and `/wrapup` typed as live steering execute at the
-next break between requests instead of riding to the model as steering
-text, and one typed as a one-letter decision menu's answer — the
-command and patch approvals, the post-command steer menu — runs on the
-spot with the menu re-prompting for the decision still pending, each
-path keeping its prompt-loop boundary — a bare `/force` runs, a
-`/force now` stays steering at a break and is merely an invalid answer
-at a menu, as it would stay a plain prompt at the
-`[You]` line. A queue holding nothing but command lines leaves the next
-request free of steering text, and the TUI records the command by its
-notice, not a `[You]` row — `/btw` keeps its row, the question's only
-display. An interrupt on the way to that break leaves
-the lines steering text, and `/help` names the set that runs there.
 
 `/status` answers "where does this run stand" at the idle prompt — the
 terminal's and the TUI's alike: the workspace root a `-C` run is scoped
@@ -95,9 +79,8 @@ malformed reply reports a plain error and nothing else, and bare `/btw`
 prints a usage hint. The command works wherever a line can be typed: at the
 `[You]` prompt, as a live steering line while a request or command runs — it
 executes at the next break between requests, so the answer arrives without
-interrupting the run — at the `[steer]:` prompts, whose text is filtered
-the same way, and as a decision menu's answer, where it runs on the spot;
-the line never joins the steering the model receives. An
+interrupting the run — and at the `[steer]:` prompts, whose text is filtered
+the same way; the line never joins the steering the model receives. An
 interrupt that stops the request or command on the way to that break takes
 the break instead: the line stays steering text and the turn unwinds as it
 would without the command. The

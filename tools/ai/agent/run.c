@@ -1035,12 +1035,6 @@ run_command_decision (ToolCall *call, int *run, char *steer, size_t steer_capaci
         }
       if ((choice[0] == 'n' || choice[0] == 'q') && choice[1] == 0)
         return choice[0] == 'q' ? -1 : 0;
-      /* A whitelisted command line is not an answer but runs anyway —
-         the decision is still pending, so the menu re-prompts after
-         its notice. /force here flips the mode the same keystroke
-         would flip at the [You] prompt. */
-      if (run_steered_command (choice, strlen (choice)))
-        continue;
      print_formatted ("Please answer a, e, s, n, t, f, or q.\n");
     }
 }
@@ -1080,10 +1074,6 @@ run_patch_decision (int *run, char *steer, size_t steer_capacity)
         }
       if ((choice[0] == 'n' || choice[0] == 'q') && choice[1] == 0)
         return choice[0] == 'q' ? -1 : 0;
-      /* A whitelisted command line runs and the decision stays
-         pending, so the menu re-prompts. */
-      if (run_steered_command (choice, strlen (choice)))
-        continue;
       print_formatted ("Please answer a, s, n, f, or q.\n");
     }
 }
@@ -1125,10 +1115,6 @@ run_stop_decision (int *run, char *steer, size_t steer_capacity)
         }
       if ((choice[0] == 'n' || choice[0] == 'q') && choice[1] == 0)
         return choice[0] == 'q' ? -1 : 0;
-      /* A whitelisted command line runs and the decision stays
-         pending, so the menu re-prompts. */
-      if (run_steered_command (choice, strlen (choice)))
-        continue;
       print_formatted ("Please answer a, s, n, f, or q.\n");
     }
 }
@@ -1157,13 +1143,6 @@ run_post_execution_steer (char *steer, size_t capacity)
             continue;
           return 0;
         }
-      /* A whitelisted command line typed here — /force between one
-         request and the next, the moment a human is already at a
-         break — runs and the menu re-prompts, where it used to die as
-         an invalid answer with nothing but the TUI's [You] row
-         suggesting it had been heard. */
-      if (run_steered_command (answer, strlen (answer)))
-        continue;
       print_formatted ("Please answer s, Enter, or q.\n");
     }
 }

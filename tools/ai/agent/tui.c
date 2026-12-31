@@ -1577,33 +1577,6 @@ write_all (int file_descriptor, const char *data, size_t length)
   return 0;
 }
 
-/* A line the backend will run as a state command wherever it lands —
-   queued live steering run at the next break, or an unrecognized
-   answer at a one-letter decision menu run on the spot: the same
-   boundary shapes run_steered_command in ai.c matches, mirrored here
-   because the echo decision happens at submit time, before the
-   backend classifies the line. /btw is deliberately absent: its row
-   is the question's record, so it keeps the [You] echo the state
-   commands shed. Keep the two lists in step. */
-static int
-state_command_line (const char *line)
-{
-  size_t length = strlen (line);
-
-  if (length == 6
-      && (strncmp (line, "/force", 6) == 0 || strncmp (line, "/quiet", 6) == 0))
-    return 1;
-  if (length == 4 && strncmp (line, "/ask", 4) == 0)
-    return 1;
-  if (length >= 6 && strncmp (line, "/model", 6) == 0
-      && (length == 6 || line[6] == ' '))
-    return 1;
-  if (length >= 7 && strncmp (line, "/wrapup", 7) == 0
-      && (length == 7 || line[7] == ' ' || line[7] == '\t'))
-    return 1;
-  return 0;
-}
-
 static void
 submit_input (int agent_stdin, const char *line)
 {
@@ -1621,13 +1594,6 @@ submit_input (int agent_stdin, const char *line)
     }
   if (length != 0)
     {
-      if (state_command_line (line))
-        /* A state command never becomes a message the model receives —
-           it runs at the next break, at the decision menu waiting for
-           an answer, or at the idle prompt — and its own notice
-           ([force mode is now ...], [wrapup: N rounds ...]) is the
-           whole record, so no [You] row. */
-        return;
       if (prompt_cue_pending)
         /* The turn prompt's cue row is already the last thoughts line;
            the echo adds only the text beneath it. */

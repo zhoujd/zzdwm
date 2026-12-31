@@ -720,7 +720,7 @@ class ToolTests(AgentHarness):
             "/wrapup 2\n\ndiagnose\n\n/exit\n\n",
             tool_rounds="4",
         )
-        self.assertIn("[wrapup: 2 rounds from the next grace]", result.stdout)
+        self.assertIn("[wrapup: 2 rounds from the next prompt]", result.stdout)
         self.assertIn("[wrap-up grace entered: 1 request left]", result.stdout)
         self.assertIn("done", result.stdout)
         self.assertEqual(len(endpoint.requests), 5)
@@ -736,7 +736,7 @@ class ToolTests(AgentHarness):
             "/wrapup off\n\ndiagnose\n\n/exit\n\n",
             tool_rounds="4",
         )
-        self.assertIn("[wrapup: off from the next grace]", result.stdout)
+        self.assertIn("[wrapup: off from the next prompt]", result.stdout)
         self.assertIn("[wrap-up grace entered: 1 request left]", result.stdout)
         self.assertIn("done", result.stdout)
         self.assertIn("[AI request active, round 1/4, patch 0]", result.stdout)
@@ -774,17 +774,6 @@ class ToolTests(AgentHarness):
         self.assertIn(
             "/btw <question> ask the model a side question", result.stdout
         )
-        self.assertEqual(endpoint.requests, [])
-
-    def test_help_lists_live_steering_command_whitelist(self):
-        result, endpoint = self.run_agent(
-            [text_response("unused")],
-            "/help\n\n/exit\n\n",
-        )
-        self.assertIn("While AI works, /force, /quiet, /ask, /model, /wrapup, "
-                      "and /btw", result.stdout)
-        self.assertIn("run as commands at the next break; every other line "
-                      "steers the model.", result.stdout)
         self.assertEqual(endpoint.requests, [])
 
     def test_help_lists_export_command(self):
