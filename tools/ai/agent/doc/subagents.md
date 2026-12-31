@@ -8,7 +8,12 @@ the inherited `AI_*` environment plus `AI_SUBAGENT=1`, an empty context, and
 the same 24-message window. The child's whole stdout — final answer plus its
 `[usage]` line, so the delegation cost is visible — streams live to the
 terminal and becomes the tool result, tail-bounded like command output, so the
-parent's window keeps only the answer. On a terminal the child's own approval
+parent's window keeps only the answer. The child's last line is a
+parting report, `[subagent] landed N edit(s)`: the parent's task drain
+reads it and adds the child's landed edits to its own patch count, so
+the working indicators and the zero-edit ladder count a delegation's
+edits the moment the slot settles. A child killed by the timeout or a
+crash prints no report and counts as zero. On a terminal the child's own approval
 prompts reach the human through `/dev/tty` (output interleaves on screen);
 under the TUI no safe routing exists, so an allowed task runs the child with
 `--no-shell` unless full access was granted with `f`. Depth is limited to one

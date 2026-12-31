@@ -2108,5 +2108,18 @@ ai_main (int argc, char **argv)
       msg_print_usage_summary ();
       print_formatted ("\n[bye]\n");
     }
+  if (one_shot && subagent_depth)
+    {
+      /* A delegated child's parting report: the edits it landed. The
+         parent's task drain reads this line back out of the captured
+         output tail, so a delegation's landed edits join this
+         conversation's patch count — the working indicators and the
+         zero-edit ladder see them the moment the slot settles. This is
+         the child's last output line, so the bounded tail always still
+         holds it; a child that dies without reaching here reports
+         nothing and counts as zero. */
+      print_formatted ("[subagent] landed %d edit(s)\n",
+                       dispatch_patches_applied ());
+    }
   return 0;
 }

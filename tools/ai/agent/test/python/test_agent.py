@@ -2549,6 +2549,56 @@ class AgentTests(AgentHarness):
         with open(os.path.join(workspace, "new.txt")) as handle:
             self.assertEqual(handle.read(), "fresh\n")
 
+    def test_subagent_landed_edits_join_the_patch_count(self):
+        # A delegation's edits count through the child's parting
+        # report: the task drain reads the child's final
+        # "[subagent] landed N edit(s)" line out of the bounded output
+        # tail and adds it to the conversation's counter, so the
+        # banner's patch segment reads the delegation's work from the
+        # next round on, and the zero-edit ladder stays silent for a
+        # turn whose only landed edit lives in the child. Budget 12
+        # puts the advisory marks at rounds 1, 3, and 4: the read-only
+        # round 1 fires the gentle nudge before the delegation runs,
+        # and the child's landed edit silences the firm and final
+        # checkpoints the later rounds reach.
+        workspace = self.make_workspace({})
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("list_dir", {"path": "."}),
+                named_tool_response("task", {"prompt": "create made.txt"}),
+                named_tool_response("write_file", {"path": "made.txt", "content": "fresh\n"}),
+                text_response("subagent done"),
+                named_tool_response("list_dir", {"path": "."}),
+                named_tool_response("list_dir", {"path": "."}),
+                text_response("all done"),
+            ],
+            "delegate\n\n/exit\n\n",
+            tool_rounds="12",
+            workspace=workspace,
+            full_access=True,
+            timeout=30,
+        )
+        # The child's parting report streams live to the terminal...
+        self.assertIn("subagent done", result.stdout)
+        self.assertIn("[subagent] landed 1 edit(s)", result.stdout)
+        # ...and rides the tool result the model reads.
+        tool_reply = self.tool_replies(endpoint, 4)[-1]
+        self.assertIn("exit status 0", tool_reply["content"])
+        self.assertIn("[subagent] landed 1 edit(s)", tool_reply["content"])
+        # Only the pre-delegation gentle nudge fires; the firm and
+        # final checkpoints at rounds 3 and 4 pass with edits counted.
+        self.assertEqual(result.stdout.count("[auto-steer"), 1)
+        self.assertIn("[auto-steer: gentle nudge sent after 1 rounds]", result.stdout)
+        # The banner counts the delegation's edit from round 3 on,
+        # keeping the gentle nudge's notice count.
+        self.assertIn("[AI request active, round 3/12 n1, patch 1]", result.stdout)
+        self.assertIn("[AI request active, round 4/12 n1, patch 1]", result.stdout)
+        # Parent rounds 1-5 plus the child's two requests.
+        self.assertEqual(len(endpoint.requests), 7)
+        with open(os.path.join(workspace, "made.txt")) as handle:
+            self.assertEqual(handle.read(), "fresh\n")
+        self.assertIn("all done", result.stdout)
+
     def test_stall_ladder_scales_with_the_budget(self):
         # Budget 18 moves the marks with it — gentle at 2, firm at 4,
         # final blame at 6 — one step up from the budget-12 marks of

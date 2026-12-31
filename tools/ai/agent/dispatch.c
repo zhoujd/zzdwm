@@ -37,7 +37,9 @@ static int landlock_enabled = 1;
 static int subagent_depth;
 static int ask_user_enabled = 1;
 
-/* Successful search_replace and write_file calls. The round-budget
+/* Successful search_replace and write_file calls, plus the landed
+   edits drained subagents report through their parting
+   "[subagent] landed N edit(s)" line. The round-budget
    ladder in ai.c reads it through dispatch_patches_applied, only the
    conversation reset clears it through dispatch_reset_patches — a
    landed edit counts for the whole conversation, so the indicators
@@ -829,6 +831,56 @@ handle_job (ToolCall *call, const char *scope_root, char *steer)
   return toolcall_append_result (call, "Error: job call without an action; use start, status, stop, or list.");
 }
 
+/* The delegated child's parting report, read back out of the drained
+   output tail: the count it landed through search_replace and
+   write_file, printed as the child's final output line so the
+   sliding capture always still holds it. Only a full
+   "[subagent] landed N edit(s)" line parses — echoed text that merely
+   mentions the marker never counts — and the last full match wins. A
+   child that never prints it (killed, timed out, crashed) reports
+   zero; the parent never guesses. */
+static int
+child_landed_edits (const char *output)
+{
+  static const char marker[] = "[subagent] landed ";
+  static const char suffix[] = " edit(s)";
+  const char *line = output;
+  int edits = 0;
+
+  while (*line != 0)
+    {
+      const char *end = strchr (line, '\n');
+      size_t length = end != NULL ? (size_t) (end - line) : strlen (line);
+
+      if (length > (sizeof (marker) - 1) + (sizeof (suffix) - 1)
+          && memcmp (line, marker, sizeof (marker) - 1) == 0
+          && memcmp (line + length - (sizeof (suffix) - 1), suffix,
+                     sizeof (suffix) - 1) == 0)
+        {
+          char digits[10];
+          size_t count = 0;
+
+          /* Nine digits keep atoi in range even on a garbled line. */
+          while (count < sizeof (digits) - 1
+                 && line[sizeof (marker) - 1 + count] >= '0'
+                 && line[sizeof (marker) - 1 + count] <= '9')
+            {
+              digits[count] = line[sizeof (marker) - 1 + count];
+              count++;
+            }
+          if (count > 0)
+            {
+              digits[count] = 0;
+              edits = atoi (digits);
+            }
+        }
+      if (end == NULL)
+        break;
+      line = end + 1;
+    }
+  return edits;
+}
+
 /* Collect the fanned-out subagents: every settled slot hands its result
    to the call that spawned it, in spawn order, so the conversation reads
    the results in the order the model asked for them. One drain offers
@@ -856,6 +908,11 @@ drain_task_slots (char *steer)
                          &timed_out, &transcript)
           != 1)
         break;
+      /* The child's parting count joins the conversation's landed-edit
+         counter here, so the patch segment and the zero-edit ladder
+         see a delegation's edits the moment the slot settles, not only
+         when the parent lands its own. */
+      patches_applied += child_landed_edits (output);
       /* A reserved transcript is the pointer that keeps the delegation's
          full run findable after this bounded output tail. */
       transcript_note[0] = 0;

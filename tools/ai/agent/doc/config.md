@@ -49,7 +49,8 @@ built-in defaults. The environment carries the same keys either way:
   the length on its toolless final one, and only appears once the turn
   is past its budget; the patch
   count is the conversation's landed edits — `search_replace` and
-  `write_file` alike, carried across turns so a follow-up prompt never
+  `write_file` alike, plus the landed edits a drained subagent reports,
+  carried across turns so a follow-up prompt never
   calls a landed file zero. A compaction fold runs between the turn's
   rounds and keeps the segments — the counter reads the rounds
   consumed so far, holding there until the turn's next request

@@ -56,7 +56,9 @@ The final warning splits by mode — an interactive run may use ask_user
 or simply stop to check in with the user on how to proceed, while a
 one-shot run is told outright not to stop for confirmation and to land
 the patch or emit its final report. The
-first landed edit silences the ladder for the rest of the conversation —
+first landed edit — the parent's own, or one landed through a drained
+subagent's parting report — silences the ladder for the rest of the
+conversation —
 the count a later turn reads never resets to zero — and budgets of eight
 rounds or less skip them entirely. The ladder never refuses a call and
 never strips the tools array, so a legitimate multi-file audit or
