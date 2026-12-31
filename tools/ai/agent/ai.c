@@ -512,27 +512,99 @@ handle_btw_command (char *question)
   return 0;
 }
 
-/* A /btw line typed while the agent works is a command, not a
-   direction for the model. Live steering is the natural home for a
-   side question - the model is busy, the human wants an answer beside
-   the run - but the queue's consumers wrap every line they drain in
-   HUMAN STEERING text, which would hand the slash command to the model
-   to interpret instead of running it. This filter runs at those drain
-   breaks, where no request can be in flight, and each line beginning
-   /btw runs the side question right there. The boundary matches the
-   [You] prompt exactly - the text after the first space is the
-   question, any other shape prints the usage hint - so one rule holds
-   wherever a line can be typed: the prompt, live steering, and the
-   [steer]: prompts whose text rides the same blob. The handler owns
-   its own failure and cancel lines, so a failed or cancelled side
-   question never fails the steering around it. A pending interrupt
-   claims the break: the flags an ESC or SIGINT left behind while the
-   command or request ran mean the run is unwinding, not continuing,
-   so the /btw lines stay steering text - executing one would post a
-   request already doomed, and its ESC-cancel branch would clear the
-   flags the unwind still needs. */
+/* The command whitelist the drain filter below runs: commands that
+   ask nothing of the conversation, so a line typed while the agent
+   works flips its switch at the next break instead of riding to the
+   model as steering text. Declared here because their prompt-loop
+   bodies live far below the filter. */
+static void handle_force_command (void);
+static void handle_quiet_command (void);
+static int handle_ask_command (int ask_user_enabled);
+static void handle_model_command (char *name);
+static void handle_wrapup_command (char *argument);
+
+/* /force: full access on or off, the same flip the [You] prompt's
+   /force makes. */
 static void
-run_steered_btw_commands (char *steering)
+handle_force_command (void)
+{
+  full_access = !full_access;
+  print_formatted ("[force mode is now %s]\n",
+                   full_access ? "ON; commands run without approval" : "OFF");
+}
+
+/* One whitelisted command's share of a drain break: the line's shape
+   is checked exactly as the prompt loop checks it — the bare commands
+   take no argument, the prefix commands one beginning with a space or
+   tab — so /forceline is steering text at the break exactly as it is
+   a plain prompt at the [You] line. Returns whether the line ran.
+
+   The one-letter decision menus in run.c share it, so a /force typed
+   at an approval or steer prompt runs instead of dying as an invalid
+   answer. */
+int
+run_steered_command (char *line, size_t length)
+{
+  if (length >= 4 && memcmp (line, "/btw", 4) == 0)
+    {
+      if (length == 4 || line[4] != ' ')
+        print_formatted ("usage: /btw <question> asks the model one side question\n");
+      else
+        handle_btw_command (line + 5);
+      return 1;
+    }
+  if (length == 6 && memcmp (line, "/force", 6) == 0)
+    {
+      handle_force_command ();
+      return 1;
+    }
+  if (length == 6 && memcmp (line, "/quiet", 6) == 0)
+    {
+      handle_quiet_command ();
+      return 1;
+    }
+  if (length == 4 && memcmp (line, "/ask", 4) == 0)
+    {
+      ask_user_enabled = handle_ask_command (ask_user_enabled);
+      return 1;
+    }
+  if (length >= 6 && memcmp (line, "/model", 6) == 0
+      && (length == 6 || line[6] == ' '))
+    {
+      handle_model_command (line + 6);
+      return 1;
+    }
+  if (length >= 7 && memcmp (line, "/wrapup", 7) == 0
+      && (length == 7 || line[7] == ' ' || line[7] == '\t'))
+    {
+      handle_wrapup_command (line + 7);
+      return 1;
+    }
+  return 0;
+}
+
+/* A slash line typed while the agent works is a command, not a
+   direction for the model — for the commands that ask nothing of the
+   conversation. Live steering's consumers wrap every drained line in
+   HUMAN STEERING text, which would hand the slash line to the model to
+   interpret instead of running it, so this filter runs at those drain
+   breaks, where no request can be in flight, and each whitelisted
+   line executes right there: /btw asks its side question, and the
+   state commands — /force, /quiet, /ask, /model, /wrapup — flip their
+   switches for the rest of the run, /model answering the next request
+   and /wrapup the grace the turn reads when its budget is spent. The
+   boundary matches the [You] prompt exactly, so one rule holds
+   wherever a line can be typed: the prompt, live steering, and the
+   [steer]: prompts whose text rides the same blob. The handlers own
+   their own failure and cancel lines, so a failed or cancelled command
+   never fails the steering around it. A pending interrupt claims the
+   break: the flags an ESC or SIGINT left behind while the command or
+   request ran mean the run is unwinding, not continuing, so the lines
+   stay steering text — executing one would flip state the unwind never
+   asked for, and a /btw would post a request already doomed whose
+   ESC-cancel branch would clear the flags the unwind still needs. */
+static void
+run_steered_commands (char *steering)
 {
   char *read = steering;
   char *write = steering;
@@ -547,18 +619,21 @@ run_steered_btw_commands (char *steering)
         end++;
       wrapped = *end == '\n';
       length = (size_t)(end - read);
-      /* Terminate the line in place: the handler trims and JSON-escapes
-         the question from this very buffer, and the /btw line never
-         rejoins the steering text either way. */
+      /* Terminate the line in place: the handler trims its argument
+         from this very buffer, and an executed line never rejoins the
+         steering text either way. */
       read[length] = 0;
-      if (length >= 4 && strncmp (read, "/btw", 4) == 0 && !interrupted)
+      /* An empty line is the blank that completes a direction — typed
+         at the terminal or sent by the TUI's submit, whose newline pair
+         ends every line with one — so it is a terminator, never
+         content: dropped rather than kept, a blob whose every line ran
+         as a command leaves nothing to wrap, and no empty steering
+         message rides to the model after the header. */
+      if (!interrupted && run_steered_command (read, length))
         {
-          if (length == 4 || read[4] != ' ')
-            print_formatted ("usage: /btw <question> asks the model one side question\n");
-          else
-            handle_btw_command (read + 5);
+          /* The line ran as a command; it is gone from the steering. */
         }
-      else
+      else if (length != 0)
         {
           memmove (write, read, length);
           write += length;
@@ -570,20 +645,21 @@ run_steered_btw_commands (char *steering)
   *write = 0;
 }
 
-/* Drain queued live steering into `steer` with its /btw lines executed.
-   The filter runs first - `steer` may already hold steering composed at
-   an approval or post-execution prompt, whose lines deserve the same
-   command treatment - then the ring drains in, and the loop repeats
-   while the side questions keep queueing fresh steering: each one is
-   itself a request whose live-input window accepts lines. Returns -1
-   only when the joined steering outgrows the buffer, the failure
-   steering_append has always reported. */
+/* Drain queued live steering into `steer` with its whitelisted
+   command lines executed. The filter runs first - `steer` may already
+   hold steering composed at an approval or post-execution prompt,
+   whose lines deserve the same command treatment - then the ring
+   drains in, and the loop repeats while the side questions keep
+   queueing fresh steering: each one is itself a request whose
+   live-input window accepts lines. Returns -1 only when the joined
+   steering outgrows the buffer, the failure steering_append has
+   always reported. */
 static int
 drain_steering_lines (char *steer, size_t capacity)
 {
   for (;;)
     {
-      run_steered_btw_commands (steer);
+      run_steered_commands (steer);
       if (!steering_available ())
         return 0;
       if (steering_append (steer, capacity) < 0)
@@ -1325,7 +1401,17 @@ run_conversation_turn (void)
       if (!grace_entered && round >= max_tool_rounds)
         {
           grace_entered = 1;
+          /* The grace is read here, not at the turn's entry: a
+             /wrapup run at a mid-flight break re-points the runway
+             while the budget is still running, and the turn ends on
+             the grace the human asked for. */
+          grace_total = wrapup_rounds > 0
+                          ? (wrapup_rounds < max_tool_rounds / 4 ? wrapup_rounds : max_tool_rounds / 4)
+                          : 0;
+          if (grace_total == 0)
+            grace_total = 1;
           round_limit = max_tool_rounds + grace_total;
+          wrapup_limit = grace_total;
           enter_wrapup_grace (grace_total);
         }
       /* The hard stop: budget plus grace. A response that still wants
@@ -1684,14 +1770,14 @@ handle_model_command (char *name)
     }
 }
 
-/* Bare /wrapup reports the wrap-up grace; a count or off
-   re-points it from the next prompt on — the runtime twin of the
-   startup AI_WRAPUP_ROUNDS parse, which reads the setting once before
-   the loop. The value only matters at a turn's start, where the
-   ladder re-arms, and a line typed while a round runs steers instead
-   of commanding, so there is no mid-turn switch to race. Off collapses
-   the grace to the single toolless final request, never to a stop
-   without one: the final reply always exists. */
+/* Bare /wrapup reports the wrap-up grace; a count or off re-points
+   it — the runtime twin of the startup AI_WRAPUP_ROUNDS parse, which
+   reads the setting once before the loop. The grace is read when it
+   starts, so a line run at a mid-flight break (the drain filter's
+   whitelist) re-points the turn in flight while its budget still
+   runs, and one at the [You] prompt sets the next turn's. Off
+   collapses the grace to the single toolless final request, never to
+   a stop without one: the final reply always exists. */
 static void
 handle_wrapup_command (char *argument)
 {
@@ -1721,9 +1807,9 @@ handle_wrapup_command (char *argument)
     }
   wrapup_rounds = (int)rounds;
   if (wrapup_rounds > 0)
-    print_formatted ("[wrapup: %d rounds from the next prompt]\n", wrapup_rounds);
+    print_formatted ("[wrapup: %d rounds from the next grace]\n", wrapup_rounds);
   else
-    print_formatted ("[wrapup: off from the next prompt]\n");
+    print_formatted ("[wrapup: off from the next grace]\n");
 }
 
 static void
@@ -1749,7 +1835,10 @@ handle_help_command (void)
                    "/file <path>    attach a text file to the next prompt\n"
                    "@ <path>        same as /file\n"
                    "! <command>     run shell command\n"
-                   "/exit, /quit    exit\n");
+                   "/exit, /quit    exit\n"
+                   "\n"
+                   "While AI works, /force, /quiet, /ask, /model, /wrapup, and /btw\n"
+                   "run as commands at the next break; every other line steers the model.\n");
 }
 
 #define STATUS_TREE_LINES 10
@@ -1964,8 +2053,7 @@ ai_main (int argc, char **argv)
         }
       if (!one_shot && strcmp (prompt, "/force") == 0)
         {
-          full_access = !full_access;
-          print_formatted ("[force mode is now %s]\n", full_access ? "ON; commands run without approval" : "OFF");
+          handle_force_command ();
           continue;
         }
       if (!one_shot && strcmp (prompt, "/quiet") == 0)

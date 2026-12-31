@@ -63,6 +63,15 @@ int steering_multiline_keys_active (void);
    plain blocking wait. */
 void steering_set_idle_hook (void (*hook) (void));
 
+/* Run one line as a whitelisted state command — the same shapes the
+   [You] prompt loop accepts — and return whether it ran. The drain
+   filter in ai.c calls it per queued line, and the one-letter decision
+   menus in run.c call it on an unrecognized answer, so a /force typed
+   at an approval or steer prompt runs on the spot instead of dying as
+   an invalid answer. A line that runs may be edited in place (the
+   argument trims), so callers pass a buffer they can spare. */
+int run_steered_command (char *line, size_t length);
+
 /* Read one line (`steering_read_multiline`) or a multi-line block from
    stdin into `buffer`, printing the prompts; return 0, or -1 on EOF or
    when the input cannot fit. The interactive variants fall back to

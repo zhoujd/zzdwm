@@ -1959,6 +1959,210 @@ class TuiTests(AgentHarness):
         # C-Q is the one-press exit; F1 needs a pair now.
         subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
 
+    def test_tui_live_command_hides_the_you_echo(self):
+        # A whitelisted command typed while the request runs is a command,
+        # not a message to the model: the TUI forwards it without the
+        # [You] row a steering direction gets, and the notice the command
+        # prints — [force mode is now ...] — is its only trace, so the
+        # thoughts pane never reads as if the model had been sent /force.
+        # The prompt's own echo keeps its row, proving the rule is
+        # command-specific.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the live command echo")
+        server = f"ai-tui-live-command-{os.getpid()}"
+        endpoint = Endpoint([text_response("done")], delay=3)
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = self.child_env()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "5",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "24",
+                "-s", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+
+        def pane_text():
+            return subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True, capture_output=True, text=True, timeout=5,
+            ).stdout
+
+        deadline = time.monotonic() + 5
+        startup = ""
+        while time.monotonic() < deadline:
+            startup = pane_text()
+            if "command timeout" in startup:
+                break
+            time.sleep(0.2)
+        self.assertIn("command timeout", startup, f"startup banner missing:\n{startup}")
+        subprocess.run(["tmux", "send-keys", "-t", server, "diagnose"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        # The endpoint's delay holds the request open, so the input pane
+        # belongs to live steering while the command is typed.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if "Live steering" in pane_text():
+                break
+            time.sleep(0.2)
+        subprocess.run(["tmux", "send-keys", "-t", server, "/force"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 10
+        landed = ""
+        while time.monotonic() < deadline:
+            landed = pane_text()
+            if "[force mode is now ON" in landed and "done" in landed:
+                break
+            time.sleep(0.2)
+        self.assertIn(
+            "[force mode is now ON", landed, f"command notice missing:\n{landed}"
+        )
+        self.assertIn("done", landed, f"response missing:\n{landed}")
+        self.assertIn("diagnose", landed, f"prompt echo missing:\n{landed}")
+        rows = [
+            line[1:].rstrip("│").rstrip()
+            for line in landed.splitlines()
+            if line.startswith("│")
+        ]
+        # The startup banner's approval list ("trust/force/refuse")
+        # legitimately carries the substring, so the check is row-level:
+        # an echo would give the command its own row, as "diagnose" has.
+        self.assertFalse(
+            any(row.startswith("/force") for row in rows),
+            f"command echoed as its own row:\n{landed}",
+        )
+        # The prompt's echo and the end-of-response cue are the only [You]
+        # rows: the command added none.
+        self.assertEqual(
+            landed.count("[You]:"), 2, f"unexpected [You] row count:\n{landed}"
+        )
+        # C-Q is the one-press exit; F1 needs a pair now.
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
+
+    def test_tui_command_at_steer_menu_runs_and_leaves_no_row(self):
+        # The [s]teer menu that waits between requests is the other place
+        # a command line lands: it must run there — the notice prints
+        # while the menu is up — and the thoughts pane must not gain a
+        # [You] row for it, while the real direction queued during the
+        # request keeps its row: the echo marks messages, not commands.
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for the steer menu command")
+        server = f"ai-tui-menu-command-{os.getpid()}"
+        endpoint = Endpoint(
+            [tool_response("printf 'out\\n'"), text_response("done")], delay=2
+        )
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        quiet_tmux_kill_server()
+        self.addCleanup(quiet_tmux_kill_server)
+        environment = self.child_env()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "5",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        subprocess.run(
+            [
+                "tmux", "-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "30",
+                "-s", server, TUI_EXECUTABLE, "tui",
+            ],
+            env=environment,
+            check=True,
+            timeout=5,
+        )
+        self.addCleanup(quiet_tmux_kill_session, server)
+
+        def pane_text():
+            return subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", server],
+                check=True, capture_output=True, text=True, timeout=5,
+            ).stdout
+
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if "command timeout" in pane_text():
+                break
+            time.sleep(0.2)
+        subprocess.run(["tmux", "send-keys", "-t", server, "diagnose"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        # Round 1's request holds 2s: queue a real direction so the
+        # [s]teer menu appears once the command settles.
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            if "Live steering" in pane_text():
+                break
+            time.sleep(0.2)
+        subprocess.run(["tmux", "send-keys", "-t", server, "go on"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        # The approval menu, then allow.
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if "Command decision" in pane_text():
+                break
+            time.sleep(0.2)
+        subprocess.run(["tmux", "send-keys", "-t", server, "a"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        # The [s]teer menu: /force typed as its answer.
+        deadline = time.monotonic() + 8
+        menu = ""
+        while time.monotonic() < deadline:
+            menu = pane_text()
+            if "Next request" in menu:
+                break
+            time.sleep(0.2)
+        self.assertIn("Next request", menu, f"steer menu never appeared:\n{menu}")
+        subprocess.run(["tmux", "send-keys", "-t", server, "/force"], check=True)
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 8
+        notice = ""
+        while time.monotonic() < deadline:
+            notice = pane_text()
+            if "[force mode is now ON" in notice:
+                break
+            time.sleep(0.2)
+        # Enter past the re-prompted menu, then the final response.
+        subprocess.run(["tmux", "send-keys", "-t", server, "Enter"], check=True)
+        deadline = time.monotonic() + 12
+        landed = ""
+        while time.monotonic() < deadline:
+            landed = pane_text()
+            if "[AI Response]:" in landed:
+                break
+            time.sleep(0.2)
+        self.assertIn(
+            "[force mode is now ON; commands run without approval]", landed,
+            f"command notice missing at the steer menu:\n{landed}",
+        )
+        self.assertIn("[AI Response]:", landed, f"turn never finished:\n{landed}")
+        self.assertIn("go on", landed, f"queued direction echo missing:\n{landed}")
+        rows = [
+            line[1:].rstrip("│").rstrip()
+            for line in landed.splitlines()
+            if line.startswith("│")
+        ]
+        self.assertFalse(
+            any(row.startswith("/force") for row in rows),
+            f"command echoed as its own row:\n{landed}",
+        )
+        # C-Q is the one-press exit; F1 needs a pair now.
+        subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
+
     def test_tui_long_prompt_echo_keeps_its_wrapped_rows(self):
         # A prompt long enough to soft-wrap in the input window is still one
         # logical line, and the [You] echo must wrap it into width-fitted

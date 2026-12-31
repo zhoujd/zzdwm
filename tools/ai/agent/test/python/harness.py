@@ -562,6 +562,7 @@ class AgentHarness(unittest.TestCase):
             ),
             "PATH": os.environ["PATH"],
         }
+        settings.update(kwargs.pop("extra_env", {}))
         command = [EXECUTABLE]
         if kwargs.pop("full_access", False):
             command.append("--full-access")

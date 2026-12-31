@@ -19,8 +19,20 @@ execution, between one round and the next, or after the turn's final response
 interrupt that stops the command or request ahead of that break takes the
 break instead: the line stays steering text and the turn unwinds without the
 command. See
-[Commands and Approvals](commands.md). Other slash commands still belong to
-the `[You]` prompt; typed as live steering, they are steering text.
+[Commands and Approvals](commands.md). The state commands — `/force`,
+`/quiet`, `/ask`, `/model`, `/wrapup` — run at the same break: typed as
+live steering they flip their switches for the rest of the run, `/model`
+answering the next request and `/wrapup` the grace the turn reads when
+its budget is spent, and one typed as a one-letter decision menu's
+answer — an approval menu, the post-command steer menu — runs on the
+spot with the menu re-prompting for the decision still pending. Every
+other slash command still belongs to the
+`[You]` prompt; typed as live steering, it is steering text. The blank
+line that completes a direction is a terminator, never content — a queue
+of nothing but command lines leaves no steering message on the next
+request — and the TUI gives a queued state command no `[You]` row: the
+notice it prints is the record. `/btw` keeps its row — without it the
+question would leave no trace on screen.
 
 When the model asks to run a `git commit`, the approval prompt shows what
 would land before you answer: a `[staged]:` line, taken from a read-only
