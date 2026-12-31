@@ -1256,18 +1256,18 @@ run_conversation_turn (void)
   /* The working indicators name the round in flight: this turn's
      first request is round 1, and the limits ride along so every
      later round of the turn publishes them too. The wrapup pair names
-     the grace length in requests past the budget, and the patch count
-     starts at zero — landed edits count per turn, like the ladder
-     that reads them. */
+     the grace length in requests past the budget. */
   round_current = 1;
   round_limit = max_tool_rounds;
   wrapup_limit = grace_total;
   wrapup_current = 0;
   wrapup_notices = 0;
-  /* The ladder is per-turn: a fresh prompt starts a fresh count of
-     landed edits, and neither a countdown pin nor a toolless final
-     request from the last turn can leak into this one's requests. */
-  dispatch_reset_patches ();
+  /* The wrapup pin and the toolless-final flag are per-turn — nothing
+     from the last turn's grace leaks into this one's requests — while
+     the patch count the indicators print stays conversation-scoped:
+     edits landed in an earlier turn keep counting, so a landed file
+     never reads as zero and the zero-edit ladder stays silent for the
+     rest of the conversation once any edit lands. */
   msg_note_wrapup (0);
   request_set_final_reply (0);
   if (transport_call_endpoint_threaded (&response_start, response_storage) < 0)

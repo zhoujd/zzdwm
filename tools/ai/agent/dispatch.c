@@ -37,11 +37,13 @@ static int landlock_enabled = 1;
 static int subagent_depth;
 static int ask_user_enabled = 1;
 
-/* Successful search_replace and write_file calls this turn. The
-   round-budget ladder in ai.c reads it through
-   dispatch_patches_applied, the conversation reset and each turn's
-   start clear it through dispatch_reset_patches, and the working
-   indicators print it as the patch segment. */
+/* Successful search_replace and write_file calls. The round-budget
+   ladder in ai.c reads it through dispatch_patches_applied, only the
+   conversation reset clears it through dispatch_reset_patches — a
+   landed edit counts for the whole conversation, so the indicators
+   never call a landed file zero and the zero-edit ladder stays silent
+   once any edit lands — and the working indicators print it as the
+   patch segment. */
 static int patches_applied;
 
 /* ai.c's line-aware steering drain, registered once at setup: queued

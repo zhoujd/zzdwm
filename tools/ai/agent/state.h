@@ -68,7 +68,7 @@ extern bool full_access;
    omitted). wrapup_notices counts the ladder's notices so far this turn
    — the three advisory nudges and the grace's entry — never reset
    within the turn. The patch count the indicators show comes from
-   dispatch_patches_applied, the turn's landed edits. All written by
+   dispatch_patches_applied, the conversation's landed edits. All written by
    ai.c before each request, all main-thread only. */
 extern int round_current;
 extern int round_limit;

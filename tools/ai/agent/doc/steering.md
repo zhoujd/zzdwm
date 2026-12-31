@@ -44,8 +44,8 @@ Steering also runs without you. A reasoning model re-thinks from scratch
 every round, so a complex turn can drift into endless information
 collection until the round limit cuts it off mid-stride with no answer at
 all; the round-budget ladder steers such a turn on its own, in the
-harness's voice the steering notices use. A turn with zero edits landed
-hears three advisory nudges — gentle at an eighth of the budget
+harness's voice the steering notices use. A turn in a conversation that
+has landed no edits hears three advisory nudges — gentle at an eighth of the budget
 (`[auto-steer: gentle nudge sent after N rounds]`), firm at a quarter
 (`[auto-steer: firm nudge sent after N rounds]`), final blame at three
 eighths (`[auto-steer: final zero-edit warning sent after N rounds]`) —
@@ -56,7 +56,8 @@ The final warning splits by mode — an interactive run may use ask_user
 or simply stop to check in with the user on how to proceed, while a
 one-shot run is told outright not to stop for confirmation and to land
 the patch or emit its final report. The
-first landed edit silences every remaining nudge, and budgets of eight
+first landed edit silences the ladder for the rest of the conversation —
+the count a later turn reads never resets to zero — and budgets of eight
 rounds or less skip them entirely. The ladder never refuses a call and
 never strips the tools array, so a legitimate multi-file audit or
 refactor runs uninterrupted and the provider's prefix prompt cache

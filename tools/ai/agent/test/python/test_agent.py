@@ -2519,6 +2519,36 @@ class AgentTests(AgentHarness):
         with open(os.path.join(workspace, "app.txt")) as handle:
             self.assertEqual(handle.read(), "new\n")
 
+    def test_patch_count_persists_across_turns(self):
+        # The patch segment is conversation-scoped: an edit landed in an
+        # earlier turn keeps counting, so the follow-up turn's first
+        # request already reads patch 1 — a landed file is never called
+        # zero — and the zero-edit ladder stays silent there instead of
+        # re-arming against a model that just landed its work.
+        workspace = self.make_workspace({})
+        result, endpoint = self.run_agent(
+            [
+                named_tool_response("write_file", {"path": "new.txt", "content": "fresh\n"}),
+                text_response("file created"),
+                named_tool_response("list_dir", {"path": "."}),
+                named_tool_response("list_dir", {"path": "."}),
+                text_response("checked"),
+            ],
+            "create a file\n\n\nverify it\n\n\n/exit\n\n",
+            tool_rounds="12",
+            workspace=workspace,
+            full_access=True,
+        )
+        self.assertNotIn("auto-steer", result.stdout)
+        # Turn 2's first request is the round-1 line that counts the
+        # turn-1 edit; turn 1's own round 1 predates the write and
+        # reads patch 0.
+        self.assertEqual(result.stdout.count("[AI request active, round 1/12, patch 1]"), 1)
+        self.assertEqual(result.stdout.count("[AI request active, round 1/12, patch 0]"), 1)
+        self.assertIn("[AI request active, round 2/12, patch 1]", result.stdout)
+        with open(os.path.join(workspace, "new.txt")) as handle:
+            self.assertEqual(handle.read(), "fresh\n")
+
     def test_stall_ladder_scales_with_the_budget(self):
         # Budget 18 moves the marks with it — gentle at 2, firm at 4,
         # final blame at 6 — one step up from the budget-12 marks of

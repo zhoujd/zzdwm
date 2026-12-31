@@ -13,7 +13,7 @@
    line-aware steering drain so /btw lines queued mid-flight execute
    at the post-execution break (dispatch_set_steering_drain), and
    reads the landed patch count for the round-budget ladder
-   (dispatch_patches_applied, cleared per conversation and per turn by
+   (dispatch_patches_applied, cleared per conversation by
    dispatch_reset_patches). Every tool answers throughout the wrap-up
    window: the ladder steers with notices, never by refusing a call. */
 void dispatch_configure (int timeout, int landlock, int subagent);
