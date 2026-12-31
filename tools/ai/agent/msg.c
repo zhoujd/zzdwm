@@ -826,13 +826,72 @@ msg_note_cmd_read (const char *path, const char *command)
   ledger_append (path, 1, 0, 0, command, 1);
 }
 
+/* A run can die between a tool-calling response and its results, leaving
+   the transcript's last line an assistant message whose calls never
+   heard back. Restored verbatim, that tail hands the next request a
+   window ending in unanswered calls, which strict endpoints reject
+   outright, so every call gets a placeholder result admitting the run
+   ended before the result arrived; the state is unknown. Only the
+   trailing line can dangle, because the drop window never separates an
+   assistant tool call from its replies. Returns how many placeholder
+   results landed. */
+static size_t
+repair_dangling_tool_calls (const char *dangling, size_t length)
+{
+  static const char placeholder[] =
+    "the run ended before this call result arrived; the state is unknown";
+  const cJSON *calls;
+  const cJSON *call;
+  cJSON *item;
+  size_t repaired = 0;
+
+  item = cJSON_ParseWithLength (dangling, length);
+  if (item == NULL)
+    return 0;
+  calls = cJSON_GetObjectItemCaseSensitive (item, "tool_calls");
+  cJSON_ArrayForEach (call, calls)
+    {
+      const cJSON *function = cJSON_GetObjectItemCaseSensitive (call, "function");
+      const char *id = cJSON_GetStringValue (cJSON_GetObjectItemCaseSensitive (call, "id"));
+      const char *name = cJSON_GetStringValue (cJSON_GetObjectItemCaseSensitive (function, "name"));
+      cJSON *result;
+      char *json;
+
+      if (id == NULL || name == NULL)
+        continue;
+      result = cJSON_CreateObject ();
+      if (result == NULL)
+        break;
+      if (cJSON_AddStringToObject (result, "role", "tool") == NULL
+          || cJSON_AddStringToObject (result, "tool_call_id", id) == NULL
+          || cJSON_AddStringToObject (result, "name", name) == NULL
+          || cJSON_AddStringToObject (result, "content", placeholder) == NULL)
+        {
+          cJSON_Delete (result);
+          break;
+        }
+      json = cJSON_PrintUnformatted (result);
+      cJSON_Delete (result);
+      if (json == NULL)
+        break;
+      if (msg_add (json, strlen (json), ROLE_TOOL) == 0)
+        repaired++;
+      cJSON_free (json);
+    }
+  cJSON_Delete (item);
+  return repaired;
+}
+
 int
 msg_resume (const char *path)
 {
   static char line[MESSAGE_SIZE + 8];
   static char quoted[MESSAGE_SIZE + 8];
+  static char dangling[MESSAGE_SIZE + 8];
+  size_t dangling_length = 0;
   size_t restored = 0;
   size_t skipped = 0;
+  size_t repaired = 0;
   FILE *file;
 
   file = fopen (path, "r");
@@ -938,13 +997,29 @@ msg_resume (const char *path)
                    || msg_add (quoted, quoted_length, message_role) < 0)
             skipped++;
           else
-            restored++;
+            {
+              restored++;
+              /* Track the last restored line: only a trailing assistant
+                 tool_calls message can leave calls unanswered. */
+              dangling_length = message_role == ROLE_ASSISTANT_TOOLS ? length : 0;
+              if (dangling_length > 0)
+                memcpy (dangling, line, length + 1);
+            }
         }
       cJSON_Delete (item);
     }
+  /* Inside the replay guard the placeholders ride the window without
+     reaching the transcript, so the torn tail stays honest and every
+     resume repairs it again. */
+  if (dangling_length > 0)
+    repaired = repair_dangling_tool_calls (dangling, dangling_length);
   session_replay_end ();
   fclose (file);
   print_formatted ("[session] resumed %zu messages from %s\n", restored, path);
+  if (repaired > 0)
+    print_formatted ("[session] transcript ended mid-round: %zu unanswered"
+                     " tool call%s got placeholder results\n",
+                     repaired, repaired == 1 ? "" : "s");
   if (tasks_active ())
     {
       const char *body = tasks_render_body ();

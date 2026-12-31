@@ -1131,6 +1131,52 @@ class AgentTests(AgentHarness):
         self.assertIn("resumed answer", result.stdout)
         self.assertNotIn("error: empty final response", result.stdout)
 
+    def test_resume_sends_placeholder_results_for_dangling_tool_calls(self):
+        # A run that dies mid-round leaves its trailing tool calls
+        # unanswered, and replaying that shape verbatim is what a strict
+        # endpoint rejects. The resumed run's first request carries one
+        # placeholder tool result per unanswered call id, so the round
+        # completes like any other.
+        with tempfile.TemporaryDirectory() as workspace:
+            path = os.path.join(workspace, "custom.jsonl")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(
+                    '{"role":"user","content":"diagnose"}\n'
+                    '{"role":"assistant","content":null,"tool_calls":[{"id":"c1",'
+                    '"type":"function","function":{"name":"run_terminal_command",'
+                    '"arguments":"{\\"command\\":\\"ls\\"}"}},{"id":"c2",'
+                    '"type":"function","function":{"name":"read_file",'
+                    '"arguments":"{\\"path\\":\\"notes.txt\\"}"}}]}\n'
+                )
+            result, endpoint = self.run_agent(
+                [text_response("resumed answer")],
+                "follow up\n\n/exit\n\n",
+                cwd=workspace,
+                flags=("--resume", "custom.jsonl"),
+            )
+            self.assertIn(
+                "[session] resumed 2 messages from custom.jsonl", result.stdout
+            )
+            self.assertIn(
+                "[session] transcript ended mid-round: 2 unanswered tool calls"
+                " got placeholder results",
+                result.stdout,
+            )
+            self.assertIn("resumed answer", result.stdout)
+            messages = endpoint.requests[0]["messages"]
+            assistant = next(m for m in messages if m.get("tool_calls"))
+            ids = {call["id"] for call in assistant["tool_calls"]}
+            self.assertEqual(ids, {"c1", "c2"})
+            results = [m for m in messages if m.get("role") == "tool"]
+            self.assertEqual({m["tool_call_id"] for m in results}, ids)
+            for message in results:
+                self.assertIn(
+                    "ended before this call result arrived", message["content"]
+                )
+                self.assertLess(
+                    messages.index(assistant), messages.index(message)
+                )
+
     def test_one_shot_empty_final_response_after_tool_round(self):
         # The round-loop return site carries the same status: the run
         # ends empty after tool work, not only on the first response.

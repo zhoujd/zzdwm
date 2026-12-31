@@ -25,9 +25,14 @@ and are forwarded by the TUI. `-S` and `--resume` are mutually exclusive: a
 path already names a session. Replayed messages re-enter the conversation
 verbatim through the usual `MAX_MESSAGES` pruning window, the active task
 state (plus a legacy plan recorded by the retired `plan` tool, replayed
-read-only), a compacted summary, and the undo journal are restored, a torn
-final line from a crash is skipped rather than fatal, and `--continue` with
-no saved session starts fresh — still recording when `-S` named one,
+read-only), a compacted summary, and the undo journal are restored, and a
+torn final line from a crash is skipped rather than fatal. A transcript
+that ends mid-round strands its trailing tool calls without results;
+resume pairs each unanswered call with a placeholder tool result in the
+replayed window — the transcript itself stays dangling and every resume
+repairs it again — and prints a `[session]` notice counting the repairs,
+so a strict endpoint accepts the replayed shape. `--continue` with no
+saved session starts fresh — still recording when `-S` named one,
 ephemeral otherwise. `/new` restarts the transcript, so a later
 `--continue` replays what was on screen rather than replaced context.
 

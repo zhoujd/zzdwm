@@ -711,6 +711,50 @@ class SessionTests(AgentHarness):
         self.assertIn('\n{"role":"user","content":"next"}\n', saved)
         self.assertNotIn("torn line no newline{", saved)
 
+    def test_resume_repairs_dangling_tool_calls(self):
+        # A run that dies mid-round leaves the transcript ending in an
+        # assistant tool_calls message with no results behind it, and
+        # replaying that shape verbatim is what strict endpoints
+        # reject. Resume pairs the unanswered call with a placeholder
+        # tool result inside the restored window and says so on a
+        # notice line, while the placeholder rides the window only and
+        # never reaches the saved transcript.
+        with tempfile.TemporaryDirectory() as workspace:
+            path = os.path.join(workspace, "custom.jsonl")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(
+                    '{"role":"user","content":"list files"}\n'
+                    '{"role":"assistant","content":null,"tool_calls":[{"id":"c1",'
+                    '"type":"function","function":{"name":"run_terminal_command",'
+                    '"arguments":"{\\"command\\":\\"ls\\"}"}}]}\n'
+                )
+            result, endpoint = self.run_agent(
+                [text_response("done")],
+                "next\n\n/exit\n\n",
+                cwd=workspace,
+                flags=("--resume", "custom.jsonl"),
+            )
+            self.assertIn(
+                "[session] resumed 2 messages from custom.jsonl", result.stdout
+            )
+            self.assertIn(
+                "[session] transcript ended mid-round: 1 unanswered tool call"
+                " got placeholder results",
+                result.stdout,
+            )
+            messages = endpoint.requests[0]["messages"]
+            assistant = next(m for m in messages if m.get("tool_calls"))
+            tool = next(m for m in messages if m.get("role") == "tool")
+            self.assertEqual(tool["tool_call_id"], "c1")
+            self.assertGreater(messages.index(tool), messages.index(assistant))
+            self.assertIn("ended before this call result arrived", tool["content"])
+            users = [m for m in messages if m["role"] == "user"]
+            self.assertEqual(users[-1]["content"], "next")
+            with open(path, encoding="utf-8") as handle:
+                saved = handle.read()
+        self.assertNotIn("ended before this call result arrived", saved)
+        self.assertTrue(saved.endswith('{"role":"assistant","content":"done"}\n'))
+
     def test_list_sessions_newest_first_with_line_counts(self):
         # One row per .jsonl session, newest mtime first, with the
         # legacy session.jsonl competing on mtime like any other file
