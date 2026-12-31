@@ -59,21 +59,21 @@ extern bool full_access;
    compaction fold runs between the turn's rounds and deliberately
    leaves the counter as the turn left it, so a fold's wait keeps the
    segments under their rounds-consumed reading.
-   round_limit mirrors max_tool_rounds. wrapup_limit holds the wrap-up
-   window's length in requests — the configured AI_WRAPUP_ROUNDS
-   clamped to a quarter of the budget (0: no window, the pair is then
-   omitted) — and window_start is the request number the entered window
-   opened at (0: not entered yet; the first landed edit lifts an early
-   window, clearing this back to 0). wrapup_notices counts the ladder's
-   notices so far this turn — the stall nudge, each window entry, and
-   the early window's lift — never reset within the turn. The patch
-   count the indicators show comes from dispatch_patches_applied, the
-   turn's landed edits. All written by ai.c before each request, all
-   main-thread only. */
+   round_limit mirrors max_tool_rounds until the turn enters the wrap-up
+   grace, where ai.c extends it by the grace length. wrapup_limit holds
+   that grace length in requests past the budget — AI_WRAPUP_ROUNDS
+   clamped to a quarter of the budget, never fewer than one (0 collapses
+   to that single final request) — and wrapup_current counts the grace
+   requests consumed so far (0: still inside the budget, the pair is then
+   omitted). wrapup_notices counts the ladder's notices so far this turn
+   — the three advisory nudges and the grace's entry — never reset
+   within the turn. The patch count the indicators show comes from
+   dispatch_patches_applied, the turn's landed edits. All written by
+   ai.c before each request, all main-thread only. */
 extern int round_current;
 extern int round_limit;
 extern int wrapup_limit;
-extern int window_start;
+extern int wrapup_current;
 extern int wrapup_notices;
 
 /* Trust list: the session-scoped set of command first words the human

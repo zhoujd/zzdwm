@@ -41,16 +41,17 @@ run. `/model <name>` switches models from the next request on — the
 conversation history stays, only the request header changes — and bare
 `/model` names the current one. Like `-m`, it does not persist: a new run
 starts from `AI_MODEL`/`DEFAULT_MODEL`.
-`/wrapup [n|off]` re-points the wrap-up window from the next prompt on —
+`/wrapup [n|off]` re-points the wrap-up grace from the next prompt on —
 the runtime twin of `AI_WRAPUP_ROUNDS`, read where a turn's ladder
 re-arms, so a line typed while a round runs is steering, never a
-mid-turn switch. Bare `/wrapup` reports the window in flight
+mid-turn switch. Bare `/wrapup` reports the grace in flight
 (`[wrapup: 16 rounds]`), a count re-points it (`[wrapup: 32 rounds from
-the next prompt]`), `off` disables the advisory ladder for the session,
+the next prompt]`), `off` collapses the grace to the single toolless
+final request for the session,
 and anything else is refused with the accepted range. Like `/model` it
 does not persist: a new run starts from the setting's value. The budget
 itself (`AI_TOOL_ROUNDS`) stays startup-only; [Steering and
-Interruption](steering.md) holds the ladder the window rides and the
+Interruption](steering.md) holds the ladder the grace rides and the
 marks per setting pair.
 
 `/status` answers "where does this run stand" at the idle prompt — the

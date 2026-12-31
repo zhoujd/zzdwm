@@ -16,31 +16,38 @@ built-in defaults. The environment carries the same keys either way:
   `-t` / `--timeout` overrides it for one run (`0` = unlimited).
 * `AI_TOOL_ROUNDS`: maximum consecutive tool/model rounds per user task,
   1--1024. Default: 128.
-* `AI_WRAPUP_ROUNDS`: the wrap-up window's length in requests, 0--1024,
-  clamped to a quarter of `AI_TOOL_ROUNDS` so the window never swallows
-  more than the budget's tail. Reasoning models re-think from scratch
+* `AI_WRAPUP_ROUNDS`: the wrap-up grace's length in requests past
+  `AI_TOOL_ROUNDS`, 0--1024, clamped to a quarter of the budget so a
+  small budget's runway stays proportional, never fewer than one.
+  Reasoning models re-think from scratch
   every round (reasoning is never stored), so a complex task can drift
   into endless information collection until the round limit cuts the
   model off mid-stride with no answer at all. A turn with zero edits
-  landed now escalates on its own: an advisory stall nudge at an eighth
-  of the budget asks the model to start landing edits, and at a quarter
-  the wrap-up window opens early — its notice puts the bound on the
-  table (the turn ends at the window's stop unless an edit lands, and
-  the first landed edit lifts the window whole). A turn that has landed
-  edits hears nothing until the budget's own tail window — the last
-  wrap-up requests, whose notice asks for the final answer in text.
-  The ladder never refuses a tool: every request keeps the full set.
-  The ladder's marks per setting pair are tabulated in [Steering and
-  Interruption](steering.md). Set to `0` the whole ladder is off and
-  the plain endgame remains: a final-round warning on the last request
-  before the limit, then the hard stop. Default: 16.
+  landed now escalates on its own: three advisory nudges at an eighth,
+  a quarter, and three eighths of the budget ask the model to start
+  landing edits — each wording leaves the read-only escape open — and
+  the first landed edit silences the rest. When the budget itself is
+  reached the turn enters the grace: every remaining request carries a
+  pinned countdown asking for the final answer, tools stay live
+  through the grace, and only its last request omits the tools array
+  so the model must finish in text. The ladder never refuses a tool
+  before that final request: every other request keeps the full set,
+  so the provider's prefix prompt cache stays warm on the static tools
+  schema. The ladder's marks per setting pair are tabulated in
+  [Steering and Interruption](steering.md). Set to `0` the grace
+  collapses to the single toolless final request: the budget is
+  followed by exactly one last request, then the hard stop. Default:
+  16.
 
   Both limits surface live in the working indicators — the plain-terminal
   heartbeat and the TUI's working border — as
-  `AI is working (12s, round 3/128, wrapup 3/16, patch 2)`: the response
-  in flight, 1-based within its turn, against the round limit; the
-  wrap-up pair counts the window once it opens (0 until then, capped at
-  the clamped length, and omitted when the window is off); the patch
+  `AI is working (12s, round 3/128, patch 2)`, gaining the wrap-up pair
+  past the budget (`round 129/144, wrapup 1/16 n1, patch 2`): the response
+  in flight, 1-based within its turn, against the round limit — the
+  budget extended by the grace once it starts; the wrap-up pair counts
+  the grace requests consumed, 1 on the grace's first request through
+  the length on its toolless final one, and only appears once the turn
+  is past its budget; the patch
   count is the turn's landed edits — `search_replace` and `write_file`
   alike. A compaction fold runs between the turn's rounds and keeps the
   segments — the counter reads the rounds consumed so far, holding

@@ -53,6 +53,20 @@ static int treadmill_sent;
    the transcript. A successful fold closes the episode, and the next
    squeeze speaks up again. */
 static int drop_notice_sent;
+/* The auto-steer latch: one advisory nudge from the round-budget
+   ladder, set when its checkpoint fires and rendered by
+   msg_append_context as a pinned block on exactly the next request —
+   the harness speaking in the user's voice, never a window message,
+   so the turn count and the fold arithmetic cannot see it. Spends on
+   a complete append, the same contract as the treadmill latch. */
+static char steer_notice[512];
+static int steer_pending;
+/* The wrap-up grace pin: active while the turn runs past its round
+   budget, re-rendered on every remaining request with the live
+   countdown so the model sees the runway shrink without a message
+   being spent. One left is the grace's toolless final request, so the
+   text it renders names the forced final reply. */
+static int wrapup_left;
 static const char summary_header[] = "CONVERSATION SUMMARY (context compacted from earlier messages of "
                                      "this session; treat it as reliable):\n";
 static const char summarize_prompt[] =
@@ -1178,6 +1192,9 @@ msg_clear (void)
   treadmill_pending = 0;
   treadmill_sent = 0;
   drop_notice_sent = 0;
+  steer_notice[0] = 0;
+  steer_pending = 0;
+  wrapup_left = 0;
   ledger_count = 0;
   ledger_bytes = 0;
   patch_count = 0;
@@ -1337,7 +1354,63 @@ msg_append_context (Buffer *buffer)
             return -1;
         }
     }
+  /* The ladder's advisory nudge rides exactly one request — the same
+     one-shot contract as the treadmill latch, so the model hears the
+     checkpoint without a window message being spent on it. */
+  if (steer_pending)
+    {
+      if (appended && buffer_append_string (buffer, ",") < 0)
+        return -1;
+      if (buffer_append_string (buffer, "{\"role\":\"user\",\"content\":\"") < 0
+          || append_json_string_body (buffer, steer_notice, strlen (steer_notice)) < 0
+          || buffer_append_string (buffer, "\"}") < 0)
+        return -1;
+      /* Only a complete append spends the latch: a failed build
+         retries on the next request instead of losing the notice. */
+      steer_pending = 0;
+    }
+  /* The wrap-up grace pin rides last, after every state block, so the
+     countdown is the most recent thing the model reads while it runs
+     past its budget. */
+  if (wrapup_left > 0)
+    {
+      char text[256];
+
+      if (wrapup_left > 1)
+        snprintf (text, sizeof (text),
+                  "SYSTEM NOTICE: the tool round budget is spent; wrap up now and return your "
+                  "final response - %d more request%s before the hard stop, and the last of "
+                  "them carries no tools.",
+                  wrapup_left - 1, wrapup_left - 1 == 1 ? "" : "s");
+      else
+        snprintf (text, sizeof (text),
+                  "SYSTEM NOTICE: the wrap-up grace is spent and this is the final request: "
+                  "it carries no tools. Reply now with your final answer as plain text.");
+      if (appended && buffer_append_string (buffer, ",") < 0)
+        return -1;
+      if (buffer_append_string (buffer, "{\"role\":\"user\",\"content\":\"") < 0
+          || append_json_string_body (buffer, text, strlen (text)) < 0
+          || buffer_append_string (buffer, "\"}") < 0)
+        return -1;
+    }
   return 0;
+}
+
+/* Arm the one-shot advisory latch; the next request built carries the
+   text, and only that one. */
+void
+msg_note_steer (const char *text)
+{
+  snprintf (steer_notice, sizeof (steer_notice), "%s", text);
+  steer_pending = 1;
+}
+
+/* Point the wrap-up grace pin at the requests still ahead of the turn,
+   including the one about to be built; zero lowers it. */
+void
+msg_note_wrapup (int requests_left)
+{
+  wrapup_left = requests_left;
 }
 
 void

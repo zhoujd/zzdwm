@@ -216,7 +216,7 @@ class AgentTests(AgentHarness):
         self.assertGreater(banner, -1)
         self.assertGreater(tail, -1)
         self.assertEqual(result.stdout[tail + len("abcdef"):banner], "\n")
-        self.assertIn("[AI request active, round 3/128, wrapup 0/16, patch 0]", result.stdout)
+        self.assertIn("[AI request active, round 3/128, patch 0]", result.stdout)
 
     def test_clean_without_home_sweeps_tmp_only(self):
         home = tempfile.mkdtemp()
@@ -1829,10 +1829,9 @@ class AgentTests(AgentHarness):
             responses,
             "go\n\n/exit\n\n",
             full_access=True,
-            # The window stays off: with zero landed edits the ladder
-            # would enter it early and end the turn at the window's
-            # stop, changing the fold-and-drop arithmetic this test
-            # pins.
+            # The ladder is advisory only: its nudges never bound the
+            # turn, so the fold-and-drop arithmetic this test pins runs
+            # on the plain budget to the model's own text end.
             extra_env={"AI_WRAPUP_ROUNDS": "0"},
             tool_rounds="40",
             summarize_response=text_response("folded summary"),
@@ -1903,7 +1902,7 @@ class AgentTests(AgentHarness):
         # round/wrap-up segments: a mature session folds before nearly
         # every request, and a banner that went roundless mid-turn would
         # blank the working indicators for most of the wait time.
-        self.assertIn("[AI request active, round 1/128, wrapup 0/16, patch 0]", window)
+        self.assertIn("[AI request active, round 1/128, patch 0]", window)
         self.assertIn("[AI request inactive]", window)
         # The fold lands between one response's stream and the reprint
         # check, so the response that triggered it must still print
@@ -1929,7 +1928,7 @@ class AgentTests(AgentHarness):
         folding = result.stdout.index("[context] Folding")
         compacted = result.stdout.index("[context] Compacted")
         window = result.stdout[folding:compacted]
-        self.assertIn("[AI request active, round 11/128, wrapup 0/16, patch 0]", window)
+        self.assertIn("[AI request active, round 11/128, patch 0]", window)
         self.assertIn("[AI request inactive]", window)
         self.assertIn("done", result.stdout)
 
@@ -2322,128 +2321,99 @@ class AgentTests(AgentHarness):
         self.assertIn("AI_WRAPUP_ROUNDS is invalid", process.stdout + process.stderr)
 
     # Every response keeps the round loop alive, so the ladder runs to
-    # its marks: with budget 4 and window 2 the window is clamped to one
-    # request — the budget's last — which asks for the final answer in
-    # text while every tool stays live.
-    def test_wrapup_window_covers_the_budget_tail(self):
+    # its marks: with budget 4 and wrapup 2 the grace clamps to one
+    # request — the toolless final reply, whose pin demands the answer
+    # in text.
+    def test_wrapup_grace_covers_the_budget_tail(self):
         result, endpoint = self.run_agent(
-            [named_tool_response("list_dir", {"path": "."}) for _ in range(3)]
+            [named_tool_response("list_dir", {"path": "."}) for _ in range(4)]
             + [text_response("done")],
             "diagnose\n\n/exit\n\n",
             tool_rounds="4",
             extra_env={"AI_WRAPUP_ROUNDS": "2"},
         )
-        self.assertIn("[wrap-up window entered: 1 requests left]", result.stdout)
+        self.assertIn("[wrap-up grace entered: 1 request left]", result.stdout)
         self.assertIn("done", result.stdout)
-        self.assertEqual(len(endpoint.requests), 4)
-        # The window's final request keeps the full tools array: the
-        # ladder steers by notice, never by refusing a call, so the turn
-        # ends in text only because the model gives its answer.
-        self.assertIn("tools", endpoint.requests[3])
-        self.assertIn("tools", endpoint.requests[2])
-        # The entry notice rides as the newest user message of request 4;
-        # the pinned read ledger block trails it.
-        messages = endpoint.requests[3]["messages"]
-        self.assertEqual(messages[-1]["role"], "system")
-        self.assertIn("[read this session] . (dir)", messages[-1]["content"])
-        users = [message for message in messages if message["role"] == "user"]
-        self.assertIn("the wrap-up window starts now", users[-1]["content"])
-        # Nothing from the old fixed-position advisory path fires.
-        self.assertNotIn("wrap-up notice", result.stdout)
-        self.assertNotIn("final-round notice", result.stdout)
-        for request in endpoint.requests[:2]:
+        self.assertEqual(len(endpoint.requests), 5)
+        # Every request up to the grace keeps the full tools array: the
+        # ladder steers by notice, never by refusing a call, and only
+        # the grace's final request drops the tools so the reply must be
+        # text.
+        for request in endpoint.requests[:4]:
+            self.assertIn("tools", request)
+        self.assertNotIn("tools", endpoint.requests[4])
+        # The countdown pin rides as the newest user message of the
+        # grace's final request, behind the pinned read ledger block.
+        messages = endpoint.requests[4]["messages"]
+        self.assertEqual(messages[-1]["role"], "user")
+        self.assertIn("carries no tools", messages[-1]["content"])
+        self.assertIn("final answer", messages[-1]["content"])
+        # The turn answered in text, so no hard stop fired.
+        self.assertNotIn("Stopped after", result.stdout)
+        # A budget of 4 skips the advisory nudges entirely.
+        self.assertNotIn("auto-steer", result.stdout)
+        for request in endpoint.requests[:3]:
             for message in request["messages"]:
                 self.assertNotIn("SYSTEM NOTICE", message.get("content") or "")
 
-    def test_stall_ladder_nudges_then_enters_the_window_early(self):
-        # Budget 12 with the default window 16 clamped to 3: the nudge
-        # lands at round 1, the escalation at 3, and the rescue window
-        # entered early only bounds the turn — the listing rounds the
-        # script keeps offering inside the window all answer, since the
-        # ladder never refuses a call, until the window's final request
-        # ends the turn in text. The run
-        # stays under the message-window fold threshold, so every
-        # recorded request is a conversation round.
+    def test_stall_ladder_nudges_all_three_tiers(self):
+        # Budget 12 puts the advisory marks at rounds 1, 3, and 4
+        # (an eighth, a quarter, three eighths): each nudge fires once,
+        # rides exactly one request as a pinned block, and nothing
+        # further fires between the final warning and the budget — the
+        # turn here ends in text well before it. The run stays under
+        # the message-window fold threshold, so every recorded request
+        # is a conversation round.
         result, endpoint = self.run_agent(
-            [named_tool_response("list_dir", {"path": "."}) for _ in range(5)]
+            [named_tool_response("list_dir", {"path": "."}) for _ in range(4)]
             + [text_response("done")],
             "diagnose\n\n/exit\n\n",
             tool_rounds="12",
         )
-        self.assertIn("[stall nudge sent after 1 rounds]", result.stdout)
-        self.assertIn("[wrap-up window entered early at round 3]", result.stdout)
+        self.assertIn("[auto-steer: gentle nudge sent after 1 rounds]", result.stdout)
+        self.assertIn("[auto-steer: firm nudge sent after 3 rounds]", result.stdout)
+        self.assertIn("[auto-steer: final zero-edit warning sent after 4 rounds]", result.stdout)
+        self.assertEqual(result.stdout.count("[auto-steer"), 3)
+        self.assertNotIn("[wrap-up", result.stdout)
         self.assertNotIn("refused", result.stdout)
         self.assertIn("done", result.stdout)
-        self.assertEqual(len(endpoint.requests), 6)
-        # Request 2 carries the nudge, request 4 the escalation; request
-        # 6 — the window's last — keeps the full tools array, and every
-        # listing the script offered inside the window answered.
+        self.assertEqual(len(endpoint.requests), 5)
+        # The nudge set at round k rides request k+1 as the newest
+        # user-role message: gentle on 2, firm on 4, final blame on 5.
+        # Every request keeps the full tools array — the ladder is
+        # advisory, the turn ends in text only because the model gives
+        # its answer.
         users = [m for m in endpoint.requests[1]["messages"] if m["role"] == "user"]
-        self.assertIn("1 tool rounds elapsed with zero edits landed", users[-1]["content"])
+        self.assertIn("1 tool rounds used with no edits yet", users[-1]["content"])
+        self.assertIn("answer directly if the request is read-only", users[-1]["content"])
         users = [m for m in endpoint.requests[3]["messages"] if m["role"] == "user"]
-        self.assertIn("the wrap-up window starts early", users[-1]["content"])
-        self.assertIn("tools", endpoint.requests[5])
-        self.assertIn("tools", endpoint.requests[4])
-        self.assertEqual(result.stdout.count("[AI lists dir]"), 5)
-        # The working indicator shows the window (@ the entry round, n
-        # the notices so far: nudge then entry) and the zero-patch stall
-        # while they happen.
-        self.assertIn("round 5/12, wrapup 2/3 @4 n2, patch 0", result.stdout)
-        # The request before the nudge carries no notice.
+        self.assertIn("3 tool rounds used with no edits yet", users[-1]["content"])
+        self.assertIn("stop redundant searches", users[-1]["content"])
+        users = [m for m in endpoint.requests[4]["messages"] if m["role"] == "user"]
+        self.assertIn("4 tool rounds elapsed with zero edits landed", users[-1]["content"])
+        self.assertIn("check in with the user on how to proceed", users[-1]["content"])
+        for request in endpoint.requests:
+            self.assertIn("tools", request)
+        self.assertEqual(result.stdout.count("[AI lists dir]"), 4)
+        # The working indicator shows the notice count (n3 once the
+        # final warning fired) and the zero-patch stall while it
+        # happens; no wrapup pair exists before the budget.
+        self.assertIn("round 5/12 n3, patch 0", result.stdout)
+        self.assertNotIn("wrapup", result.stdout)
+        # The request before the first nudge carries no notice.
         for message in endpoint.requests[0]["messages"]:
             self.assertNotIn("SYSTEM NOTICE", message.get("content") or "")
+        # No nudge rides a request other than 2, 4, and 5.
+        for index in (0, 2):
+            for message in endpoint.requests[index]["messages"]:
+                self.assertNotIn("SYSTEM NOTICE", message.get("content") or "")
 
-    def test_wrapup_rescue_window_lifts_whole_on_the_first_edit(self):
-        # The window entered early at round 3 of a 12 budget is a rescue
-        # bound, not a gate: the search_replace inside it lands with
-        # every tool live, and the first landed edit lifts the window
-        # whole, so the list_dir after it runs on the restored budget.
-        workspace = self.make_workspace({"app.txt": "old\n"})
-        patch = (
-            "app.txt\n"
-            "<<<<<<< SEARCH\n"
-            "old\n"
-            "=======\n"
-            "new\n"
-            ">>>>>>> REPLACE\n"
-        )
-        result, endpoint = self.run_agent(
-            [named_tool_response("list_dir", {"path": "."}) for _ in range(3)]
-            + [named_tool_response("search_replace", {"patch": patch})]
-            + [named_tool_response("list_dir", {"path": "."})]
-            + [text_response("done")],
-            "diagnose\n\n/exit\n\n",
-            tool_rounds="12",
-            workspace=workspace,
-            full_access=True,
-        )
-        self.assertIn("[wrap-up window lifted: edit landed]", result.stdout)
-        self.assertIn("done", result.stdout)
-        self.assertEqual(len(endpoint.requests), 6)
-        # Request 4 carries the entry notice promising the lift, request
-        # 5 the lift notice itself; request 6 keeps its tools, and
-        # nothing was refused anywhere in the run.
-        users = [m for m in endpoint.requests[3]["messages"] if m["role"] == "user"]
-        self.assertIn("lifts this window entirely", users[-1]["content"])
-        users = [m for m in endpoint.requests[4]["messages"] if m["role"] == "user"]
-        self.assertIn("the wrap-up window is lifted", users[-1]["content"])
-        self.assertIn("tools", endpoint.requests[5])
-        self.assertNotIn("refused", result.stdout)
-        # The listing after the lift answered, and the patch landed.
-        self.assertIn("[AI lists dir]", result.stdout)
-        with open(os.path.join(workspace, "app.txt")) as handle:
-            self.assertEqual(handle.read(), "new\n")
-        # The working indicator shows the post-lift state: the pair back
-        # at 0, the notice count still carrying the turn's three (nudge,
-        # entry, lift), and the landed patch.
-        self.assertIn("round 6/12, wrapup 0/3 n3, patch 1", result.stdout)
-
-    def test_wrapup_tail_window_runs_every_tool_and_never_lifts(self):
-        # The budget's own window is the closing one: unlike the rescue
-        # window it never lifts, even with the turn's edits already
-        # landed — but it is a bound, not a gate, so the second patch
-        # inside it executes and lands its change all the same. Budget 8
-        # with a 2-request window: the run stays under the
+    def test_wrapup_grace_runs_every_tool_until_the_final_request(self):
+        # The grace is a runway, not a gate: with the turn's edits
+        # already landed it still runs its full length, every request
+        # except the last keeps the tools, and a mutating call inside
+        # the grace executes and lands its change all the same. Budget 8
+        # with a 2-request grace: the run stays under the
         # message-window fold threshold, so every recorded request is a
         # conversation round.
         workspace = self.make_workspace({"app.txt": "old\n"})
@@ -2465,7 +2435,7 @@ class AgentTests(AgentHarness):
         )
         result, endpoint = self.run_agent(
             [named_tool_response("search_replace", {"patch": first_patch})]
-            + [named_tool_response("list_dir", {"path": "."}) for _ in range(5)]
+            + [named_tool_response("list_dir", {"path": "."}) for _ in range(7)]
             + [named_tool_response("search_replace", {"patch": second_patch})]
             + [text_response("done")],
             "diagnose\n\n/exit\n\n",
@@ -2474,30 +2444,43 @@ class AgentTests(AgentHarness):
             workspace=workspace,
             full_access=True,
         )
-        self.assertIn("[wrap-up window entered: 2 requests left]", result.stdout)
-        self.assertNotIn("[wrap-up window lifted", result.stdout)
+        self.assertIn("[wrap-up grace entered: 2 requests left]", result.stdout)
         self.assertNotIn("refused", result.stdout)
         self.assertIn("done", result.stdout)
-        self.assertEqual(len(endpoint.requests), 8)
-        # Every request of the window carries the full tools array,
-        # including its last.
-        self.assertIn("tools", endpoint.requests[6])
-        self.assertIn("tools", endpoint.requests[7])
+        self.assertEqual(len(endpoint.requests), 10)
+        # Every request up to the grace's final keeps the tools array,
+        # including the grace's first; only the last is toolless.
+        for request in endpoint.requests[:9]:
+            self.assertIn("tools", request)
+        self.assertNotIn("tools", endpoint.requests[9])
+        # The countdown pin rides the grace requests: request 9 counts
+        # one more ahead, request 10 names the forced final reply.
+        users = [m for m in endpoint.requests[8]["messages"] if m["role"] == "user"]
+        self.assertIn("tool round budget is spent", users[-1]["content"])
+        self.assertIn("1 more request before the hard stop", users[-1]["content"])
+        users = [m for m in endpoint.requests[9]["messages"] if m["role"] == "user"]
+        self.assertIn("carries no tools", users[-1]["content"])
         # The listings answered throughout, and the second patch — a
-        # mutating call inside the closing window — landed its change.
+        # mutating call inside the grace — landed its change.
         self.assertIn("[AI lists dir]", result.stdout)
         self.assertEqual(result.stdout.count("[patch applied: 1 hunk"), 2)
         with open(os.path.join(workspace, "app.txt")) as handle:
             self.assertEqual(handle.read(), "newer\n")
-        # The indicator names the entry round and the single notice
-        # (the entry — no nudge fires once a patch landed) while the
-        # window runs.
-        self.assertIn("round 7/8, wrapup 1/2 @7 n1, patch 1", result.stdout)
+        # The indicator names the grace in flight (round pair extended
+        # to budget plus grace, wrapup pair counting the grace, and the
+        # single notice — the entry) while it runs.
+        self.assertIn("round 9/10, wrapup 1/2 n1, patch 1", result.stdout)
+        # The turn answered in text on the final request, so no hard
+        # stop fired.
+        self.assertNotIn("Stopped after", result.stdout)
 
     def test_landed_patches_skip_the_stall_ladder(self):
-        # A run that lands its edit hears nothing until the budget's own
-        # window: no nudge, no early entry, and the window still bounds
-        # the turn.
+        # A run that lands its edit early hears no advisory nudge for
+        # the whole budget: the ladder exists for the zero-edit drift,
+        # not for real work. The turn still runs to the budget, where a
+        # one-request grace bounds it. The long conversation crosses the
+        # fold threshold after the turn, so the summarize side request
+        # is canned — it costs no scripted response.
         workspace = self.make_workspace({"app.txt": "old\n"})
         patch = (
             "app.txt\n"
@@ -2509,73 +2492,94 @@ class AgentTests(AgentHarness):
         )
         result, endpoint = self.run_agent(
             [named_tool_response("search_replace", {"patch": patch})]
-            + [named_tool_response("list_dir", {"path": "."}) for _ in range(8)]
+            + [named_tool_response("list_dir", {"path": "."}) for _ in range(9)]
             + [text_response("done")],
             "diagnose\n\n/exit\n\n",
             tool_rounds="10",
+            extra_env={"AI_WRAPUP_ROUNDS": "1"},
             workspace=workspace,
             full_access=True,
+            summarize_response=text_response("folded summary"),
         )
-        self.assertNotIn("[stall nudge", result.stdout)
-        self.assertNotIn("entered early", result.stdout)
-        self.assertIn("[wrap-up window entered: 2 requests left]", result.stdout)
+        self.assertNotIn("auto-steer", result.stdout)
+        self.assertIn("[wrap-up grace entered: 1 request left]", result.stdout)
         self.assertIn("done", result.stdout)
         # The working indicators count the landed edit from the round
-        # after it applied.
-        self.assertIn("[AI request active, round 2/10, wrapup 0/2, patch 1]", result.stdout)
-        self.assertEqual(len(endpoint.requests), 10)
-        self.assertIn("tools", endpoint.requests[9])
+        # after it applied; before the budget there is no wrapup pair.
+        self.assertIn("[AI request active, round 2/10, patch 1]", result.stdout)
+        # Conversation requests 1-10 keep the tools; request 11 is the
+        # grace's toolless final; the post-turn fold trails it.
+        self.assertEqual(len(endpoint.requests), 12)
+        for request in endpoint.requests[:10]:
+            self.assertIn("tools", request)
+        self.assertNotIn("tools", endpoint.requests[10])
+        messages = endpoint.requests[10]["messages"]
+        self.assertEqual(messages[-1]["role"], "user")
+        self.assertIn("carries no tools", messages[-1]["content"])
         with open(os.path.join(workspace, "app.txt")) as handle:
             self.assertEqual(handle.read(), "new\n")
 
     def test_stall_ladder_scales_with_the_budget(self):
-        # Budget 18 moves the marks with it — nudge at 2, escalation at
-        # 4, window at 4 + 4 — one step up from the budget-12 marks of
-        # 1 and 3, and still clear of the message-window fold threshold.
+        # Budget 18 moves the marks with it — gentle at 2, firm at 4,
+        # final blame at 6 — one step up from the budget-12 marks of
+        # 1, 3, and 4, and still clear of the message-window fold
+        # threshold.
         result, endpoint = self.run_agent(
-            [named_tool_response("list_dir", {"path": "."}) for _ in range(7)]
+            [named_tool_response("list_dir", {"path": "."}) for _ in range(6)]
             + [text_response("done")],
             "diagnose\n\n/exit\n\n",
             tool_rounds="18",
         )
-        self.assertIn("[stall nudge sent after 2 rounds]", result.stdout)
-        self.assertIn("[wrap-up window entered early at round 4]", result.stdout)
-        self.assertEqual(len(endpoint.requests), 8)
-        self.assertIn("tools", endpoint.requests[7])
+        self.assertIn("[auto-steer: gentle nudge sent after 2 rounds]", result.stdout)
+        self.assertIn("[auto-steer: firm nudge sent after 4 rounds]", result.stdout)
+        self.assertIn("[auto-steer: final zero-edit warning sent after 6 rounds]", result.stdout)
+        self.assertEqual(result.stdout.count("[auto-steer"), 3)
+        self.assertEqual(len(endpoint.requests), 7)
+        users = [m for m in endpoint.requests[2]["messages"] if m["role"] == "user"]
+        self.assertIn("2 tool rounds used with no edits yet", users[-1]["content"])
+        for request in endpoint.requests:
+            self.assertIn("tools", request)
 
     def test_small_budgets_skip_the_stall_nudges(self):
-        # A budget of 8 or fewer never nudges: the end-of-budget window
-        # (clamped to 2 requests here) is all the steering it gets.
+        # A budget of 8 or fewer never nudges: the wrap-up grace past
+        # the budget (2 requests here) is all the steering it gets.
         result, endpoint = self.run_agent(
-            [named_tool_response("list_dir", {"path": "."}) for _ in range(7)]
+            [named_tool_response("list_dir", {"path": "."}) for _ in range(9)]
             + [text_response("done")],
             "diagnose\n\n/exit\n\n",
             tool_rounds="8",
         )
-        self.assertNotIn("[stall nudge", result.stdout)
-        self.assertNotIn("entered early", result.stdout)
-        self.assertIn("[wrap-up window entered: 2 requests left]", result.stdout)
-        self.assertEqual(len(endpoint.requests), 8)
-        self.assertIn("tools", endpoint.requests[6])
-        self.assertIn("tools", endpoint.requests[7])
+        self.assertNotIn("auto-steer", result.stdout)
+        self.assertIn("[wrap-up grace entered: 2 requests left]", result.stdout)
+        self.assertEqual(len(endpoint.requests), 10)
+        for request in endpoint.requests[:9]:
+            self.assertIn("tools", request)
+        self.assertNotIn("tools", endpoint.requests[9])
 
-    def test_zero_window_keeps_final_notice_and_hard_stop(self):
-        # AI_WRAPUP_ROUNDS = 0 turns the window off and keeps the plain
-        # endgame: the final-round warning, then the hard stop.
+    def test_zero_grace_keeps_the_toolless_final_request(self):
+        # AI_WRAPUP_ROUNDS = 0 collapses the grace to the single
+        # toolless final request: the budget is followed by exactly one
+        # request, then the hard stop when its response still wants
+        # tools.
         result, endpoint = self.run_agent(
-            [named_tool_response("list_dir", {"path": "."}) for _ in range(4)],
+            [named_tool_response("list_dir", {"path": "."}) for _ in range(5)],
             "diagnose\n\n/exit\n\n",
             tool_rounds="4",
             extra_env={"AI_WRAPUP_ROUNDS": "0"},
         )
-        self.assertIn("[final-round notice sent]", result.stdout)
-        self.assertIn("Stopped after 4 tool rounds", result.stdout)
-        self.assertEqual(len(endpoint.requests), 4)
-        # No window, so no request ever loses its tools.
-        for request in endpoint.requests:
+        self.assertIn("[wrap-up grace entered: 1 request left]", result.stdout)
+        self.assertIn("Stopped after 5 tool rounds (round budget 4, wrap-up 1)", result.stdout)
+        self.assertEqual(len(endpoint.requests), 5)
+        # Every request of the budget keeps its tools; only the final
+        # request — the grace's one — drops them.
+        for request in endpoint.requests[:4]:
             self.assertIn("tools", request)
-        users = [m for m in endpoint.requests[3]["messages"] if m["role"] == "user"]
-        self.assertIn("last response before the 4-round limit", users[-1]["content"])
+        self.assertNotIn("tools", endpoint.requests[4])
+        messages = endpoint.requests[4]["messages"]
+        self.assertEqual(messages[-1]["role"], "user")
+        self.assertIn("carries no tools", messages[-1]["content"])
+        # No advisory nudges at a budget of 4.
+        self.assertNotIn("auto-steer", result.stdout)
 
     # The ladder follows the budget, not a fixed round: any turn that
     # finishes far below the marks hears nothing at all.
@@ -2588,9 +2592,8 @@ class AgentTests(AgentHarness):
             ],
             "diagnose\n\n/exit\n\n",
         )
-        self.assertNotIn("stall nudge", result.stdout)
-        self.assertNotIn("wrap-up window", result.stdout)
-        self.assertNotIn("final-round notice", result.stdout)
+        self.assertNotIn("auto-steer", result.stdout)
+        self.assertNotIn("[wrap-up", result.stdout)
         self.assertIn("done", result.stdout)
         self.assertEqual(len(endpoint.requests), 3)
         for request in endpoint.requests:

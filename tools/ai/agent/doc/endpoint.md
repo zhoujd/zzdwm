@@ -21,7 +21,7 @@ nothing, so the conversation stays intact. Each retry prints
 `[retrying in Ns (attempt N/5)]` so the stall stays visible — `[reconnecting
 in Ns (attempt N/5)]` when the failure is the network itself, and while the
 endpoint stays down the wait heartbeat says
-`[AI is reconnecting (Ns, round 3/128, wrapup 3/16, patch 2)]` (the
+`[AI is reconnecting (Ns, round 3/128, wrapup 3/16 n1, patch 2)]` (the
 TUI border: `AI is reconnecting (Ns, ...)`) instead of waiting on the model,
 flipping back once a connection lands. A stream whose
 tokens already reached the screen is never replayed: once any output is

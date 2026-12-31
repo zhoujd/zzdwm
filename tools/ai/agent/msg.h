@@ -108,6 +108,16 @@ void msg_note_undo_pop (const char *touched, size_t hunks, const char *first);
    needed). Returns -1 on a buffer error. */
 int msg_append_context (Buffer *buffer);
 
+/* Arm the round-budget ladder's one-shot advisory latch: the next
+   request built carries `text` as a pinned user-voice block, and only
+   that one. */
+void msg_note_steer (const char *text);
+
+/* Point the wrap-up grace pin at the requests still ahead of the turn,
+   including the one about to be built: every request from here on
+   carries the countdown until it is lowered with zero. */
+void msg_note_wrapup (int requests_left);
+
 /* Clear the window and the plan/summary/task state (a fresh
    conversation); transcript rewrite of a compacted conversation is
    handled inside. */

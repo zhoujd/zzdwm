@@ -66,9 +66,8 @@ The tree state comes from one read-only `git status --porcelain` in the
 workspace root at exit, and a workspace that is not a repository prints the
 counts with no tree verdict. `--no-vcs` runs report the zero tally for the
 same reason. A run stopped by the round budget prints the same line after
-the stop notice — the wrap-up window can end a stalled run well before the
-budget (the notice says the window closed with zero edits landed), while a
-run that lands its edits runs to the budget's own window, whose notice
-asks for the final answer in text (see
+the stop notice — the wrap-up grace follows the budget, its last request
+carrying no tools so the model's reply is the final text (the stop
+notice names the budget and the grace; see
 [Configuration](config.md) for the ladder) — and interactive runs print it
 at the final idle prompt before exit (see [Sessions](sessions.md)).

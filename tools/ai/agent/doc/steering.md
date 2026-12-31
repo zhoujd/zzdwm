@@ -1,7 +1,7 @@
 # Steering and Interruption
 
-Steering a running request, interrupting it with ESC, and the wrap-up
-ladder the agent runs on its own.
+Steering a running request, interrupting it with ESC, and the
+round-budget auto-steering the agent runs on its own.
 
 While an AI request or command is running, input is accepted as live steering.
 Use one line per steering line and a blank line to queue the completed
@@ -45,36 +45,46 @@ every round, so a complex turn can drift into endless information
 collection until the round limit cuts it off mid-stride with no answer at
 all; the round-budget ladder steers such a turn on its own, in the
 harness's voice the steering notices use. A turn with zero edits landed
-hears an advisory stall nudge at an eighth of the budget — `[stall nudge
-sent after N rounds]` — and at a quarter the wrap-up window opens early,
-`[wrap-up window entered early at round N]`: the notice asks for edits
-and puts the bound on the table — the turn ends after the window's
-requests unless an edit lands, and the first landed edit lifts the
-window, whole, `[wrap-up window lifted: edit landed]`, the full budget
-restored. A rescue window that never sees an edit ends the turn in text
-at its stop — `Stopped after N tool rounds; the wrap-up window closed
-with zero edits landed`. A turn that has landed edits hears nothing
-until the budget's own tail window, the last wrap-up requests, whose
-notice asks for the final answer in text. Every tool answers throughout:
-the ladder never refuses a call and never strips the tools array, so the
-notices steer while the window itself is only the turn's bound. The
-marks scale with the budget, so two settings retune everything —
-`AI_TOOL_ROUNDS` the width, `AI_WRAPUP_ROUNDS` the depth, the window
-clamped to a quarter of the budget:
+hears three advisory nudges — gentle at an eighth of the budget
+(`[auto-steer: gentle nudge sent after N rounds]`), firm at a quarter
+(`[auto-steer: firm nudge sent after N rounds]`), final blame at three
+eighths (`[auto-steer: final zero-edit warning sent after N rounds]`) —
+each riding exactly one request as a pinned block, each asking for
+edits while leaving the read-only escape open: an investigative task is
+invited to answer directly, never pressed into fabricating changes.
+The final warning splits by mode — an interactive run may stop and
+check in with the user on how to proceed, while a one-shot run is told
+outright not to stop for confirmation and to land the patch or emit
+its final report. The
+first landed edit silences every remaining nudge, and budgets of eight
+rounds or less skip them entirely. The ladder never refuses a call and
+never strips the tools array, so a legitimate multi-file audit or
+refactor runs uninterrupted and the provider's prefix prompt cache
+stays warm on the static tools schema. When the budget itself is
+reached, the turn enters the wrap-up grace — `[wrap-up grace entered:
+N requests left]` — and every remaining request carries a pinned
+countdown asking for the final answer; tools stay live through the
+grace, and only its last request omits the tools array so the model is
+guaranteed to finish in text. The hard stop lands at budget plus grace:
+`Stopped after N tool rounds (round budget B, wrap-up G)`. The marks
+scale with the budget, so two settings retune everything —
+`AI_TOOL_ROUNDS` the width, `AI_WRAPUP_ROUNDS` the grace, clamped to a
+quarter of the budget:
 
-| `AI_TOOL_ROUNDS` | `AI_WRAPUP_ROUNDS` | stall nudge | early entry | zero-edit stop |
-|---|---|---|---|---|
-| 128 (default) | 16 (default) | 16 | 32 | 48 |
-| 128 | 32 | 16 | 32 | 64 |
-| 256 | 16 | 32 | 64 | 80 |
-| 256 | 32 | 32 | 64 | 96 |
+| `AI_TOOL_ROUNDS` | `AI_WRAPUP_ROUNDS` | gentle | firm | final blame | wrap-up start | hard stop |
+|---|---|---|---|---|---|---|
+| 128 (default) | 16 (default) | 16 | 32 | 48 | 128 | 144 |
+| 128 | 32 | 16 | 32 | 48 | 128 | 160 |
+| 256 | 16 | 32 | 64 | 96 | 256 | 272 |
+| 256 | 32 | 32 | 64 | 96 | 256 | 288 |
 
-An editing turn has no early marks at all: it runs to the budget itself,
-its tail window the last wrap-up requests. The ladder is advisory
-throughout — live steering still lands as steering, and no tool is ever
-refused on its say-so. Both settings are read at startup, so a running
-session keeps its marks: the `0` value switches the whole ladder off
-before the run starts, and `/wrapup [n|off]`
-re-points the window live between prompts ([Commands and
+An editing turn hears nothing until the budget itself, where the grace
+takes over — the nudges exist for the zero-edit drift, not for real
+work. The ladder is advisory throughout — live steering still lands as
+steering, and no tool is ever refused on its say-so. Both settings are
+read at startup, so a running session keeps its marks: the `0` value
+collapses the grace to the single toolless final request before the
+run starts, and `/wrapup [n|off]`
+re-points the grace live between prompts ([Commands and
 Approvals](commands.md)). The keys' parsing, clamps, and defaults are in
 [Configuration](config.md).

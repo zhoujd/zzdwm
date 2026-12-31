@@ -81,7 +81,7 @@ static int live_steering_active;
 static int ai_request_active;
 static time_t ai_request_started;
 /* The round/wrap-up segment each request's banner carries — ", round
-   3/128, wrapup 3/16 @33 n2", empty when no round is in flight yet —
+   3/128, wrapup 3/16 n2", empty when no round is in flight yet —
    captured verbatim so the working status composes the same text the
    plain-terminal heartbeat shows. */
 static char ai_round_progress[64];
@@ -1332,11 +1332,10 @@ display_agent_line (const char *line)
       output_mode = PANE_COMMANDS;
       routed = 1;
     }
-  else if (strncmp (line, "[wrap-up", 8) == 0 || strncmp (line, "[final-round", 12) == 0
-           || strncmp (line, "[stall", 6) == 0)
+  else if (strncmp (line, "[wrap-up", 8) == 0 || strncmp (line, "[auto-steer", 11) == 0)
     {
       /* The round-budget ladder's notices are turn-level status — the
-         window opening and lifting, the closing warnings — and read in
+         advisory nudges and the grace's entry — and read in
          the thoughts pane's conversation flow, not among the tool
          output the commands pane collects. */
       output_mode = PANE_THOUGHTS;

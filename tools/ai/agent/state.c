@@ -12,7 +12,7 @@ bool full_access; /* Always default to secure mode */
 int round_current;
 int round_limit;
 int wrapup_limit;
-int window_start;
+int wrapup_current;
 int wrapup_notices;
 
 /* The trust list: whole first words, one fixed slot each. Everything

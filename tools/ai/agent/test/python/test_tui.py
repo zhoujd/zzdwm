@@ -73,21 +73,21 @@ class TuiTests(AgentHarness):
         output += read_until(master, b"[live steering active]", 10)
         # The 3s heartbeat reserves its row; the typed line echoes onto the
         # row below it instead of sharing the counter's.
-        output += read_until(master, b"[AI is working (3s, round 1/128, wrapup 0/16, patch 0)]", 10)
+        output += read_until(master, b"[AI is working (3s, round 1/128, patch 0)]", 10)
         os.write(master, b"use smaller functions")
         # The 6s repaint must put the counter back on its own row and
         # re-echo the input line below it, not overwrite the typed text.
-        output += read_until(master, b"[AI is working (6s, round 1/128, wrapup 0/16, patch 0)]", 10)
+        output += read_until(master, b"[AI is working (6s, round 1/128, patch 0)]", 10)
         # Content arrives when the 8s hold ends; it must reclaim the
         # heartbeat row before the response prints.
         output += read_until(master, b"[live steering queued]: use smaller functions", 15)
         os.write(master, b"/exit\r")
         output += read_until(master, b"[bye]", 5)
         self.assertIn(
-            b"\r\33[K[AI is working (3s, round 1/128, wrapup 0/16, patch 0)] \r\r\nuse smaller functions", output
+            b"\r\33[K[AI is working (3s, round 1/128, patch 0)] \r\r\nuse smaller functions", output
         )
         self.assertIn(
-            b"[AI is working (6s, round 1/128, wrapup 0/16, patch 0)] \r\33[1B\33[Kuse smaller functions", output
+            b"[AI is working (6s, round 1/128, patch 0)] \r\33[1B\33[Kuse smaller functions", output
         )
         self.assertIn(b"\33[1A\33[Muse smaller functions", output)
         self.assertIn(b"[AI Response]", output)
@@ -125,13 +125,13 @@ class TuiTests(AgentHarness):
         # The line is typed first, so the 3s heartbeat's first show must
         # re-echo it on the input row below the counter it reserves.
         os.write(master, b"use smaller functions")
-        output += read_until(master, b"[AI is working (3s, round 1/128, wrapup 0/16, patch 0)]", 10)
+        output += read_until(master, b"[AI is working (3s, round 1/128, patch 0)]", 10)
         os.write(master, b"\r")
         output += read_until(master, b"[live steering queued]: use smaller functions", 10)
         os.write(master, b"/exit\r")
         output += read_until(master, b"[bye]", 5)
         self.assertIn(
-            b"\r\33[K[AI is working (3s, round 1/128, wrapup 0/16, patch 0)] \r\r\nuse smaller functions", output
+            b"\r\33[K[AI is working (3s, round 1/128, patch 0)] \r\r\nuse smaller functions", output
         )
         self.assertIn(b"\33[1A\33[Muse smaller functions\r\r\n", output)
         self.assertIn(b"[AI Response]", output)
@@ -180,7 +180,7 @@ class TuiTests(AgentHarness):
         output = b""
         output += read_until(master, b"[You]: ", 10)
         os.write(master, b"hello\r")
-        output += read_until(master, b"[AI is working (3s, round 1/128, wrapup 0/16, patch 0)]", 10)
+        output += read_until(master, b"[AI is working (3s, round 1/128, patch 0)]", 10)
         # The empty stream closes at 5s; the notice must appear as a
         # later-show repaint of that same row, not a new line.
         output += read_until(master, b"[retrying in 1s (attempt 2/5)]", 10)
@@ -191,13 +191,13 @@ class TuiTests(AgentHarness):
         # heartbeat repaint after it on the same row.
         self.assertIn(b"\r\33[1A\33[K[retrying in 1s (attempt 2/5)]", output)
         notice = output.find(b"[retrying in 1s (attempt 2/5)]")
-        beat = output.find(b"[AI is working (6s, round 1/128, wrapup 0/16, patch 0)]")
+        beat = output.find(b"[AI is working (6s, round 1/128, patch 0)]")
         self.assertGreater(beat, notice)
-        self.assertIn(b"\r\33[1A\33[K[AI is working (6s, round 1/128, wrapup 0/16, patch 0)]", output)
+        self.assertIn(b"\r\33[1A\33[K[AI is working (6s, round 1/128, patch 0)]", output)
         # No row stacking: between the first heartbeat and the response
         # header, the only newlines are the first show's row reserve and
         # the header's own break, and the row is deleted exactly once.
-        start = output.find(b"[AI is working (3s, round 1/128, wrapup 0/16, patch 0)]")
+        start = output.find(b"[AI is working (3s, round 1/128, patch 0)]")
         end = output.find(b"[AI Response]")
         window = output[start:end]
         self.assertGreater(end, 0)
@@ -253,7 +253,7 @@ class TuiTests(AgentHarness):
         # are the first show's row reserve and the exit's line break below
         # the row delete, and that delete is the only one. Every heartbeat
         # and retry notice between them repaints the same row.
-        start = output.find(b"[AI is working (3s, round 1/128, wrapup 0/16, patch 0)]")
+        start = output.find(b"[AI is working (3s, round 1/128, patch 0)]")
         end = output.find(b"error: receive response")
         self.assertGreater(start, 0)
         self.assertGreater(end, start)
@@ -296,11 +296,11 @@ class TuiTests(AgentHarness):
         output = b""
         output += read_until(master, b"[You]: ", 10)
         os.write(master, b"hello\r")
-        output += read_until(master, b"[AI is reconnecting (3s, round 1/128, wrapup 0/16, patch 0)]", 10)
+        output += read_until(master, b"[AI is reconnecting (3s, round 1/128, patch 0)]", 10)
         output += read_until(master, b"[AI request inactive]", 30)
         os.write(master, b"/exit\r")
         output += read_until(master, b"[bye]", 5)
-        self.assertIn(b"[AI is reconnecting (3s, round 1/128, wrapup 0/16, patch 0)]", output)
+        self.assertIn(b"[AI is reconnecting (3s, round 1/128, patch 0)]", output)
         self.assertNotIn(b"[AI is working", output)
         self.assertGreaterEqual(output.count(b"[reconnecting in"), 2)
         self.assertIn(b"error: connect", output)
@@ -745,15 +745,14 @@ class TuiTests(AgentHarness):
 
     def test_tui_routes_wrapup_notices_to_thoughts_pane(self):
         # The round-budget ladder's banners are turn-level status: the
-        # stall nudge and the wrap-up window's early entry belong in the
+        # advisory nudges belong in the
         # conversation flow, not among the tool output the commands pane
-        # collects. The ladder arithmetic with AI_TOOL_ROUNDS=9 and
-        # AI_WRAPUP_ROUNDS=2: the stall nudge at round 1 (an eighth),
-        # the early window at round 2 (a quarter) with request 3 still
-        # tool-bearing, and the list_dir call there — an exploration
-        # tool inside the rescue window — still answers at the door,
-        # since the ladder never refuses a call; the turn ends in text
-        # when the model answers.
+        # collects. The ladder arithmetic with AI_TOOL_ROUNDS=9: the
+        # gentle nudge at round 1 (an eighth), the firm nudge at round 2
+        # (a quarter), and the final zero-edit warning at round 3
+        # (three eighths) — each riding exactly one request while every
+        # tool stays live, since the ladder never refuses a call; the
+        # turn ends in text when the model answers.
         if shutil.which("tmux") is None:
             self.skipTest("tmux is required for TUI tool routing")
         with tempfile.TemporaryDirectory() as workspace:
@@ -777,7 +776,6 @@ class TuiTests(AgentHarness):
                     "AI_TIMEOUT_SECONDS": "2",
                     "AI_COMMAND_TIMEOUT_SECONDS": "2",
                     "AI_TOOL_ROUNDS": "9",
-                    "AI_WRAPUP_ROUNDS": "2",
                     "PATH": os.environ["PATH"],
                 }
             )
@@ -804,36 +802,40 @@ class TuiTests(AgentHarness):
                     text=True,
                     timeout=5,
                 ).stdout
-                if "wrapped up" in output and "wrap-up window entered" in output:
+                if "wrapped up" in output and "final zero-edit warning" in output:
                     break
                 time.sleep(0.2)
             thoughts, _, commands = output.partition("AI Command Status")
             self.assertIn(
-                "[stall nudge sent after 1 rounds]", thoughts,
-                f"stall nudge not in thoughts pane:\n{output}",
+                "[auto-steer: gentle nudge sent after 1 rounds]", thoughts,
+                f"gentle nudge not in thoughts pane:\n{output}",
             )
             self.assertIn(
-                "[wrap-up window entered early at round 2]", thoughts,
-                f"window banner not in thoughts pane:\n{output}",
+                "[auto-steer: firm nudge sent after 2 rounds]", thoughts,
+                f"firm nudge not in thoughts pane:\n{output}",
+            )
+            self.assertIn(
+                "[auto-steer: final zero-edit warning sent after 3 rounds]", thoughts,
+                f"final warning not in thoughts pane:\n{output}",
             )
             self.assertNotIn("refused", thoughts, f"a tool was refused:\n{output}")
             self.assertIn("wrapped up", thoughts, f"final text not in thoughts pane:\n{output}")
-            self.assertNotIn("wrap-up window", commands, f"ladder notice leaked to command pane:\n{output}")
-            self.assertNotIn("stall nudge", commands, f"nudge leaked to command pane:\n{output}")
+            self.assertNotIn("auto-steer", commands, f"nudge leaked to command pane:\n{output}")
             self.assertIn("[AI lists dir]", commands, f"read-only echo not in command pane:\n{output}")
             # C-Q is the one-press exit; F1 needs a pair now.
             subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
 
-    def test_tui_routes_final_round_notice_to_thoughts_pane(self):
-        # The no-window endgame's warning rides the same routing: with
-        # the ladder off (AI_WRAPUP_ROUNDS=0) the last round before the
-        # budget sends the final-round notice, and it reads with the
-        # conversation, not the tool output.
+    def test_tui_routes_grace_notice_to_thoughts_pane(self):
+        # The grace entry rides the same routing: with AI_WRAPUP_ROUNDS=0
+        # the budget is followed by the single toolless final request,
+        # whose entry banner reads with the conversation, not the tool
+        # output.
         if shutil.which("tmux") is None:
             self.skipTest("tmux is required for TUI tool routing")
         with tempfile.TemporaryDirectory() as workspace:
             endpoint = Endpoint(
                 [
+                    named_tool_response("list_dir", {"path": "."}),
                     named_tool_response("list_dir", {"path": "."}),
                     text_response("done"),
                 ]
@@ -877,15 +879,15 @@ class TuiTests(AgentHarness):
                     text=True,
                     timeout=5,
                 ).stdout
-                if "done" in output and "[final-round notice sent]" in output:
+                if "done" in output and "[wrap-up grace entered" in output:
                     break
                 time.sleep(0.2)
             thoughts, _, commands = output.partition("AI Command Status")
             self.assertIn(
-                "[final-round notice sent]", thoughts,
-                f"final-round notice not in thoughts pane:\n{output}",
+                "[wrap-up grace entered: 1 request left]", thoughts,
+                f"grace banner not in thoughts pane:\n{output}",
             )
-            self.assertNotIn("[final-round", commands, f"notice leaked to command pane:\n{output}")
+            self.assertNotIn("[wrap-up", commands, f"grace banner leaked to command pane:\n{output}")
             self.assertIn("[AI lists dir]", commands, f"read-only echo not in command pane:\n{output}")
             # C-Q is the one-press exit; F1 needs a pair now.
             subprocess.run(["tmux", "send-keys", "-t", server, "C-q"], check=True)
@@ -3412,7 +3414,7 @@ class TuiTests(AgentHarness):
             extra_env={"AI_TIMEOUT_SECONDS": "10"},
             timeout=30,
         )
-        self.assertRegex(result.stdout, r"\[AI is working \(\d+s, round 1/128, wrapup 0/16, patch 0\)\]")
+        self.assertRegex(result.stdout, r"\[AI is working \(\d+s, round 1/128, patch 0\)\]")
         self.assertIn("late", result.stdout)
         self.assertEqual(len(endpoint.requests), 1)
 
@@ -3431,10 +3433,11 @@ class TuiTests(AgentHarness):
     def test_waiting_heartbeat_counts_the_turns_rounds(self):
         # The heartbeat names the round in flight — the second response of
         # a tool-calling turn is round 2 of the round limit, the wrap-up
-        # pair still waiting at zero until the window opens, the patch
+        # pair absent until the turn passes its budget, the patch
         # count at zero while nothing has landed — and the banner beside
         # it carries the same segment the TUI turns into its border. With
-        # the window off the wrapup pair drops out.
+        # the grace collapsed the pair still cannot appear before the
+        # budget.
         result, endpoint = self.run_agent(
             [tool_response("true"), SlowResponse(["late\n"], interval=4.5), text_response("done")],
             "go\n\n/exit\n\n",
@@ -3442,9 +3445,9 @@ class TuiTests(AgentHarness):
             extra_env={"AI_TIMEOUT_SECONDS": "10"},
             timeout=30,
         )
-        self.assertRegex(result.stdout, r"\[AI is working \(\d+s, round 2/128, wrapup 0/16, patch 0\)\]")
-        self.assertIn("[AI request active, round 1/128, wrapup 0/16, patch 0]", result.stdout)
-        self.assertIn("[AI request active, round 2/128, wrapup 0/16, patch 0]", result.stdout)
+        self.assertRegex(result.stdout, r"\[AI is working \(\d+s, round 2/128, patch 0\)\]")
+        self.assertIn("[AI request active, round 1/128, patch 0]", result.stdout)
+        self.assertIn("[AI request active, round 2/128, patch 0]", result.stdout)
         self.assertEqual(len(endpoint.requests), 2)
         quiet, _ = self.run_agent(
             [tool_response("true"), SlowResponse(["late\n"], interval=4.5), text_response("done")],
@@ -3511,10 +3514,10 @@ class TuiTests(AgentHarness):
         output = ""
         while time.monotonic() < deadline:
             output = self.capture_tui(server)
-            if "AI is working (2s, round 1/128, wrapup 0/16, patch 0)" in output:
+            if "AI is working (2s, round 1/128, patch 0)" in output:
                 break
             time.sleep(0.2)
-        self.assertIn("AI is working (2s, round 1/128, wrapup 0/16, patch 0)", output)
+        self.assertIn("AI is working (2s, round 1/128, patch 0)", output)
 
     def test_tui_working_border_counts_the_round(self):
         # The border's round pair re-reads each request's banner: the
@@ -3559,10 +3562,10 @@ class TuiTests(AgentHarness):
             output = ""
             while time.monotonic() < deadline:
                 output = self.capture_tui(server)
-                if "AI is working (2s, round 2/128, wrapup 0/16, patch 0)" in output:
+                if "AI is working (2s, round 2/128, patch 0)" in output:
                     break
                 time.sleep(0.2)
-            self.assertIn("AI is working (2s, round 2/128, wrapup 0/16, patch 0)", output)
+            self.assertIn("AI is working (2s, round 2/128, patch 0)", output)
 
     def test_tui_reconnect_border_names_a_down_network(self):
         # While the endpoint is down the border's wait is a reconnect, not

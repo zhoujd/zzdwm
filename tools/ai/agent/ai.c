@@ -609,102 +609,87 @@ add_pending_request_steering (void)
   }
 }
 
-/* The round-budget ladder, in the harness's voice like the steering
-   notices. Reasoning models re-think from scratch every round (prior
-   reasoning is never stored), so a complex task can drift into endless
-   information collection until the round limit cuts the model off
-   mid-stride with no answer at all. A turn with zero edits landed now
-   escalates on its own: an advisory stall nudge at an eighth of the
-   budget, then the wrap-up window entered early at a quarter. The
-   ladder is steering, not gating: every tool answers throughout, the
-   notices ask the model to land its edits or finish in text, and the
-   window works purely as a bound — the first landed edit lifts an
-   early window whole so the turn continues on the plain budget, while
-   a window that never sees an edit ends the turn at its stop. A run
-   that lands its edits hears nothing until the budget's own window —
-   the last wrapup-rounds requests, which never lifts: there the
-   window is the stop, not the push. AI_WRAPUP_ROUNDS = 0 turns the
-   whole ladder off and keeps the plain endgame: one final-round
-   warning, then the stop. */
+/* The round-budget auto-steering ladder, in the harness's voice like
+   the steering notices. Reasoning models re-think from scratch every
+   round (prior reasoning is never stored), so a complex task can drift
+   into endless information collection until the round limit cuts the
+   model off mid-stride with no answer at all. The ladder is advisory
+   only: a turn with zero landed patches hears three escalating nudges
+   — gentle at an eighth of the budget, firm at a quarter, final blame
+   at three eighths — each riding one request as a pinned block, every
+   tool staying live throughout, so a legitimate multi-file audit or
+   refactor runs uninterrupted and the static tools array keeps the
+   provider's prefix prompt cache warm. The first landed patch
+   silences every remaining checkpoint, and each nudge leaves the
+   read-only escape open so an investigative task is never pressured
+   into fabricating edits. When the budget itself is reached the turn
+   enters the wrap-up grace: a pinned countdown on every remaining
+   request, tools still live, and only the grace's last request omits
+   the tools array so the model is guaranteed to return its final
+   answer in text. AI_WRAPUP_ROUNDS = 0 collapses the grace to that
+   single toolless final request. */
 
-/* The ladder's first rung: advisory, every tool still live. */
-static int
-add_stall_nudge (int round)
+/* One advisory tier of the zero-edit ladder: sets the one-shot latch
+   that msg_append_context renders on exactly the next request, and
+   logs the checkpoint. The wording always allows answering directly
+   when the task needs no changes. */
+static void
+add_steer_nudge (int tier, int round)
 {
   char message[MAX_LINE];
 
   wrapup_notices++;
-  snprintf (message, sizeof (message),
-            "SYSTEM NOTICE: %d tool rounds elapsed with zero edits landed; start applying changes "
-            "now — the remaining rounds should land edits, not collect more reading.",
-            round);
-  print_formatted ("[stall nudge sent after %d rounds]\n", round);
-  return msg_add_text ("user", message, 0);
-}
-
-/* The window's entry notice: the early entry says why — zero edits at
-   the escalation round — and asks for edits with the budget on the
-   table; the budget's own entry just names the closing rules. Tools
-   stay live either way: the window is a bound on the turn, not a gate
-   on the calls. */
-static int
-add_window_notice (int round, int requests_left, int early)
-{
-  char message[MAX_LINE];
-
-  wrapup_notices++;
-  if (early)
-    snprintf (message, sizeof (message),
-              "SYSTEM NOTICE: %d tool rounds elapsed with zero edits landed, so the wrap-up "
-              "window starts early: unless you land an edit, the turn ends after %d more "
-              "requests. The first edit you land lifts this window entirely — the full round "
-              "budget comes back. You have read enough: land your edits now; if this task "
-              "truly needs no changes, finish your answer in text.",
-              round, requests_left);
+  if (tier == 1)
+    {
+      snprintf (message, sizeof (message),
+                "SYSTEM NOTICE: %d tool rounds used with no edits yet; apply your first edit "
+                "once ready, or answer directly if the request is read-only.",
+                round);
+      print_formatted ("[auto-steer: gentle nudge sent after %d rounds]\n", round);
+    }
+  else if (tier == 2)
+    {
+      snprintf (message, sizeof (message),
+                "SYSTEM NOTICE: %d tool rounds used with no edits yet; stop redundant "
+                "searches and begin writing the changes, or state the blockers (or answer "
+                "directly if the request is read-only).",
+                round);
+      print_formatted ("[auto-steer: firm nudge sent after %d rounds]\n", round);
+    }
   else
-    snprintf (message, sizeof (message),
-              "SYSTEM NOTICE: the wrap-up window starts now: the turn ends after these %d "
-              "requests. Wrap up and give your final answer in text — a tool call on the last "
-              "request is wasted, because its result arrives after your last chance to read it.",
-              requests_left);
-  print_formatted (early ? "[wrap-up window entered early at round %d]\n"
-                          : "[wrap-up window entered: %d requests left]\n",
-                   early ? round : requests_left);
-  return msg_add_text ("user", message, 0);
+    {
+      /* The final blame splits by mode: an interactive run may stop and
+         check in with its human about how to proceed, while a one-shot
+         has no one to ask — stalling there just burns the remaining
+         budget, so it must land the patch or report. */
+      if (one_shot)
+        snprintf (message, sizeof (message),
+                  "SYSTEM NOTICE: %d tool rounds elapsed with zero edits landed. This is a "
+                  "non-interactive run — do not stop to ask for confirmation; either apply "
+                  "your concrete patch now or, if truly blocked or read-only, emit your "
+                  "final report. No further edit warnings until the round budget.",
+                  round);
+      else
+        snprintf (message, sizeof (message),
+                  "SYSTEM NOTICE: %d tool rounds elapsed with zero edits landed. Either apply "
+                  "a concrete patch immediately, or stop and check in with the user on how "
+                  "to proceed (or answer directly if the request is read-only). No further "
+                  "edit warnings until the round budget.",
+                  round);
+      print_formatted ("[auto-steer: final zero-edit warning sent after %d rounds]\n", round);
+    }
+  msg_note_steer (message);
 }
 
-/* The rescue window's lift: the first edit landed, so the push worked.
-   The model must hear it in-band — without this notice it would keep
-   pacing itself against a stop that no longer applies. */
-static int
-add_lift_notice (void)
+/* The wrap-up grace's entry: the budget is spent, so the countdown pin
+   takes over from the nudges for every remaining request. Only the
+   log speaks here — the model hears the pin itself. */
+static void
+enter_wrapup_grace (int requests_left)
 {
-  char message[MAX_LINE];
-
   wrapup_notices++;
-  snprintf (message, sizeof (message),
-            "SYSTEM NOTICE: your first edit landed, so the wrap-up window is lifted — the "
-            "full round budget is restored. Land the remaining edits; the budget's own tail "
-            "window still applies at the end.");
-  print_formatted ("[wrap-up window lifted: edit landed]\n");
-  return msg_add_text ("user", message, 0);
-}
-
-/* The no-window endgame's warning, for AI_WRAPUP_ROUNDS = 0 only: a
-   tool call on the last round is wasted, because its result arrives
-   after the model's last chance to read it. */
-static int
-add_wrapup_notice (void)
-{
-  char message[MAX_LINE];
-
-  snprintf (message, sizeof (message),
-            "SYSTEM NOTICE: this is your last response before the %d-round limit stops the "
-            "conversation. Do not call tools now: their results arrive after your last chance "
-            "to read them. Give your final answer in this response.",
-            max_tool_rounds);
-  print_formatted ("[final-round notice sent]\n");
-  return msg_add_text ("user", message, 0);
+  print_formatted ("[wrap-up grace entered: %d request%s left]\n", requests_left,
+                   requests_left == 1 ? "" : "s");
 }
 
 static int
@@ -1244,40 +1229,47 @@ run_conversation_turn (void)
   int result;
   int round;
   int pending_round = 0;
-  /* The auto-steering ladder's per-turn state: each notice fires at
-     most once (a failed request that retries (round--) must not send
-     a second copy), and window_end is the round number of the
-     window's final request — 0 while no window has entered. */
+  /* The auto-steering ladder's per-turn state: each advisory nudge
+     fires at most once (a failed request that retries (round--) must
+     not send a second copy), and grace_entered marks the turn past
+     its budget, where the countdown pin replaces the nudges. */
   int nudge1_sent = 0;
-  int final_sent = 0;
-  int window_end = 0;
+  int nudge2_sent = 0;
+  int nudge3_sent = 0;
+  int grace_entered = 0;
   int nudge1_round = max_tool_rounds / 8;
   int nudge2_round = max_tool_rounds / 4;
-  /* The window's length: the configured requests, clamped to a
-     quarter of the budget so the tail window never swallows the
-     ladder's escalation stages, and never fewer than one request. */
-  int window_length = wrapup_rounds > 0
-                          ? (wrapup_rounds < max_tool_rounds / 4 ? wrapup_rounds : max_tool_rounds / 4)
-                          : 0;
+  int nudge3_round = max_tool_rounds * 3 / 8;
+  /* The grace period's length: the configured requests, clamped to a
+     quarter of the budget so a small budget's runway stays
+     proportional, and never fewer than one request — the toolless
+     final reply always exists. AI_WRAPUP_ROUNDS = 0 asks for no
+     runway, which still means that single final request. */
+  int grace_total = wrapup_rounds > 0
+                        ? (wrapup_rounds < max_tool_rounds / 4 ? wrapup_rounds : max_tool_rounds / 4)
+                        : 0;
 
-  if (window_length == 0 && wrapup_rounds > 0)
-    window_length = 1;
+  if (grace_total == 0)
+    grace_total = 1;
 
   reap_jobs ();
   /* The working indicators name the round in flight: this turn's
      first request is round 1, and the limits ride along so every
      later round of the turn publishes them too. The wrapup pair names
-     the clamped window length, and the patch count starts at zero —
-     landed edits count per turn, like the ladder that reads them. */
+     the grace length in requests past the budget, and the patch count
+     starts at zero — landed edits count per turn, like the ladder
+     that reads them. */
   round_current = 1;
   round_limit = max_tool_rounds;
-  wrapup_limit = window_length;
-  window_start = 0;
+  wrapup_limit = grace_total;
+  wrapup_current = 0;
   wrapup_notices = 0;
-  /* The ladder and the window are per-turn: a fresh prompt starts a
-     fresh count of landed edits, and a window left over from the last
-     turn cannot bound the requests of this one. */
+  /* The ladder is per-turn: a fresh prompt starts a fresh count of
+     landed edits, and neither a countdown pin nor a toolless final
+     request from the last turn can leak into this one's requests. */
   dispatch_reset_patches ();
+  msg_note_wrapup (0);
+  request_set_final_reply (0);
   if (transport_call_endpoint_threaded (&response_start, response_storage) < 0)
     {
       size_t old_count;
@@ -1325,85 +1317,72 @@ run_conversation_turn (void)
   pending_round = result;
   for (round = 1; result == 1; round++)
     {
-      /* The rescue lift: an early window exists to push a slow start
-         into landing its edits, and the first landed edit means the
-         push worked — the window goes away whole, and the turn
-         continues on the plain budget. The budget's own tail
-         window (window_end == the limit) never lifts: there the
-         window is the stop, not the push. */
-      if (window_end > 0 && window_end < max_tool_rounds && dispatch_patches_applied () > 0)
+      /* The grace entry: the budget is spent while the model still
+         wants tools, so the turn runs its final runway. Entry comes
+         first in the body so the iteration that reaches the edge
+         enters and then stops on the grace's last round — never
+         before the pin has ridden every request it names. */
+      if (!grace_entered && round >= max_tool_rounds)
         {
-          window_end = 0;
-          window_start = 0;
-          if (add_lift_notice () < 0)
-            return 1;
+          grace_entered = 1;
+          round_limit = max_tool_rounds + grace_total;
+          enter_wrapup_grace (grace_total);
         }
-      /* The stop: a window's last round is the turn's last, so a
-         response that still wants tools here ignored the notice —
-         the turn is over either way. Without a window
-         (AI_WRAPUP_ROUNDS = 0) the budget itself stops the turn. */
-      if (round >= (window_end > 0 ? window_end : max_tool_rounds))
+      /* The hard stop: budget plus grace. A response that still wants
+         tools here ignored the countdown pin; the turn is over either
+         way, and the stop notice is the exit summary a one-shot run
+         reports against. */
+      if (grace_entered && round >= round_limit)
         {
-          if (window_end > 0 && window_end < max_tool_rounds)
-            print_formatted ("\n[AI Response]: Stopped after %d tool rounds; the wrap-up window "
-                             "closed with zero edits landed.\n",
-                             window_end);
-          else
-            print_formatted ("\n[AI Response]: Stopped after %d tool rounds; raise AI_TOOL_ROUNDS "
-                             "for longer tasks.\n",
-                             window_end > 0 ? window_end : max_tool_rounds);
-          /* A budget stop also ends a one-shot run; the stop notice
-             is the exit summary, and the landing line follows it. */
+          print_formatted ("\n[AI Response]: Stopped after %d tool rounds (round budget %d, "
+                           "wrap-up %d); raise AI_TOOL_ROUNDS for longer tasks.\n",
+                           round, max_tool_rounds, grace_total);
           if (one_shot)
             run_landing_report ();
           result = 0;
           break;
         }
-      /* The ladder: window entry first — early at the escalation
-         round with zero edits landed, else at the budget's tail —
-         then the advisory nudge. A window swallows the run's
-         remaining rounds, so once entered it outranks the advisory. */
-      if (window_end == 0 && wrapup_rounds > 0)
+      /* The advisory ladder: gentle at an eighth, firm at a quarter,
+         final blame at three eighths, each at most once, only while
+         no patch has landed and only before the grace. A landed patch
+         silences every remaining checkpoint — the ladder exists for
+         the zero-edit drift, not for real work. Budgets of eight
+         rounds or less skip the nudges entirely so they cannot crowd
+         the budget edge. */
+      if (!grace_entered && max_tool_rounds > 8 && dispatch_patches_applied () == 0)
         {
-          if (dispatch_patches_applied () == 0 && max_tool_rounds > 8 && round == nudge2_round)
+          if (!nudge1_sent && round == nudge1_round)
             {
-              window_end = round + window_length;
-              if (window_end > max_tool_rounds)
-                window_end = max_tool_rounds;
-              window_start = round + 1;
-              if (add_window_notice (round, window_end - round, 1) < 0)
-                return 1;
+              nudge1_sent = 1;
+              add_steer_nudge (1, round);
             }
-          else if (round + window_length >= max_tool_rounds)
+          else if (!nudge2_sent && round == nudge2_round)
             {
-              window_end = max_tool_rounds;
-              window_start = round + 1;
-              if (add_window_notice (round, window_end - round, 0) < 0)
-                return 1;
+              nudge2_sent = 1;
+              add_steer_nudge (2, round);
             }
-        }
-      if (window_end == 0 && !nudge1_sent && wrapup_rounds > 0 && max_tool_rounds > 8
-          && round == nudge1_round && dispatch_patches_applied () == 0)
-        {
-          nudge1_sent = 1;
-          if (add_stall_nudge (round) < 0)
-            return 1;
-        }
-      /* The no-window endgame: the final-round warning the stop
-         follows. */
-      if (wrapup_rounds == 0 && !final_sent && round == max_tool_rounds - 1)
-        {
-          final_sent = 1;
-          if (add_wrapup_notice () < 0)
-            return 1;
+          else if (!nudge3_sent && round == nudge3_round)
+            {
+              nudge3_sent = 1;
+              add_steer_nudge (3, round);
+            }
         }
       response_start = NULL;
       reap_jobs ();
-      /* Loop round k issues response k+1: the indicators count the
-         response in flight, 1-based, so the limit's last request
-         reads round_limit/round_limit and the round a retry resends
-         (round-- above) republishes the same number. */
+      /* Loop round k issues request k+1: the indicators count the
+         request in flight, 1-based, so the limit's last request reads
+         round_limit/round_limit and the round a retry resends
+         (round-- above) republishes the same number. Past the budget,
+         the wrap-up pair and the countdown pin follow the round, and
+         the grace's last request is marked toolless so its reply must
+         be the final text. */
       round_current = round + 1;
+      if (grace_entered)
+        {
+          wrapup_current = round_current - max_tool_rounds;
+          msg_note_wrapup (round_limit - round);
+          request_set_final_reply (round_current == round_limit);
+        }
       if (transport_call_endpoint_threaded (&response_start, response_storage) < 0)
         {
           size_t old_count;
@@ -1705,12 +1684,14 @@ handle_model_command (char *name)
     }
 }
 
-/* Bare /wrapup reports the advisory ladder's window; a count or off
+/* Bare /wrapup reports the wrap-up grace; a count or off
    re-points it from the next prompt on — the runtime twin of the
    startup AI_WRAPUP_ROUNDS parse, which reads the setting once before
    the loop. The value only matters at a turn's start, where the
    ladder re-arms, and a line typed while a round runs steers instead
-   of commanding, so there is no mid-turn switch to race. */
+   of commanding, so there is no mid-turn switch to race. Off collapses
+   the grace to the single toolless final request, never to a stop
+   without one: the final reply always exists. */
 static void
 handle_wrapup_command (char *argument)
 {
@@ -1758,7 +1739,7 @@ handle_help_command (void)
                    "/ask            toggle whether the model may ask you questions\n"
                    "/refresh        restore terminal charset\n"
                    "/model <name>   switch model\n"
-                   "/wrapup [n|off] set wrap-up window rounds, off disables\n"
+                   "/wrapup [n|off] set wrap-up grace rounds, off keeps the final reply\n"
                    "/btw <question> ask the model a side question\n"
                    "/skills         list skills\n"
                    "/skill <name>   load a skill\n"

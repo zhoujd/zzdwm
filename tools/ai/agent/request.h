@@ -26,5 +26,10 @@ void request_configure (const char *model_value, const char *thinking_value,
                         const char *current_directory_value);
 void request_set_model (const char *model_value);
 void request_set_ask_enabled (int enabled);
+/* Mark the next built request as the wrap-up grace's toolless final
+   reply: the builder omits the tools array and tool_choice. Set for one
+   request only, by run_conversation_turn, and cleared at each turn's
+   start. */
+void request_set_final_reply (int enabled);
 
 #endif /* AI_REQUEST_H */

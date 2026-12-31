@@ -23,8 +23,8 @@ pending, and any other key starts the pair over — so a mis-hit `F1` beside
 `F2`/`F3` costs a hint, not the session. While a request or command runs,
 `ESC` interrupts it — the interrupt is reported in the thoughts pane and the
 session continues, unlike the `C-C` quit pair. The round-budget ladder's
-notices — the stall nudge, the wrap-up window banners, the final-round
-warning — land in the thoughts pane too, so the turn's closing status
+notices — the auto-steer nudges, the wrap-up grace's entry — land in
+the thoughts pane too, so the turn's closing status
 stays in the conversation flow instead
 of among the tool output below.
 
