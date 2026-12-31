@@ -616,8 +616,12 @@ add_pending_request_steering (void)
    model off mid-stride with no answer at all. The ladder is advisory
    only: a turn with zero landed patches hears three escalating nudges
    — gentle at an eighth of the budget, firm at a quarter, final blame
-   at three eighths — each riding one request as a pinned block, every
-   tool staying live throughout, so a legitimate multi-file audit or
+   at three eighths — and each mark is that tier's ceiling, not a
+   fixed appointment: once a tier has fired, four more zero-edit
+   rounds bring the next tier early instead of waiting out its
+   fraction, so the cadence tightens to match the stall it watches.
+   Each nudge rides one request as a pinned block, every tool staying
+   live throughout, so a legitimate multi-file audit or
    refactor runs uninterrupted and the static tools array keeps the
    provider's prefix prompt cache warm. The first landed patch
    silences every remaining checkpoint, and each nudge leaves the
@@ -629,10 +633,38 @@ add_pending_request_steering (void)
    answer in text. AI_WRAPUP_ROUNDS = 0 collapses the grace to that
    single toolless final request. */
 
+/* The plan citation the nudges append when a task_state plan is
+   active: the open-task count and, when one is actionable, its
+   title, so a nudge points at the plan's own pending work instead
+   of a generic exhortation. Empty when no plan is active or every
+   task is settled - the static wording stands on its own. The
+   citation is capped tight so the steer notice's buffer always
+   holds the whole message even with a long title. */
+static const char *
+steer_plan_citation (void)
+{
+  static char citation[160];
+  const char *title = tasks_next_title ();
+  int open_tasks = tasks_open_count ();
+
+  if (open_tasks == 0)
+    return "";
+  if (title == NULL)
+    snprintf (citation, sizeof (citation),
+              " The task_state plan still lists %d open task%s, all blocked.",
+              open_tasks, open_tasks == 1 ? "" : "s");
+  else
+    snprintf (citation, sizeof (citation),
+              " The task_state plan still lists %d open task%s; next: \"%.60s\".",
+              open_tasks, open_tasks == 1 ? "" : "s", title);
+  return citation;
+}
+
 /* One advisory tier of the zero-edit ladder: sets the one-shot latch
    that msg_append_context renders on exactly the next request, and
    logs the checkpoint. The wording always allows answering directly
-   when the task needs no changes. */
+   when the task needs no changes, and cites the task_state plan's
+   open tasks when a plan is active. */
 static void
 add_steer_nudge (int tier, int round)
 {
@@ -643,8 +675,8 @@ add_steer_nudge (int tier, int round)
     {
       snprintf (message, sizeof (message),
                 "SYSTEM NOTICE: %d tool rounds used with no edits yet; apply your first edit "
-                "once ready, or answer directly if the request is read-only.",
-                round);
+                "once ready, or answer directly if the request is read-only.%s",
+                round, steer_plan_citation ());
       print_formatted ("[auto-steer: gentle nudge sent after %d rounds]\n", round);
     }
   else if (tier == 2)
@@ -652,8 +684,8 @@ add_steer_nudge (int tier, int round)
       snprintf (message, sizeof (message),
                 "SYSTEM NOTICE: %d tool rounds used with no edits yet; stop redundant "
                 "searches and begin writing the changes, or state the blockers (or answer "
-                "directly if the request is read-only).",
-                round);
+                "directly if the request is read-only).%s",
+                round, steer_plan_citation ());
       print_formatted ("[auto-steer: firm nudge sent after %d rounds]\n", round);
     }
   else
@@ -667,15 +699,15 @@ add_steer_nudge (int tier, int round)
                   "SYSTEM NOTICE: %d tool rounds elapsed with zero edits landed. This is a "
                   "non-interactive run — do not stop to ask for confirmation; either apply "
                   "your concrete patch now or, if truly blocked or read-only, emit your "
-                  "final report. No further edit warnings until the round budget.",
-                  round);
+                  "final report. No further edit warnings until the round budget.%s",
+                  round, steer_plan_citation ());
       else
         snprintf (message, sizeof (message),
                   "SYSTEM NOTICE: %d tool rounds elapsed with zero edits landed. Either apply "
                   "a concrete patch immediately, or use ask_user (or stop) to check in with "
                   "the user on how to proceed (or answer directly if the request is read-only). "
-                  "No further edit warnings until the round budget.",
-                  round);
+                  "No further edit warnings until the round budget.%s",
+                  round, steer_plan_citation ());
       print_formatted ("[auto-steer: final zero-edit warning sent after %d rounds]\n", round);
     }
   msg_note_steer (message);
@@ -1232,7 +1264,10 @@ run_conversation_turn (void)
   /* The auto-steering ladder's per-turn state: each advisory nudge
      fires at most once (a failed request that retries (round--) must
      not send a second copy), and grace_entered marks the turn past
-     its budget, where the countdown pin replaces the nudges. */
+     its budget, where the countdown pin replaces the nudges. The
+     scheduled marks are each tier's latest round — the ladder also
+     escalates on behavior, so an ignored nudge fires the next tier
+     before its mark. */
   int nudge1_sent = 0;
   int nudge2_sent = 0;
   int nudge3_sent = 0;
@@ -1240,6 +1275,12 @@ run_conversation_turn (void)
   int nudge1_round = max_tool_rounds / 8;
   int nudge2_round = max_tool_rounds / 4;
   int nudge3_round = max_tool_rounds * 3 / 8;
+  /* The behavioral fuse: the round the last nudge fired at, and the
+     zero-edit rounds past it that fire the next tier early. Several
+     rounds without a reaction is evidence the nudge was read and
+     ignored, not missed. */
+  int nudge_last_round = 0;
+  int nudge_gap = 4;
   /* The grace period's length: the configured requests, clamped to a
      quarter of the budget so a small budget's runway stays
      proportional, and never fewer than one request — the toolless
@@ -1343,10 +1384,15 @@ run_conversation_turn (void)
           break;
         }
       /* The advisory ladder: gentle at an eighth, firm at a quarter,
-         final blame at three eighths, each at most once, only while
-         no patch has landed and only before the grace. A landed patch
-         silences every remaining checkpoint — the ladder exists for
-         the zero-edit drift, not for real work. Budgets of eight
+         final blame at three eighths — the marks are each tier's
+         latest round, not a fixed wait. The ladder also escalates on
+         behavior: once a tier has fired, four more tool rounds with
+         still no patch landed fire the next tier early, so a turn
+         that keeps reading after the gentle nudge meets the firm one
+         well before its quarter. Each tier fires at most once, only
+         while no patch has landed and only before the grace. A landed
+         patch silences every remaining checkpoint — the ladder exists
+         for the zero-edit drift, not for real work. Budgets of eight
          rounds or less skip the nudges entirely so they cannot crowd
          the budget edge. */
       if (!grace_entered && max_tool_rounds > 8 && dispatch_patches_applied () == 0)
@@ -1354,16 +1400,23 @@ run_conversation_turn (void)
           if (!nudge1_sent && round == nudge1_round)
             {
               nudge1_sent = 1;
+              nudge_last_round = round;
               add_steer_nudge (1, round);
             }
-          else if (!nudge2_sent && round == nudge2_round)
+          else if (!nudge2_sent
+                   && (round == nudge2_round
+                       || (nudge1_sent && round >= nudge_last_round + nudge_gap)))
             {
               nudge2_sent = 1;
+              nudge_last_round = round;
               add_steer_nudge (2, round);
             }
-          else if (!nudge3_sent && round == nudge3_round)
+          else if (!nudge3_sent
+                   && (round == nudge3_round
+                       || (nudge2_sent && round >= nudge_last_round + nudge_gap)))
             {
               nudge3_sent = 1;
+              nudge_last_round = round;
               add_steer_nudge (3, round);
             }
         }

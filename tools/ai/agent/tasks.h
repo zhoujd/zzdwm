@@ -48,6 +48,15 @@ const char *tasks_render_body (void);
    no list is active. */
 const char *tasks_state_json (void);
 
+/* The count of tasks that are neither done nor failed, for the
+   auto-steer nudges to cite a plan's pending work. */
+int tasks_open_count (void);
+
+/* The title of the first open task whose dependencies are all settled,
+   so a nudge can name the next concrete step. NULL when every open
+   task is blocked. */
+const char *tasks_next_title (void);
+
 /* Restore the state from one transcript record. Returns 0, or -1 when
    the record is malformed (the caller counts it skipped, like a torn
    line). */

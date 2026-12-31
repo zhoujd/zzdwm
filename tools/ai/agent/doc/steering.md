@@ -52,6 +52,16 @@ eighths (`[auto-steer: final zero-edit warning sent after N rounds]`) —
 each riding exactly one request as a pinned block, each asking for
 edits while leaving the read-only escape open: an investigative task is
 invited to answer directly, never pressed into fabricating changes.
+When a task_state plan is active each notice cites it: the open-task
+count and the next actionable task, pointing the nudge at the plan's
+own pending work instead of a generic exhortation.
+The gentle mark is a fixed appointment; the firm and final marks are
+ceilings. An ignored nudge is itself information: once a tier has
+fired and four more rounds pass with still no edit landed, the next
+tier fires early instead of waiting out its scheduled fraction — the
+cadence tightens to match the stall it is watching, so a turn that
+keeps reading after the gentle nudge meets the firm one well before
+the quarter mark.
 The final warning splits by mode — an interactive run may use ask_user
 or simply stop to check in with the user on how to proceed, while a
 one-shot run is told outright not to stop for confirmation and to land
@@ -80,6 +90,12 @@ quarter of the budget:
 | 128 | 32 | 16 | 32 | 48 | 128 | 160 |
 | 256 | 16 | 32 | 64 | 96 | 256 | 272 |
 | 256 | 32 | 32 | 64 | 96 | 256 | 288 |
+
+The gentle column is exact; the firm and final columns are the
+scheduled ceilings — an ignored nudge pulls the next tier four
+zero-edit rounds after the one before it, never past its ceiling.
+At the default budget of 128 that means firm by round 32, or by 20
+when the gentle nudge at 16 goes unheeded; final by 48, or by 24.
 
 An editing turn hears nothing until the budget itself, where the grace
 takes over — the nudges exist for the zero-edit drift, not for real
