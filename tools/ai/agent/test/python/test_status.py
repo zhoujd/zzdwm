@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """End-to-end tests for the built-in /status command: the idle
 prompt's one-screen answer about where the run stands."""
 
