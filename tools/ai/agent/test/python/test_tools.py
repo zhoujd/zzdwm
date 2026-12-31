@@ -3831,6 +3831,153 @@ class ToolTests(AgentHarness):
         self.assertIn("[task timed out after 1 seconds]", result.stdout)
         self.assertIn("[task 2 timed out after 1 seconds]", result.stdout)
 
+    def test_quit_at_second_task_approval_kills_first_subagent(self):
+        # A fan-out round issues two task calls; the human allows the
+        # first delegation, then answers the second approval with q.
+        # The quit is a hard fail, so the round dies on the spot with
+        # the first subagent still in flight: exit status 1, no drain,
+        # no follow-up request — and the orphaned subagent gets the
+        # same hard stop a timed-out one gets instead of being left to
+        # run on its own.
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir, ignore_errors=True)
+        # Every reply is held server-side for a few seconds — well
+        # under the request timeout — before it goes out. Under that
+        # hold the spawned subagent parks mid-round waiting on its
+        # socket and never touches the shared terminal, so the second
+        # approval prompt on the pty is provably the parent's: no
+        # two-reader race, and the endpoint's request log is itself
+        # the proof that the subagent is in flight.
+        endpoint = Endpoint(
+            [
+                multi_task_response(
+                    [("call-1", "first subtask"), ("call-2", "second subtask")]
+                ),
+                # The parked subagent's own model reply, plus a spare:
+                # an empty queue would close its connection and send
+                # the child into a retry that muddies the request count
+                # the assertions rely on.
+                text_response("first subagent round"),
+                text_response("done writing"),
+            ],
+            delay=3,
+        )
+        self.addCleanup(endpoint.thread.join, timeout=2)
+        self.addCleanup(endpoint.close)
+        environment = self.child_env()
+        environment.update(
+            {
+                "AI_API_URL": f"http://127.0.0.1:{endpoint.port}/v1",
+                "AI_TIMEOUT_SECONDS": "10",
+                "AI_COMMAND_TIMEOUT_SECONDS": "30",
+                "PATH": os.environ["PATH"],
+            }
+        )
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [EXECUTABLE, "-S", "fanout-cancel", "-exec", "fan out"],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env=environment,
+            cwd=workdir,
+        )
+        os.close(slave)
+        output = b""
+        answered = 0
+        children = []
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            readable, _, _ = select.select([master], [], [], 0.3)
+            if readable:
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                output += chunk
+            prompts = output.count(b"[q]uit: ")
+            if answered == 0 and prompts >= 1:
+                # First delegation: allow it so a subagent really spawns
+                # and takes a slot before the quit lands.
+                time.sleep(0.3)
+                os.write(master, b"a\n")
+                answered = 1
+            elif (
+                answered == 1
+                and prompts >= 2
+                and len(endpoint.requests) >= 2
+            ):
+                # The first subagent is provably in flight: it has
+                # logged its own endpoint request and is parked waiting
+                # for the held reply, slot taken — so the quit kills a
+                # live delegation, not an empty round.
+                for entry in os.listdir("/proc"):
+                    if not entry.isdigit():
+                        continue
+                    try:
+                        with open(f"/proc/{entry}/status") as status_file:
+                            for line in status_file:
+                                if line.startswith("PPid:"):
+                                    if int(line.split()[1]) == process.pid:
+                                        children.append(int(entry))
+                                    break
+                    except (OSError, ValueError):
+                        continue
+                time.sleep(0.3)
+                os.write(master, b"q\n")
+                answered = 2
+            elif process.poll() is not None:
+                # Drain whatever the exiting process left in the pty.
+                while True:
+                    drain, _, _ = select.select([master], [], [], 0.5)
+                    if not drain:
+                        break
+                    try:
+                        chunk = os.read(master, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    output += chunk
+                break
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+            self.fail(
+                "agent never exited after the human quit at the second approval"
+            )
+        try:
+            os.close(master)
+        except OSError:
+            pass
+        # Round death: exit status 1, and both approval prompts printed
+        # before the exit so the cause stays observable.
+        self.assertEqual(process.returncode, 1)
+        self.assertGreaterEqual(output.count(b"[q]uit: "), 2)
+        # The round never drains: no follow-up request carrying task
+        # results, just the fan-out round and the subagent's own round.
+        self.assertEqual(len(endpoint.requests), 2)
+        # Exactly one subagent was in flight when the quit landed.
+        self.assertEqual(len(children), 1)
+        # The orphaned subagent was hard-stopped, not abandoned: the
+        # dying round ran its kill ladder and reaped it before exit,
+        # so the pid the quit interrupted is gone from /proc — a
+        # survivor would still be parked there waiting on its held
+        # reply.
+        child_pid = children[0]
+        for _ in range(10):
+            if not os.path.exists(f"/proc/{child_pid}"):
+                break
+            time.sleep(0.1)
+        self.assertFalse(
+            os.path.exists(f"/proc/{child_pid}"),
+            f"subagent pid {child_pid} outlived the round that quit",
+        )
+
     def test_tool_round_limit_is_configurable(self):
         result, _ = self.run_agent(
             [text_response("done")],
