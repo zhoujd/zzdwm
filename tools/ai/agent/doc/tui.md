@@ -28,6 +28,22 @@ the thoughts pane too, so the turn's closing status
 stays in the conversation flow instead
 of among the tool output below.
 
+A backend death is reported rather than silently taking the session with
+it. A backend that exits normally ends the session the way a quit does and
+prints `[agent] backend exited with code N` as one plain line after the
+screen is restored — above the returning shell prompt, where the scrollback
+keeps it after the pane's last frame is gone. A backend killed by a signal
+instead paints `[agent] backend ended on signal N` into the commands pane
+and leaves the frontend running, the crash frame readable until the user
+quits, with the same plain line following the eventual teardown. Either
+process dying on a catchable fatal signal appends `frontend pid N died on
+signal S` or `backend pid N died on signal S` to `~/.ai/exit-causes.log` —
+one async-signal-safe write, so the line exists even when the death happens
+mid-draw. And while a request runs the backend restamps
+`~/.ai/backend-heartbeat` every three seconds, because an uncatchable
+`SIGKILL` leaves no cause line anywhere: a stamp frozen mid-request is the
+one trace it leaves.
+
 The layout keys: `F2` maximizes the thoughts pane and `F3` the commands
 one; while a pane is maximized, `Tab` swaps the maximization directly to
 the other pane — the equal split never appears between the two — and

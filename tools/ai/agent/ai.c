@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdint.h>
@@ -1946,6 +1947,98 @@ handle_export_command (const char *cursor)
   export_conversation (length > 0 ? argument : NULL);
 }
 
+/* Exit-cause record: a catchable fatal signal appends one line to
+   ~/.ai/exit-causes.log before the default disposition kills this
+   process, so the cause outlives the terminal that would otherwise
+   take every on-screen clue with it. The log opens once at startup,
+   long before a crash could arrive, and the handler stays
+   async-signal-safe: one append write, no stdio, then the default
+   disposition, so a waitpid reaper still sees the terminating
+   signal. */
+static int cause_fd = -1;
+
+/* "frontend pid " or "backend pid ": fixed by the registration call,
+   with its length, so the handler only stitches numbers onto it. */
+static char cause_prefix[24];
+static int cause_prefix_length;
+
+/* The fixed text between the pid and the signal number. */
+static const char cause_connector[] = " died on signal ";
+
+/* Decimal without stdio: the handler may not call printf. */
+static int
+format_decimal (char *buffer, int value)
+{
+  char digits[10];
+  int count = 0;
+  int index;
+
+  while (value > 0)
+    {
+      digits[count++] = (char) ('0' + value % 10);
+      value /= 10;
+    }
+  if (count == 0)
+    digits[count++] = '0';
+  for (index = 0; index < count; index++)
+    buffer[index] = digits[count - index - 1];
+  return count;
+}
+
+/* Opens the append-only log, creating ~/.ai first when a fresh home
+   lacks it; any failure leaves cause_fd at -1 and the rest of the run
+   unchanged. */
+static void
+open_cause_log (const char *role)
+{
+  const char *home = getenv ("HOME");
+  char path[4096];
+  int length;
+
+  if (home == NULL || home[0] == 0)
+    return;
+  if (snprintf (path, sizeof (path), "%s/.ai", home)
+      >= (int) sizeof (path))
+    return;
+  mkdir (path, 0700);
+  if (snprintf (path, sizeof (path), "%s/.ai/exit-causes.log", home)
+      >= (int) sizeof (path))
+    return;
+  length = snprintf (cause_prefix, sizeof (cause_prefix), "%s pid ", role);
+  if (length < 0 || length >= (int) sizeof (cause_prefix))
+    return;
+  cause_prefix_length = length;
+  cause_fd = open (path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+  if (cause_fd < 0)
+    cause_fd = -1;
+}
+
+static void
+on_fatal_signal (int signal_number)
+{
+  char line[64];
+  int length;
+
+  if (cause_fd >= 0)
+    {
+      length = cause_prefix_length;
+      memcpy (line, cause_prefix, (size_t) length);
+      length += format_decimal (line + length, (int) getpid ());
+      memcpy (line + length, cause_connector, sizeof (cause_connector) - 1);
+      length += (int) sizeof (cause_connector) - 1;
+      length += format_decimal (line + length, signal_number);
+      line[length++] = '\n';
+      if (write (cause_fd, line, (size_t) length) < 0)
+        {
+          /* Best effort: a lost line must not turn the fatal path
+             into a second fault before the default disposition
+             runs. */
+        }
+    }
+  signal (signal_number, SIG_DFL);
+  raise (signal_number);
+}
+
 int
 ai_main (int argc, char **argv)
 {
@@ -1953,6 +2046,16 @@ ai_main (int argc, char **argv)
   int turn_status;
   int status;
 
+  /* Standalone one-shots and the TUI's spawned backend both pass
+     through here: install the cause record before argument parsing
+     and configuration, which can block reading a prompt from stdin
+     before the first request, so a catchable fatal signal anywhere
+     in the run leaves a line in the shared log and then dies by the
+     default disposition. */
+  open_cause_log ("backend");
+  signal (SIGSEGV, on_fatal_signal);
+  signal (SIGABRT, on_fatal_signal);
+  signal (SIGBUS, on_fatal_signal);
   status = prepare_conversation (argc, argv);
   if (status != START_NEXT)
     return status;

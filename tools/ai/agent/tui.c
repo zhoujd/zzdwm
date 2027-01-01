@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -1755,6 +1756,98 @@ start_agent (const char *agent_path, int *agent_stdin, int *agent_stdout)
   agent_pid = child;
 }
 
+/* Exit-cause record: a catchable fatal signal appends one line to
+   ~/.ai/exit-causes.log before the default disposition kills this
+   process, so the cause outlives the terminal that would otherwise
+   take every on-screen clue with it. The log opens once at startup,
+   long before a crash could arrive, and the handler stays
+   async-signal-safe: one append write, no stdio, then the default
+   disposition, so a waitpid reaper still sees the terminating
+   signal. */
+static int cause_fd = -1;
+
+/* "frontend pid " or "backend pid ": fixed by the registration call,
+   with its length, so the handler only stitches numbers onto it. */
+static char cause_prefix[24];
+static int cause_prefix_length;
+
+/* The fixed text between the pid and the signal number. */
+static const char cause_connector[] = " died on signal ";
+
+/* Decimal without stdio: the handler may not call printf. */
+static int
+format_decimal (char *buffer, int value)
+{
+  char digits[10];
+  int count = 0;
+  int index;
+
+  while (value > 0)
+    {
+      digits[count++] = (char) ('0' + value % 10);
+      value /= 10;
+    }
+  if (count == 0)
+    digits[count++] = '0';
+  for (index = 0; index < count; index++)
+    buffer[index] = digits[count - index - 1];
+  return count;
+}
+
+/* Opens the append-only log, creating ~/.ai first when a fresh home
+   lacks it; any failure leaves cause_fd at -1 and the rest of the run
+   unchanged. */
+static void
+open_cause_log (const char *role)
+{
+  const char *home = getenv ("HOME");
+  char path[4096];
+  int length;
+
+  if (home == NULL || home[0] == 0)
+    return;
+  if (snprintf (path, sizeof (path), "%s/.ai", home)
+      >= (int) sizeof (path))
+    return;
+  mkdir (path, 0700);
+  if (snprintf (path, sizeof (path), "%s/.ai/exit-causes.log", home)
+      >= (int) sizeof (path))
+    return;
+  length = snprintf (cause_prefix, sizeof (cause_prefix), "%s pid ", role);
+  if (length < 0 || length >= (int) sizeof (cause_prefix))
+    return;
+  cause_prefix_length = length;
+  cause_fd = open (path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+  if (cause_fd < 0)
+    cause_fd = -1;
+}
+
+static void
+on_fatal_signal (int signal_number)
+{
+  char line[64];
+  int length;
+
+  if (cause_fd >= 0)
+    {
+      length = cause_prefix_length;
+      memcpy (line, cause_prefix, (size_t) length);
+      length += format_decimal (line + length, (int) getpid ());
+      memcpy (line + length, cause_connector, sizeof (cause_connector) - 1);
+      length += (int) sizeof (cause_connector) - 1;
+      length += format_decimal (line + length, signal_number);
+      line[length++] = '\n';
+      if (write (cause_fd, line, (size_t) length) < 0)
+        {
+          /* Best effort: a lost line must not turn the fatal path
+             into a second fault before the default disposition
+             runs. */
+        }
+    }
+  signal (signal_number, SIG_DFL);
+  raise (signal_number);
+}
+
 static void
 handle_agent_prompt (const char *line)
 {
@@ -1789,6 +1882,11 @@ read_agent_output (int agent_stdout, int *agent_exited)
   struct pollfd descriptor = { agent_stdout, POLLIN, 0 };
   ssize_t received;
 
+  /* Once a death is decoded the descriptor is closed and the argument
+     parked at -1, so a lingering frontend rests on input alone instead
+     of polling a dead pipe every tick. */
+  if (agent_stdout < 0)
+    return;
   if (poll (&descriptor, 1, 0) < 0 && errno != EINTR)
     return;
   if (descriptor.revents & (POLLHUP | POLLERR))
@@ -1983,11 +2081,24 @@ tui_main (int argc, char **argv)
       fprintf (stderr, "error: unable to locate the ai executable\n");
       return 1;
     }
+  /* Writes into a dead backend's stdin — a submit or the ESC interrupt
+     that lands after the pipe's far end closed — must not take the
+     frontend down too: SIGPIPE is ignored and the failed write is read
+     as backend-gone, never a crash. */
+  signal (SIGPIPE, SIG_IGN);
   memset (&action, 0, sizeof (action));
   action.sa_handler = on_signal;
   sigemptyset (&action.sa_mask);
   sigaction (SIGINT, &action, NULL);
   sigaction (SIGTERM, &action, NULL);
+  /* Catchable fatal signals append one cause line to the shared log
+     before the default disposition kills the frontend; the log opens
+     before initscr so the descriptor predates any crash. */
+  open_cause_log ("frontend");
+  action.sa_handler = on_fatal_signal;
+  sigaction (SIGSEGV, &action, NULL);
+  sigaction (SIGABRT, &action, NULL);
+  sigaction (SIGBUS, &action, NULL);
   setlocale (LC_ALL, "");
   initscr ();
   /* keypad() makes ncurses hold a lone ESC while it waits to see whether
@@ -2013,12 +2124,80 @@ tui_main (int argc, char **argv)
   write_line (PANE_THOUGHTS, "F1 twice quits; F2/F3 max; Tab pane/max; F5 reset; F6 pager; PgUp/Dn scroll");
   refresh_content_panes ();
   draw_input (&input.editor);
-  while (!interrupted && !agent_exited)
+  /* The pipe's close is decoded here, inside the loop, while the panes
+     are still live. A death on a signal is the mystery worth lingering
+     over: the notice is painted and the frontend keeps running — panes
+     readable, quit gestures live — until the user quits, so the decode
+     is not torn down a tick after it lands. A clean exit instead ends
+     the session as it always has. Both kinds keep the decoded line for
+     the reprint after endwin, because ending the screen erases the
+     pane notice along with everything else on it. */
+  static char backend_exit_line[96];
+  static int backend_death_decoded;
+  while (!interrupted)
     {
       static time_t status_second;
       int key = wgetch (input_window);
 
       read_agent_output (agent_stdout, &agent_exited);
+      if (agent_exited && !backend_death_decoded)
+        {
+          int status;
+          pid_t reaped = waitpid (agent_pid, &status, WNOHANG);
+
+          if (reaped == agent_pid)
+            {
+              backend_death_decoded = 1;
+              agent_pid = -1;
+              /* The dead pipe has nothing left to deliver: close it so
+                 a lingering frontend rests on input alone instead of
+                 polling a corpse every tick. */
+              if (agent_stdout >= 0)
+                {
+                  close (agent_stdout);
+                  agent_stdout = -1;
+                }
+              /* No request can still be in flight against a dead
+                 backend; settle the wait indicators so the linger
+                 shows a finished screen, not a frozen working one. */
+              ai_request_active = 0;
+              live_steering_active = 0;
+              jobs_longest_at_line = -1;
+              if (WIFSIGNALED (status))
+                {
+                  snprintf (backend_exit_line, sizeof (backend_exit_line),
+                            "[agent] backend ended on signal %d",
+                            WTERMSIG (status));
+                  write_line (PANE_COMMANDS, backend_exit_line);
+                  refresh_content_panes ();
+                  /* The linger: nothing here ends the session, so the
+                     panes stay readable until the user quits. */
+                }
+              else
+                {
+                  /* Not a signal, and stops never surface without
+                     WUNTRACED: this is a plain exit, and the frontend
+                     follows the backend out as it always has. */
+                  snprintf (backend_exit_line, sizeof (backend_exit_line),
+                            "[agent] backend exited with code %d",
+                            WEXITSTATUS (status));
+                  write_line (PANE_COMMANDS, backend_exit_line);
+                  refresh_content_panes ();
+                  break;
+                }
+            }
+          else if (reaped < 0)
+            {
+              /* No child left to decode: end the session rather than
+                 linger on nothing. */
+              backend_death_decoded = 1;
+              agent_pid = -1;
+              backend_exit_line[0] = 0;
+              break;
+            }
+          /* reaped == 0: the pipe closed but the backend has not
+             finished exiting yet; decode on a later tick. */
+        }
       /* Two border numbers age without keys: the working wait while a
          request runs, and the job elapsed while a job runs; refresh the
          border that carries them — the commands one, or the thoughts one
@@ -2221,6 +2400,13 @@ tui_main (int argc, char **argv)
         }
       draw_input (&input.editor);
     }
+  /* The loop now ends three ways: the user quit a live session (the
+     SIGTERM-and-drain path below, unchanged), the backend exited
+     cleanly and the frontend follows it out, or the user quit the
+     linger after a signaled death. Both death paths park the pid at -1
+     once the corpse is reaped and close the pipe, so the block below,
+     and the fd closes past it, only ever act on a backend that is
+     still alive. */
   if (agent_pid > 0)
     {
       /* SIGTERM unwinds every backend state, but the closing writes,
@@ -2276,5 +2462,15 @@ tui_main (int argc, char **argv)
   destroy_layout ();
   destroy_panes ();
   endwin ();
+  /* Reprinted after endwin in both exit kinds: the teardown that
+     follows a clean exit and the quit that ends a linger both erase
+     the pane notice with the screen, so this plain line — above the
+     returning shell prompt, and inside the pane's last frame where the
+     terminal keeps one — is the record that outlives it. */
+  if (backend_exit_line[0] != 0)
+    {
+      printf ("%s\n", backend_exit_line);
+      fflush (stdout);
+    }
   return 0;
 }

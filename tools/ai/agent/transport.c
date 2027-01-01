@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <time.h>
@@ -1367,6 +1368,39 @@ sleep_slices (int seconds)
   return 0;
 }
 
+/* Refreshes ~/.ai/backend-heartbeat on the working banner's cadence.
+   The fatal-signal handlers record SIGSEGV and friends, but SIGKILL
+   cannot be caught and leaves no line anywhere; a stamp that stops
+   advancing mid-request is the one trace an uncatchable kill leaves.
+   Best-effort by design: the request path never depends on the file. */
+static void
+touch_backend_heartbeat (void)
+{
+  const char *home = getenv ("HOME");
+  char path[4096];
+  int fd;
+
+  if (home == NULL || home[0] == '\0')
+    return;
+  if (snprintf (path, sizeof (path), "%s/.ai", home)
+      >= (int) sizeof (path))
+    return;
+  /* Own the directory instead of leaning on open_cause_log's startup
+     mkdir in ai.c: the stamp must keep advancing regardless of which
+     side created ~/.ai first.  EEXIST is the steady state after the
+     first touch; any other failure leaves open() below to fail
+     quietly, which is the best-effort contract. */
+  mkdir (path, 0700);
+  if (snprintf (path, sizeof (path), "%s/.ai/backend-heartbeat", home)
+      >= (int) sizeof (path))
+    return;
+  fd = open (path, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+  if (fd < 0)
+    return;
+  (void) futimens (fd, NULL);
+  close (fd);
+}
+
 static int
 call_endpoint (const char **response_body, char *response_storage)
 {
@@ -1524,6 +1558,9 @@ run_endpoint_wait (const char *raw_body, size_t raw_length, const char **respons
   {
     time_t heartbeat_start = time (NULL);
     time_t heartbeat_shown = 0;
+    /* Last backend-heartbeat stamp time; 0 stamps on the first poll so a
+       request shorter than the interval still leaves a fresh mark. */
+    time_t heartbeat_stamped = 0;
     char heartbeat[160];
     char progress[64];
 
@@ -1551,6 +1588,16 @@ run_endpoint_wait (const char *raw_body, size_t raw_length, const char **respons
            and a rare fatal line prints below the input line rather than
            tearing the dance open mid-row. */
         output_drain_deferred (live_input_heartbeat_erase, live_input_heartbeat);
+        /* Ungated by audience: streamed content and ui_mode both stop the
+           banner, but the request keeps running behind either one, and the
+           on-disk stamp must keep advancing while it runs -- SIGKILL writes
+           no cause line anywhere, so a stamp frozen mid-request is the
+           only trace it leaves. */
+        if ((long)(time (NULL) - heartbeat_stamped) >= HEARTBEAT_SECONDS)
+          {
+            touch_backend_heartbeat ();
+            heartbeat_stamped = time (NULL);
+          }
         if (!stream_printed_content && !ui_mode)
           {
             long waited = (long)(time (NULL) - heartbeat_start);

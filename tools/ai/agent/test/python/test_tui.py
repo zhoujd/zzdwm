@@ -267,6 +267,408 @@ class TuiTests(AgentHarness):
         self.assertIn(b"\r\33[1A\33[M\r\nerror: receive response: Protocol error\r\n", output)
         self.assertIn(b"Protocol error\r\n[AI request inactive]", output)
 
+    def _launch_tui_in_tmux(self, api_url, timeout_seconds):
+        # A private tmux server keeps the TUI off any live server, and
+        # remain-on-exit holds the last drawn frame after the TUI
+        # leaves, so the exit notices stay capturable.
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        home = self.scratch_home()
+        server_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, server_dir, ignore_errors=True)
+        server_socket = os.path.join(server_dir, "tmux.sock")
+        session = "tui-exit-%d" % os.getpid()
+        subprocess.run(
+            [
+                "tmux",
+                "-f",
+                "/dev/null",
+                "-S",
+                server_socket,
+                "new-session",
+                "-d",
+                "-s",
+                session,
+                "-x",
+                "120",
+                "-y",
+                "30",
+                "-c",
+                workspace.name,
+                "-n",
+                "main",
+                TUI_EXECUTABLE,
+                "tui",
+                "-C",
+                workspace.name,
+            ],
+            env={
+                "AI_API_URL": api_url,
+                "AI_TIMEOUT_SECONDS": timeout_seconds,
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+                "HOME": home,
+            },
+            check=True,
+            timeout=10,
+        )
+        self.addCleanup(
+            subprocess.run,
+            [
+                "tmux",
+                "-S",
+                server_socket,
+                "kill-server",
+            ],
+            check=False,
+            timeout=10,
+        )
+        subprocess.run(
+            [
+                "tmux",
+                "-S",
+                server_socket,
+                "set-option",
+                "-w",
+                "-t",
+                session,
+                "remain-on-exit",
+                "on",
+            ],
+            check=True,
+            timeout=10,
+        )
+        return server_socket, session, home
+
+    def _tui_pane_pid(self, server_socket, session):
+        result = subprocess.run(
+            [
+                "tmux",
+                "-S",
+                server_socket,
+                "list-panes",
+                "-t",
+                session,
+                "-F",
+                "#{pane_pid}",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+        return int(result.stdout.split()[0])
+
+    def _tui_pane_dead(self, server_socket, session):
+        # remain-on-exit keeps the pane (and its last frame) on screen
+        # after the frontend leaves, so liveness is the pane's dead
+        # flag, not the session's existence: a live frontend reads 0,
+        # an exited one 1, and the last frame stays assertable either
+        # way.
+        result = subprocess.run(
+            [
+                "tmux",
+                "-S",
+                server_socket,
+                "list-panes",
+                "-t",
+                session,
+                "-F",
+                "#{pane_dead}",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+        return result.stdout.split()[0] == "1"
+
+    def _capture_tui_pane(self, server_socket, session):
+        # capture-pane hands back the drawn screen with the pane borders
+        # in it; collapsing whitespace keeps a notice that wrapped, or
+        # shares its line with a border, assertable as one phrase. The
+        # history window matters once the pane is dead: tmux trades the
+        # frame's top row for its "Pane is dead" banner on the last row
+        # (a lone post-endwin line slides into history; a second line
+        # would stay visible), so reaching back through history keeps
+        # the exit notice assertable after the frontend has left.
+        result = subprocess.run(
+            [
+                "tmux",
+                "-S",
+                server_socket,
+                "capture-pane",
+                "-p",
+                "-S",
+                "-50",
+                "-t",
+                session,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return " ".join(result.stdout.split())
+
+    def _single_leaf_descendant(self, root_pid):
+        # The pane process is the TUI (or a thin wrapper around it) and
+        # the backend is the child start_agent forked, so the one leaf
+        # under the pane is the backend: nothing has handed it tool
+        # children yet.
+        children = {}
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open("/proc/" + entry + "/status", "r") as handle:
+                    for line in handle:
+                        if line.startswith("PPid:"):
+                            children.setdefault(int(line.split()[1]), []).append(
+                                int(entry)
+                            )
+                            break
+            except OSError:
+                continue
+        leaves = []
+        frontier = [root_pid]
+        while frontier:
+            parent = frontier.pop()
+            for child in children.get(parent, []):
+                frontier.append(child)
+                if not children.get(child):
+                    leaves.append(child)
+        if len(leaves) != 1:
+            return None
+        return leaves[0]
+
+    def test_tui_names_a_crashed_backend_in_the_commands_pane(self):
+        # A backend dying on a signal is the mystery the poll loop
+        # exists to decode: the pipe EOF must land as a notice naming
+        # the signal, and the backend's own cause line must outlive the
+        # terminal in ~/.ai/exit-causes.log. The endpoint accepts and
+        # never answers, so the backend is alive and mid-request when
+        # the signal lands, the shape the lost monitored run had.
+        # A socket that listens but never accepts still completes the
+        # backend's connect through the backlog, so the request is
+        # written and the backend blocks on a reply that never comes —
+        # alive and mid-request, the shape the lost run had.
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+        server_socket, session, home = self._launch_tui_in_tmux(
+            "http://127.0.0.1:%d/v1" % listener.getsockname()[1], "30"
+        )
+        pane_pid = self._tui_pane_pid(server_socket, session)
+        # A line of text, then the empty line after it, submits the
+        # prompt — the same blank-line submit the plain REPL takes.
+        subprocess.run(
+            [
+                "tmux",
+                "-S",
+                server_socket,
+                "send-keys",
+                "-t",
+                session,
+                "hello",
+                "Enter",
+                "Enter",
+            ],
+            check=True,
+            timeout=10,
+        )
+        backend_pid = None
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            backend_pid = self._single_leaf_descendant(pane_pid)
+            if backend_pid is not None:
+                break
+            time.sleep(0.2)
+        self.assertIsNotNone(
+            backend_pid, "no single backend child under the TUI pane"
+        )
+        os.kill(backend_pid, signal.SIGSEGV)
+        notice = ""
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            notice = self._capture_tui_pane(server_socket, session)
+            if "backend ended on signal 11" in notice:
+                break
+            time.sleep(0.05)
+        self.assertIn(
+            "[agent] backend ended on signal 11",
+            notice,
+            "crash notice not in the panes:\n" + notice,
+        )
+        # A crash is a mystery to read, not a session to bury: the
+        # frontend outlives the crashed backend with its panes — and
+        # the transcript around the notice — still on screen.
+        self.assertFalse(
+            self._tui_pane_dead(server_socket, session),
+            "the frontend died with the crashed backend",
+        )
+        # The linger ends by gesture, not on its own: C-Q is the
+        # one-press quit, and leaving is a plain clean shutdown.
+        subprocess.run(
+            [
+                "tmux",
+                "-S",
+                server_socket,
+                "send-keys",
+                "-t",
+                session,
+                "C-q",
+            ],
+            check=True,
+            timeout=10,
+        )
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if self._tui_pane_dead(server_socket, session):
+                break
+            time.sleep(0.1)
+        self.assertTrue(
+            self._tui_pane_dead(server_socket, session),
+            "the frontend ignored C-Q after the backend crash",
+        )
+        with open(os.path.join(home, ".ai", "exit-causes.log"), "r") as handle:
+            causes = handle.read()
+        self.assertIn(
+            "backend pid %d died on signal 11" % backend_pid,
+            causes,
+            "cause line not in the log:\n" + causes,
+        )
+        self.assertNotIn(
+            "frontend pid", causes, "the TUI itself must leave no cause line:\n" + causes
+        )
+
+    def test_tui_names_the_code_when_the_backend_leaves_on_its_own(self):
+        # A backend that leaves on its own is an exit, not a crash:
+        # the frontend follows it out, and the decoded code lands as a
+        # plain line once the screen comes down — remain-on-exit keeps
+        # the pane's last frame, so the line outlives endwin and sits
+        # above the returning shell prompt. /exit is the honest way to
+        # make the backend leave: the REPL breaks on it and the
+        # process ends with code 0, no signal — so the exit-causes log
+        # stays silent, cause lines being for fatal signals only.
+        # Bound but never listening: the port stays reserved for this
+        # test and every connect to it is refused outright. The exit
+        # path issues no request, so the endpoint is never reached; it
+        # only keeps an accidental request fast to fail.
+        dead_port = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        dead_port.bind(("127.0.0.1", 0))
+        self.addCleanup(dead_port.close)
+        server_socket, session, home = self._launch_tui_in_tmux(
+            "http://127.0.0.1:%d/v1" % dead_port.getsockname()[1], "2"
+        )
+        time.sleep(1)
+        # The same blank-line submit the plain REPL takes: a line of
+        # text, then the empty line after it. The TUI forwards the
+        # line to the backend's REPL, which breaks on /exit.
+        subprocess.run(
+            [
+                "tmux",
+                "-S",
+                server_socket,
+                "send-keys",
+                "-t",
+                session,
+                "/exit",
+                "Enter",
+                "Enter",
+            ],
+            check=True,
+            timeout=10,
+        )
+        # The frontend follows a clean exit out — the contrast with
+        # the crash test, where the pane must stay.
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if self._tui_pane_dead(server_socket, session):
+                break
+            time.sleep(0.1)
+        self.assertTrue(
+            self._tui_pane_dead(server_socket, session),
+            "the frontend stayed up after the backend's clean exit",
+        )
+        notice = ""
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            notice = self._capture_tui_pane(server_socket, session)
+            if "[agent] backend exited with code 0" in notice:
+                break
+            time.sleep(0.1)
+        self.assertIn(
+            "[agent] backend exited with code 0",
+            notice,
+            "exit-code line not in the pane's last frame:\n" + notice,
+        )
+        with open(os.path.join(home, ".ai", "exit-causes.log"), "r") as handle:
+            causes = handle.read()
+        self.assertNotIn(
+            "died on signal", causes, "a clean exit writes no cause line:\n" + causes
+        )
+
+    def test_backend_heartbeat_advances_while_a_request_waits(self):
+        # The heartbeat stamp is the SIGKILL-versus-crash discriminator:
+        # a backend waiting on an endpoint that accepts and never
+        # answers keeps touching ~/.ai/backend-heartbeat, so the
+        # stamp's mtime advances while the request is in flight. The
+        # prompt needs its terminating blank line — a lone "hi\n" never
+        # submits, the run wraps up without ever issuing a request,
+        # and no heartbeat would land.
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+        port = listener.getsockname()[1]
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        home = self.scratch_home()
+        process = subprocess.Popen(
+            [EXECUTABLE],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=workspace.name,
+            env={
+                "AI_API_URL": "http://127.0.0.1:%d/v1" % port,
+                "AI_TIMEOUT_SECONDS": "30",
+                "AI_COMMAND_TIMEOUT_SECONDS": "2",
+                "PATH": os.environ["PATH"],
+                "HOME": home,
+            },
+        )
+
+        def cleanup():
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+        self.addCleanup(cleanup)
+        try:
+            process.stdin.write(b"hi\n\n")
+            process.stdin.close()
+        except OSError:
+            self.fail("the agent closed its stdin before the prompt landed")
+        heartbeat = os.path.join(home, ".ai", "backend-heartbeat")
+        deadline = time.time() + 20
+        while not os.path.exists(heartbeat) and time.time() < deadline:
+            time.sleep(0.2)
+        self.assertTrue(
+            os.path.exists(heartbeat),
+            "heartbeat file never created under " + home,
+        )
+        first = os.stat(heartbeat).st_mtime
+        time.sleep(7)
+        second = os.stat(heartbeat).st_mtime
+        self.assertGreater(
+            second, first, "heartbeat stamp did not advance while waiting"
+        )
+
     def test_tty_reconnect_heartbeat_names_a_down_network(self):
         # A refused endpoint is the network being down, not the model
         # thinking: the heartbeat names the wait a reconnect for as long
