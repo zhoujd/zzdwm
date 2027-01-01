@@ -1499,17 +1499,26 @@ class AgentTests(AgentHarness):
         self.assertEqual(len(endpoint.requests), 1)
 
     def test_unresolvable_endpoint_host_fails_without_retry(self):
+        # DNS labels are capped at 63 bytes, so a 64-character label fails
+        # inside getaddrinfo before any query is sent: the agent sees the
+        # same non-retryable EAI_NONAME whether the network is up or down.
+        # A well-formed but nonexistent host only fails that way when the
+        # resolver answers — offline the query times out, the resolver
+        # reports EAI_AGAIN, and the agent rightly works the reconnect
+        # ladder past this run's timeout.
+        unresolvable = "n" * 64
         result, _ = self.run_agent(
             [],
             "go\n\n/exit\n\n",
             extra_env={
-                "AI_API_URL": "http://no-such-host-zz.invalid:8090/v1/chat/completions"
+                "AI_API_URL": f"http://{unresolvable}.invalid:8090/v1/chat/completions"
             },
         )
         self.assertEqual(
-            result.stdout.count("error: resolve no-such-host-zz.invalid"), 1
+            result.stdout.count(f"error: resolve {unresolvable}.invalid"), 1
         )
         self.assertNotIn("[retrying", result.stdout)
+        self.assertNotIn("[reconnecting", result.stdout)
         self.assertIn("[bye]", result.stdout)
 
     def test_http_429_is_retried_with_retry_after(self):
