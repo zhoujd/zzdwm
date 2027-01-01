@@ -11,10 +11,8 @@
 
 - Create or update skills in `.agents/skills/<skill-name>` by default.
 - Never create or edit unrequested scratch or plan files in the workspace;
-  only update `tools/ai/agent/TODO/` briefs when explicitly assigned, and
-  never add `file:line` anchors, file line counts, date stamps, or commit
-  hashes (use file paths and symbol names instead).
-- Locate symbols with a fresh search and read the target lines immediately
-  before editing rather than relying on remembered offsets.
+  only touch TODO briefs when explicitly assigned, and never add `file:line`
+  anchors, file line counts, date stamps, or commit hashes (use file paths and
+  symbol names instead).
 - Put scratch files, test binaries, and logs in `/tmp` (never in the workspace)
   and remove temporary files before finishing.
