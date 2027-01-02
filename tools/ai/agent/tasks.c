@@ -731,40 +731,6 @@ tasks_count (void)
   return task_count;
 }
 
-/* Steering support for the auto-steer ladder: the count of tasks
-   neither done nor failed, so a nudge can cite how much of the
-   plan's work is still pending. */
-int
-tasks_open_count (void)
-{
-  int index;
-  int unfinished = 0;
-
-  for (index = 0; index < task_count; index++)
-    if (task_list[index].status != TASK_DONE && task_list[index].status != TASK_FAILED)
-      unfinished++;
-  return unfinished;
-}
-
-/* The first actionable task's title - open with its dependencies
-   settled - so a nudge can name the next concrete step. NULL when
-   no open task is actionable. */
-const char *
-tasks_next_title (void)
-{
-  int index;
-
-  for (index = 0; index < task_count; index++)
-    {
-      TaskEntry *task = &task_list[index];
-
-      if (task->status != TASK_DONE && task->status != TASK_FAILED
-          && task_unmet_count (task) == 0)
-        return task->title;
-    }
-  return NULL;
-}
-
 void
 tasks_clear (void)
 {
